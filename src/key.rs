@@ -1,5 +1,6 @@
 use core::{cmp::Ordering, marker::PhantomData, ops::Deref};
 
+use among::Among;
 use iradix::RadixKey;
 
 /// A zero-cost wrapper implementing [`Deref`] for computed owned keys returned by
@@ -19,23 +20,17 @@ impl<T> Deref for OwnedKey<T> {
   }
 }
 
-/// Component type for zero-copy composite keys combining two heterogeneous [`RadixKey`]s.
+/// Component type for zero-copy composite keys combining two heterogeneous [`RadixKey`]s,
+/// powered by [`among::Among`].
 ///
-/// The ordering `Left < Sep < Right` places an unambiguous separator between the left and
-/// right key streams, preventing null-byte delimiter collisions and enabling both:
-/// - **Exact left-key lookup** via [`PairKey::exact`] (`Left(..) + Sep`), which matches all
+/// The ordering `Left(A) < Middle(()) < Right(B)` places an unambiguous separator (`Middle(())`)
+/// between the left and right key streams, preventing null-byte delimiter collisions and enabling
+/// both:
+/// - **Exact left-key lookup** via [`PairKey::exact`] (`Left(..) + Middle(())`), which matches all
 ///   entries sharing the exact left key without colliding with longer prefixes; and
-/// - **Prefix left-key lookup** via [`PairKey::prefix`] (`Left(..)`), which matches all
-///   entries whose left key starts with the given prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PairComp<A, B> {
-  /// A component yielded by the left key.
-  Left(A),
-  /// Explicit separator between left and right key components.
-  Sep,
-  /// A component yielded by the right key.
-  Right(B),
-}
+/// - **Prefix left-key lookup** via [`PairKey::prefix`] (`Left(..)`), which matches all entries
+///   whose left key starts with the given prefix.
+pub type PairComp<A, B> = Among<A, (), B>;
 
 enum PairKeyMode<'a, R: RadixKey + ?Sized> {
   Full(&'a R),
@@ -63,7 +58,8 @@ pub struct PairKey<'a, L: RadixKey + ?Sized, R: RadixKey + ?Sized> {
 }
 
 impl<'a, L: RadixKey + ?Sized, R: RadixKey + ?Sized> PairKey<'a, L, R> {
-  /// Constructs a full composite key `(left, right)` yielding `Left(..)`, `Sep`, `Right(..)`.
+  /// Constructs a full composite key `(left, right)` yielding `Left(..)`, `Middle(())`,
+  /// `Right(..)`.
   #[inline]
   pub const fn full(left: &'a L, right: &'a R) -> Self {
     Self {
@@ -72,7 +68,7 @@ impl<'a, L: RadixKey + ?Sized, R: RadixKey + ?Sized> PairKey<'a, L, R> {
     }
   }
 
-  /// Constructs an exact left-key prefix yielding `Left(..)` followed by `Sep`.
+  /// Constructs an exact left-key prefix yielding `Left(..)` followed by `Middle(())`.
   ///
   /// Walking a trie with this prefix yields every entry whose left key equals `left` exactly,
   /// without matching keys that merely start with `left`.
@@ -118,7 +114,7 @@ impl<'a, L: RadixKey + ?Sized, R: RadixKey + ?Sized> Iterator for PairKeyIter<'a
     match &mut self.state {
       PairIterState::Left { iter, next } => {
         if let Some(c) = iter.next() {
-          return Some(PairComp::Left(c));
+          return Some(Among::Left(c));
         }
         match *next {
           PairKeyMode::Prefix => {
@@ -127,17 +123,17 @@ impl<'a, L: RadixKey + ?Sized, R: RadixKey + ?Sized> Iterator for PairKeyIter<'a
           }
           PairKeyMode::Exact => {
             self.state = PairIterState::Done;
-            Some(PairComp::Sep)
+            Some(Among::Middle(()))
           }
           PairKeyMode::Full(right) => {
             self.state = PairIterState::Right(right.components());
-            Some(PairComp::Sep)
+            Some(Among::Middle(()))
           }
         }
       }
       PairIterState::Right(iter) => {
         if let Some(c) = iter.next() {
-          Some(PairComp::Right(c))
+          Some(Among::Right(c))
         } else {
           self.state = PairIterState::Done;
           None
@@ -175,22 +171,22 @@ impl<L: RadixKey + ?Sized, R: RadixKey + ?Sized> RadixKey for PairKey<'_, L, R> 
   #[inline]
   fn to_owned(c: Self::Component<'_>) -> Self::Owned {
     match c {
-      PairComp::Left(l) => PairComp::Left(L::to_owned(l)),
-      PairComp::Sep => PairComp::Sep,
-      PairComp::Right(r) => PairComp::Right(R::to_owned(r)),
+      Among::Left(l) => Among::Left(L::to_owned(l)),
+      Among::Middle(()) => Among::Middle(()),
+      Among::Right(r) => Among::Right(R::to_owned(r)),
     }
   }
 
   #[inline]
   fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
     match (owned, walked) {
-      (PairComp::Left(o), PairComp::Left(w)) => L::compare(o, w),
-      (PairComp::Left(_), PairComp::Sep | PairComp::Right(_)) => Ordering::Less,
-      (PairComp::Sep, PairComp::Left(_)) => Ordering::Greater,
-      (PairComp::Sep, PairComp::Sep) => Ordering::Equal,
-      (PairComp::Sep, PairComp::Right(_)) => Ordering::Less,
-      (PairComp::Right(_), PairComp::Left(_) | PairComp::Sep) => Ordering::Greater,
-      (PairComp::Right(o), PairComp::Right(w)) => R::compare(o, w),
+      (Among::Left(o), Among::Left(w)) => L::compare(o, w),
+      (Among::Left(_), Among::Middle(()) | Among::Right(_)) => Ordering::Less,
+      (Among::Middle(()), Among::Left(_)) => Ordering::Greater,
+      (Among::Middle(()), Among::Middle(())) => Ordering::Equal,
+      (Among::Middle(()), Among::Right(_)) => Ordering::Less,
+      (Among::Right(_), Among::Left(_) | Among::Middle(())) => Ordering::Greater,
+      (Among::Right(o), Among::Right(w)) => R::compare(o, w),
     }
   }
 }

@@ -19,6 +19,7 @@ pub mod sync;
 mod table;
 pub mod unsync;
 
+pub use among::{self, Among};
 pub use error::Error;
 pub use index::{
   IndexSet, KeyExtractor, MultiIndex, MultiIndexTxn, MultiKeyExtractor, PrimaryKey, SecondaryIndex,

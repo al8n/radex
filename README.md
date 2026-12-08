@@ -51,9 +51,10 @@ S (user-defined Schema struct)
 
 - **Strongly typed schemas & zero reflection.** Tables and indexes are ordinary Rust types—no
   string table names, no `Box<dyn Any>` downcasts, and compile-time primary-key uniqueness.
-- **Zero-copy composite keys via `PairComp<A, B>`.** Non-unique secondary and multi-value indexes
-  combine `(IndexKey, PrimaryKey)` using an unambiguous `Left(A) | Sep | Right(B)` separator,
-  eliminating null-byte escaping bugs and supporting heterogeneous `RadixKey` component types.
+- **Zero-copy composite keys via [`among::Among`] (`PairComp<A, B>`).** Non-unique secondary and
+  multi-value indexes combine `(IndexKey, PrimaryKey)` using `Among<A, (), B>`
+  (`Left(A) < Middle(()) < Right(B)`), eliminating null-byte escaping bugs and supporting
+  heterogeneous `RadixKey` component types.
 - **O(1) snapshots & multi-table atomic transactions.** Reads load an immutable `Arc<S>` snapshot
   without blocking writers; writes build lazy per-table transactions and publish atomically via
   **commit → publish → notify**.
