@@ -1,40 +1,21 @@
 [workspace]
-members = [".", "radex-derive"]
+members = ["radex", "radex-derive"]
 resolver = "3"
 
-[package]
-name = "radex"
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 repository = "https://github.com/al8n/radex"
 homepage = "https://github.com/al8n/radex"
-documentation = "https://docs.rs/radex"
-description = "A typed, lock-free MVCC in-memory multi-index database built on persistent radix tries (iradix) — O(1) snapshots, prefix queries, and reactive watches."
 license = "MIT OR Apache-2.0"
-categories = ["database-implementations", "data-structures", "no-std", "concurrency"]
-keywords = ["memdb", "mvcc", "radix", "in-memory", "database"]
 
-[features]
-default = ["std"]
-std = ["alloc", "among/std", "iradix/std", "dep:arc-swap"]
-alloc = ["iradix/alloc"]
-watch = ["iradix/watch"]
-future = ["watch", "iradix/future"]
-tokio = ["future", "iradix/tokio"]
-smol = ["future", "iradix/smol"]
-triomphe = ["iradix/triomphe"]
-derive = ["dep:radex-derive"]
-
-[dependencies]
+[workspace.dependencies]
 among = { version = "1", default-features = false }
+arc-swap = "1"
 iradix = { version = "0.3", default-features = false, features = ["alloc"] }
-arc-swap = { version = "1", optional = true }
-radex-derive = { version = "0.1", path = "radex-derive", optional = true }
-
-[dev-dependencies]
+proc-macro2 = "1"
+quote = "1"
+radex-derive = { version = "0.1", path = "radex-derive" }
+syn = { version = "2", features = ["full"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
-
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
