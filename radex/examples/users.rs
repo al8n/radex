@@ -242,8 +242,9 @@ fn main() -> Result<(), Error> {
 
   // New wait-free snapshot observes the committed state with full compile-time typing.
   let snap = db.read();
-  let alice = snap.users.get(&1);
-  let by_email = snap.users.indexes().email.get("alice@example.com");
+  let alice = snap.users.get(&1u64);
+  let email = String::from("alice@example.com");
+  let by_email = snap.users.indexes().email.get(&email);
   let admin_count = snap.users.indexes().role.count_exact("admin");
   let admins: Vec<&UserRow> = snap.users.indexes().role.iter_exact("admin").collect();
   let rust_devs: Vec<&UserRow> = snap.users.indexes().tags.iter_prefix("rust").collect();

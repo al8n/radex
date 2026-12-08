@@ -40,7 +40,7 @@ pub use iradix::TokioRuntime;
 #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
 pub use iradix::sync::Watch;
 pub use iradix::{self, RadixKey};
-pub use key::OwnedKey;
+pub use key::{OwnedKey, QueryKey};
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use radex_derive::{Schema, TableIndex};

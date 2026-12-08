@@ -6,7 +6,7 @@ use iradix::{
   sync::{Radix, Txn as RadixTxn},
 };
 
-use crate::{Error, PrimaryKey, TableIndex};
+use crate::{Error, PrimaryKey, QueryKey, TableIndex};
 
 /// A strongly typed, immutable, `O(1)`-clone in-memory table backed by persistent `iradix` tries.
 ///
@@ -49,9 +49,12 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
     self.primary.is_empty()
   }
 
-  /// Looks up a row by its primary key.
+  /// Looks up a row by its primary key using any compatible [`QueryKey`].
   #[inline]
-  pub fn get(&self, pk: &Pk::Key) -> Option<&Row> {
+  pub fn get<Q>(&self, pk: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
     self.primary.get(pk)
   }
 
@@ -151,9 +154,13 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     self.len() == 0
   }
 
-  /// Looks up a row by primary key, reflecting staged uncommitted writes.
+  /// Looks up a row by primary key using any compatible [`QueryKey`], reflecting staged
+  /// uncommitted writes.
   #[inline]
-  pub fn get(&self, pk: &Pk::Key) -> Option<&Row> {
+  pub fn get<Q>(&self, pk: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
     match &self.inner {
       TxnInner::Clean(table) => table.get(pk),
       TxnInner::Dirty { primary, .. } => primary.get(pk),
@@ -187,8 +194,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   }
 
   /// Removes the row identified by `pk` from the primary and all secondary indexes.
-  pub fn remove(&mut self, _pk: &Pk::Key) -> Option<Row>
+  pub fn remove<Q>(&mut self, _pk: &Q) -> Option<Row>
   where
+    Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
     let (_primary, _indexes) = self.ensure_dirty();

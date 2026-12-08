@@ -6,7 +6,7 @@ use iradix::{
   sync::{Radix, Txn as RadixTxn},
 };
 
-use crate::{Bucket, Error};
+use crate::{Bucket, Error, QueryKey};
 
 /// Extracts the unique primary key from a row.
 ///
@@ -259,15 +259,21 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
     &self.trie
   }
 
-  /// Looks up a row by exact unique key.
+  /// Looks up a row by exact unique key using any compatible [`QueryKey`].
   #[inline]
-  pub fn get(&self, key: &E::Key) -> Option<&Row> {
+  pub fn get<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self.trie.get(key)
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
   #[inline]
-  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Row> {
+  pub fn iter_prefix<'a, Q>(&'a self, prefix: &Q) -> impl Iterator<Item = &'a Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self.trie.descendants_inclusive(prefix)
   }
 }
@@ -387,25 +393,37 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
 
   /// Returns the [`Bucket`] stored at exact `key`, if any.
   #[inline]
-  pub fn get_bucket(&self, key: &E::Key) -> Option<&Bucket<Row>> {
+  pub fn get_bucket<Q>(&self, key: &Q) -> Option<&Bucket<Row>>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self.trie.get(key)
   }
 
   /// Returns the number of rows matching `key` exactly in `O(1)` bucket time.
   #[inline]
-  pub fn count_exact(&self, key: &E::Key) -> usize {
+  pub fn count_exact<Q>(&self, key: &Q) -> usize
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self.trie.get(key).map_or(0, Bucket::len)
   }
 
   /// Iterates over all rows matching `key` exactly.
   #[inline]
-  pub fn iter_exact<'a>(&'a self, key: &E::Key) -> impl Iterator<Item = &'a Row> {
+  pub fn iter_exact<'a, Q>(&'a self, key: &Q) -> impl Iterator<Item = &'a Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self.trie.get(key).into_iter().flat_map(Bucket::iter)
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
   #[inline]
-  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Row> {
+  pub fn iter_prefix<'a, Q>(&'a self, prefix: &Q) -> impl Iterator<Item = &'a Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self
       .trie
       .descendants_inclusive(prefix)
@@ -531,25 +549,37 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
 
   /// Returns the [`Bucket`] stored at exact `key`, if any.
   #[inline]
-  pub fn get_bucket(&self, key: &E::Key) -> Option<&Bucket<Row>> {
+  pub fn get_bucket<Q>(&self, key: &Q) -> Option<&Bucket<Row>>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self.trie.get(key)
   }
 
   /// Returns the number of rows indexed under exact `key` in `O(1)` bucket time.
   #[inline]
-  pub fn count_exact(&self, key: &E::Key) -> usize {
+  pub fn count_exact<Q>(&self, key: &Q) -> usize
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self.trie.get(key).map_or(0, Bucket::len)
   }
 
   /// Iterates over all rows indexed under exact `key`.
   #[inline]
-  pub fn iter_exact<'a>(&'a self, key: &E::Key) -> impl Iterator<Item = &'a Row> {
+  pub fn iter_exact<'a, Q>(&'a self, key: &Q) -> impl Iterator<Item = &'a Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self.trie.get(key).into_iter().flat_map(Bucket::iter)
   }
 
   /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches).
   #[inline]
-  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Row> {
+  pub fn iter_prefix<'a, Q>(&'a self, prefix: &Q) -> impl Iterator<Item = &'a Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
     self
       .trie
       .descendants_inclusive(prefix)
