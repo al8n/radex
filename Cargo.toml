@@ -1,0 +1,33 @@
+[package]
+name = "radex"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/al8n/radex"
+homepage = "https://github.com/al8n/radex"
+documentation = "https://docs.rs/radex"
+description = "A typed, lock-free MVCC in-memory multi-index database built on persistent radix tries (iradix) — O(1) snapshots, prefix queries, and reactive watches."
+license = "MIT OR Apache-2.0"
+categories = ["database-implementations", "data-structures", "no-std", "concurrency"]
+keywords = ["memdb", "mvcc", "radix", "in-memory", "database"]
+
+[features]
+default = ["std"]
+std = ["alloc", "iradix/std", "dep:arc-swap"]
+alloc = ["iradix/alloc"]
+watch = ["iradix/watch"]
+future = ["watch", "iradix/future"]
+tokio = ["future", "iradix/tokio"]
+smol = ["future", "iradix/smol"]
+triomphe = ["iradix/triomphe"]
+
+[dependencies]
+iradix = { version = "0.3", default-features = false, features = ["alloc"] }
+arc-swap = { version = "1", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
