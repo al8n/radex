@@ -1,9 +1,11 @@
-/// A multi-table database state snapshot managed by [`Radex`](crate::unsync::Radex).
+/// A multi-table database state snapshot managed by `sync::Radex` (with the `std` feature) or
+/// [`unsync::Radex`](crate::unsync::Radex).
 ///
 /// Implement `Schema` on a user-defined struct whose fields are [`Table`](crate::Table)s.
-/// Cloning a `Schema` is expected to be `O(1)` via structural sharing of the underlying
-/// `iradix` tries.
-pub trait Schema: Clone + Send + Sync + 'static {
+/// No `Send`, `Sync`, `'static`, or `Clone` supertraits are imposed here; concurrency and
+/// snapshot-cloning bounds live only on the specific [`Radex`](crate::unsync::Radex) operations
+/// that require them.
+pub trait Schema {
   /// Working transaction state opened for a single writer.
   ///
   /// Wrap per-table transactions in [`LazyTableTxn`](crate::LazyTableTxn) so untouched tables

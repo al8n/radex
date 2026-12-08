@@ -11,7 +11,6 @@ homepage = "https://github.com/al8n/radex"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-among = { version = "1", default-features = false }
 arc-swap = "1"
 iradix = { version = "0.3", default-features = false, features = ["alloc"] }
 proc-macro2 = "1"

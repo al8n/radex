@@ -13,7 +13,7 @@ use crate::{Error, IndexSet, PrimaryKey};
 /// - `Row`: stored row type (wrapped in `Arc<Row>` so snapshots share rows without cloning `Row`
 ///   and the borrow checker prevents in-place mutation).
 /// - `Pk`: [`PrimaryKey`] extractor identifying the table's unique primary key.
-/// - `Idx`: [`IndexSet`] holding all secondary indexes (defaults to `()`).
+/// - `Idx`: secondary index container (defaults to `()`; no bound on the type declaration).
 pub struct Table<Row, Pk: PrimaryKey<Row>, Idx = ()> {
   primary: Radix<<Pk::Key as RadixKey>::Owned, Arc<Row>>,
   indexes: Idx,
@@ -39,13 +39,13 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
 
   /// Returns the number of rows stored in this table.
   #[inline]
-  pub fn len(&self) -> usize {
+  pub const fn len(&self) -> usize {
     self.primary.len()
   }
 
   /// Returns `true` if the table contains no rows.
   #[inline]
-  pub fn is_empty(&self) -> bool {
+  pub const fn is_empty(&self) -> bool {
     self.primary.is_empty()
   }
 
@@ -68,7 +68,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk::Key>> Table<Row, Pk, Idx> {
+impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> Table<Row, Pk, Idx> {
   /// Opens an eager write transaction against this table.
   #[inline]
   pub fn txn(&self) -> TableTxn<Row, Pk, Idx> {
@@ -81,7 +81,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk::Key>> Table<Row, Pk, Idx> 
 
   /// Opens a lazy write transaction that allocates nothing unless mutated.
   #[inline]
-  pub fn lazy_txn(&self) -> LazyTableTxn<Row, Pk, Idx> {
+  pub fn lazy_txn(&self) -> LazyTableTxn<Row, Pk, Idx>
+  where
+    Idx: Clone,
+  {
     LazyTableTxn::Clean(self.clone())
   }
 
@@ -114,13 +117,13 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx> {
 }
 
 /// Active write transaction handle for a single [`Table`].
-pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk::Key>> {
+pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> {
   primary: RadixTxn<<Pk::Key as RadixKey>::Owned, Arc<Row>>,
   indexes: Idx::Txn,
   _marker: PhantomData<fn() -> Pk>,
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk::Key>> TableTxn<Row, Pk, Idx> {
+impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> TableTxn<Row, Pk, Idx> {
   /// Returns a shared reference to the staged primary trie transaction.
   #[inline]
   pub fn primary(&self) -> &RadixTxn<<Pk::Key as RadixKey>::Owned, Arc<Row>> {
@@ -158,14 +161,14 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk::Key>> TableTxn<Row, Pk, Id
 ///
 /// Tables untouched during a multi-table write transaction remain [`Clean`](Self::Clean) and
 /// return their original `O(1)`-cloned [`Table`] untouched on commit.
-pub enum LazyTableTxn<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk::Key>> {
+pub enum LazyTableTxn<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> {
   /// Table has not been mutated in this transaction.
   Clean(Table<Row, Pk, Idx>),
   /// Table has an active [`TableTxn`] with staged mutations.
   Dirty(TableTxn<Row, Pk, Idx>),
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk::Key>> LazyTableTxn<Row, Pk, Idx> {
+impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> LazyTableTxn<Row, Pk, Idx> {
   /// Returns `true` if this table has been opened for mutation in the current transaction.
   #[inline]
   pub const fn is_dirty(&self) -> bool {

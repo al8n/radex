@@ -43,7 +43,7 @@ S (user-defined Schema struct)
 │    ├── primary: Radix<PkC, Arc<User>>
 │    └── indexes: UserIndexes
 │         ├── email: UniqueIndex<User, EmailKey>
-│         └── tags:  MultiIndex<User, TagKey, UserId>   (PairComp<TagC, PkC>)
+│         └── tags:  MultiIndex<User, TagKey>           (Radix<TagC, Bucket<User>>)
 └── sessions: Table<Session, SessionId, SessionIndexes>
 ```
 
@@ -51,10 +51,10 @@ S (user-defined Schema struct)
 
 - **Strongly typed schemas & zero reflection.** Tables and indexes are ordinary Rust types—no
   string table names, no `Box<dyn Any>` downcasts, and compile-time primary-key uniqueness.
-- **Zero-copy composite keys via [`among::Among`] (`PairComp<A, B>`).** Non-unique secondary and
-  multi-value indexes combine `(IndexKey, PrimaryKey)` using `Among<A, (), B>`
-  (`Left(A) < Middle(()) < Right(B)`), eliminating null-byte escaping bugs and supporting
-  heterogeneous `RadixKey` component types.
+- **Zero key encoding via native `iradix::RadixKey` + `Bucket<Row>`.** Every primary, unique,
+  secondary, and multi-value index walks native `RadixKey` components directly—zero byte
+  serialization, zero delimiter escaping, and zero extra container allocation for single-row
+  buckets (`Bucket::Single(Arc<Row>)`).
 - **O(1) snapshots & multi-table atomic transactions.** Reads load an immutable `Arc<S>` snapshot
   without blocking writers; writes build lazy per-table transactions and publish atomically via
   **commit → publish → notify**.

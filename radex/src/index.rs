@@ -6,7 +6,7 @@ use iradix::{
   sync::{Radix, Txn as RadixTxn},
 };
 
-use crate::{Error, PairComp};
+use crate::{Bucket, Error};
 
 /// Extracts the unique primary key from a row.
 ///
@@ -78,8 +78,9 @@ pub trait MultiKeyExtractor<Row> {
 /// [`Table`](crate::Table).
 ///
 /// Read queries bypass this trait and call strongly typed methods directly on [`UniqueIndex`],
-/// [`SecondaryIndex`], or [`MultiIndex`].
-pub trait IndexSet<Row, Pk: RadixKey + ?Sized>: Clone {
+/// [`SecondaryIndex`], or [`MultiIndex`]. No `Clone` supertrait is imposed here; cloning bounds
+/// live only on the table methods that clone snapshots.
+pub trait IndexSet<Row, Pk: PrimaryKey<Row>> {
   /// Per-transaction staged mutation state for this index or set of indexes.
   type Txn;
 
@@ -87,13 +88,13 @@ pub trait IndexSet<Row, Pk: RadixKey + ?Sized>: Clone {
   fn begin(&self) -> Self::Txn;
 
   /// Inserts a brand-new row into every index in this set.
-  fn insert(txn: &mut Self::Txn, pk: &Pk, row: &Arc<Row>) -> Result<(), Error>;
+  fn insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Arc<Row>) -> Result<(), Error>;
 
   /// Updates an existing row across every index in this set (diffing old vs. new keys).
-  fn update(txn: &mut Self::Txn, pk: &Pk, old: &Row, new: &Arc<Row>) -> Result<(), Error>;
+  fn update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Arc<Row>) -> Result<(), Error>;
 
   /// Removes an existing row from every index in this set.
-  fn remove(txn: &mut Self::Txn, pk: &Pk, old: &Row);
+  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row);
 
   /// Finalizes staged mutations into the next immutable index set without firing watches.
   fn commit(txn: Self::Txn) -> Self;
@@ -104,24 +105,24 @@ pub trait IndexSet<Row, Pk: RadixKey + ?Sized>: Clone {
   fn notify_changes_since(&self, old: &Self);
 }
 
-impl<Row, Pk: RadixKey + ?Sized> IndexSet<Row, Pk> for () {
+impl<Row, Pk: PrimaryKey<Row>> IndexSet<Row, Pk> for () {
   type Txn = ();
 
   #[inline]
   fn begin(&self) -> Self::Txn {}
 
   #[inline]
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk, _row: &Arc<Row>) -> Result<(), Error> {
+  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Arc<Row>) -> Result<(), Error> {
     Ok(())
   }
 
   #[inline]
-  fn update(_txn: &mut Self::Txn, _pk: &Pk, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
+  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
     Ok(())
   }
 
   #[inline]
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk, _old: &Row) {}
+  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row) {}
 
   #[inline]
   fn commit(_txn: Self::Txn) -> Self {}
@@ -133,7 +134,7 @@ impl<Row, Pk: RadixKey + ?Sized> IndexSet<Row, Pk> for () {
 
 macro_rules! impl_index_set_tuple {
   ($(($idx:tt, $T:ident)),+ $(,)?) => {
-    impl<Row, Pk: RadixKey + ?Sized, $($T: IndexSet<Row, Pk>),+> IndexSet<Row, Pk> for ($($T,)+) {
+    impl<Row, Pk: PrimaryKey<Row>, $($T: IndexSet<Row, Pk>),+> IndexSet<Row, Pk> for ($($T,)+) {
       type Txn = ($($T::Txn,)+);
 
       #[inline]
@@ -142,19 +143,19 @@ macro_rules! impl_index_set_tuple {
       }
 
       #[inline]
-      fn insert(txn: &mut Self::Txn, pk: &Pk, row: &Arc<Row>) -> Result<(), Error> {
+      fn insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Arc<Row>) -> Result<(), Error> {
         $($T::insert(&mut txn.$idx, pk, row)?;)+
         Ok(())
       }
 
       #[inline]
-      fn update(txn: &mut Self::Txn, pk: &Pk, old: &Row, new: &Arc<Row>) -> Result<(), Error> {
+      fn update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Arc<Row>) -> Result<(), Error> {
         $($T::update(&mut txn.$idx, pk, old, new)?;)+
         Ok(())
       }
 
       #[inline]
-      fn remove(txn: &mut Self::Txn, pk: &Pk, old: &Row) {
+      fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row) {
         $($T::remove(&mut txn.$idx, pk, old);)+
       }
 
@@ -198,7 +199,8 @@ impl_index_set_tuple!(
   (7, I7)
 );
 
-/// A unique secondary index mapping `E::Key -> Arc<Row>`.
+/// A unique secondary index mapping `E::Key -> Arc<Row>` directly over `iradix::sync::Radix`
+/// with zero key encoding.
 pub struct UniqueIndex<Row, E: KeyExtractor<Row>> {
   trie: Radix<<E::Key as RadixKey>::Owned, Arc<Row>>,
   _marker: PhantomData<fn() -> (Row, E)>,
@@ -213,6 +215,18 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
     }
   }
 
+  /// Returns the number of indexed rows.
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.trie.len()
+  }
+
+  /// Returns `true` if no rows are indexed.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.trie.is_empty()
+  }
+
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
   pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Arc<Row>> {
@@ -225,10 +239,10 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
     self.trie.get(key)
   }
 
-  /// Iterates over all rows whose key starts with `prefix`.
-  pub fn iter_prefix<'a>(&'a self, _prefix: &'a E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
-    let _ = &self.trie;
-    core::iter::empty()
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
+  #[inline]
+  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+    self.trie.descendants_inclusive(prefix)
   }
 }
 
@@ -263,7 +277,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
   }
 }
 
-impl<Row, Pk: RadixKey + ?Sized, E: KeyExtractor<Row>> IndexSet<Row, Pk> for UniqueIndex<Row, E> {
+impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> IndexSet<Row, Pk> for UniqueIndex<Row, E> {
   type Txn = UniqueIndexTxn<Row, E>;
 
   #[inline]
@@ -274,15 +288,15 @@ impl<Row, Pk: RadixKey + ?Sized, E: KeyExtractor<Row>> IndexSet<Row, Pk> for Uni
     }
   }
 
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk, _row: &Arc<Row>) -> Result<(), Error> {
+  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Arc<Row>) -> Result<(), Error> {
     todo!("UniqueIndex::insert: extract key, enforce uniqueness / ALLOW_MISSING, insert into trie")
   }
 
-  fn update(_txn: &mut Self::Txn, _pk: &Pk, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
+  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
     todo!("UniqueIndex::update: diff old vs new key, delete stale key, enforce uniqueness")
   }
 
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk, _old: &Row) {
+  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row) {
     todo!("UniqueIndex::remove: extract old key and remove from trie")
   }
 
@@ -301,13 +315,13 @@ impl<Row, Pk: RadixKey + ?Sized, E: KeyExtractor<Row>> IndexSet<Row, Pk> for Uni
   }
 }
 
-/// A non-unique secondary index mapping `(E::Key, Pk) -> Arc<Row>` via [`PairComp`].
-pub struct SecondaryIndex<Row, E: KeyExtractor<Row>, Pk: RadixKey + ?Sized> {
-  trie: Radix<PairComp<<E::Key as RadixKey>::Owned, Pk::Owned>, Arc<Row>>,
-  _marker: PhantomData<fn() -> (Row, E, *const Pk)>,
+/// A non-unique secondary index mapping `E::Key -> Bucket<Row>` with zero key encoding.
+pub struct SecondaryIndex<Row, E: KeyExtractor<Row>> {
+  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: KeyExtractor<Row>, Pk: RadixKey + ?Sized> SecondaryIndex<Row, E, Pk> {
+impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   /// Creates an empty non-unique secondary index.
   pub fn new() -> Self {
     Self {
@@ -316,27 +330,53 @@ impl<Row, E: KeyExtractor<Row>, Pk: RadixKey + ?Sized> SecondaryIndex<Row, E, Pk
     }
   }
 
+  /// Returns the number of distinct indexed keys.
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.trie.len()
+  }
+
+  /// Returns `true` if no keys are indexed.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.trie.is_empty()
+  }
+
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
-  pub fn trie(&self) -> &Radix<PairComp<<E::Key as RadixKey>::Owned, Pk::Owned>, Arc<Row>> {
+  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
     &self.trie
   }
 
-  /// Iterates over all rows matching `key` exactly (using [`PairKey::exact`](crate::PairKey::exact)).
-  pub fn iter_exact<'a>(&'a self, _key: &'a E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
-    let _ = &self.trie;
-    core::iter::empty()
+  /// Returns the [`Bucket`] stored at exact `key`, if any.
+  #[inline]
+  pub fn get_bucket(&self, key: &E::Key) -> Option<&Bucket<Row>> {
+    self.trie.get(key)
   }
 
-  /// Iterates over all rows whose key starts with `prefix`
-  /// (using [`PairKey::prefix`](crate::PairKey::prefix)).
-  pub fn iter_prefix<'a>(&'a self, _prefix: &'a E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
-    let _ = &self.trie;
-    core::iter::empty()
+  /// Returns the number of rows matching `key` exactly in `O(1)` bucket time.
+  #[inline]
+  pub fn count_exact(&self, key: &E::Key) -> usize {
+    self.trie.get(key).map_or(0, Bucket::len)
+  }
+
+  /// Iterates over all rows matching `key` exactly.
+  #[inline]
+  pub fn iter_exact<'a>(&'a self, key: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+    self.trie.get(key).into_iter().flat_map(Bucket::iter)
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
+  #[inline]
+  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+    self
+      .trie
+      .descendants_inclusive(prefix)
+      .flat_map(Bucket::iter)
   }
 }
 
-impl<Row, E: KeyExtractor<Row>, Pk: RadixKey + ?Sized> Clone for SecondaryIndex<Row, E, Pk> {
+impl<Row, E: KeyExtractor<Row>> Clone for SecondaryIndex<Row, E> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -346,7 +386,7 @@ impl<Row, E: KeyExtractor<Row>, Pk: RadixKey + ?Sized> Clone for SecondaryIndex<
   }
 }
 
-impl<Row, E: KeyExtractor<Row>, Pk: RadixKey + ?Sized> Default for SecondaryIndex<Row, E, Pk> {
+impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
   #[inline]
   fn default() -> Self {
     Self::new()
@@ -354,23 +394,21 @@ impl<Row, E: KeyExtractor<Row>, Pk: RadixKey + ?Sized> Default for SecondaryInde
 }
 
 /// Active write transaction handle for a [`SecondaryIndex`].
-pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>, Pk: RadixKey + ?Sized> {
-  trie: RadixTxn<PairComp<<E::Key as RadixKey>::Owned, Pk::Owned>, Arc<Row>>,
-  _marker: PhantomData<fn() -> (Row, E, *const Pk)>,
+pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
+  trie: RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: KeyExtractor<Row>, Pk: RadixKey + ?Sized> SecondaryIndexTxn<Row, E, Pk> {
+impl<Row, E: KeyExtractor<Row>> SecondaryIndexTxn<Row, E> {
   /// Returns a shared reference to the staged radix transaction.
   #[inline]
-  pub fn trie(&self) -> &RadixTxn<PairComp<<E::Key as RadixKey>::Owned, Pk::Owned>, Arc<Row>> {
+  pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>> {
     &self.trie
   }
 }
 
-impl<Row, Pk: RadixKey + ?Sized, E: KeyExtractor<Row>> IndexSet<Row, Pk>
-  for SecondaryIndex<Row, E, Pk>
-{
-  type Txn = SecondaryIndexTxn<Row, E, Pk>;
+impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> IndexSet<Row, Pk> for SecondaryIndex<Row, E> {
+  type Txn = SecondaryIndexTxn<Row, E>;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
@@ -380,16 +418,16 @@ impl<Row, Pk: RadixKey + ?Sized, E: KeyExtractor<Row>> IndexSet<Row, Pk>
     }
   }
 
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk, _row: &Arc<Row>) -> Result<(), Error> {
-    todo!("SecondaryIndex::insert: extract key and insert PairKey::full(key, pk)")
+  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Arc<Row>) -> Result<(), Error> {
+    todo!("SecondaryIndex::insert: extract key and insert row into Bucket at key")
   }
 
-  fn update(_txn: &mut Self::Txn, _pk: &Pk, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
-    todo!("SecondaryIndex::update: diff old vs new key and update PairKey::full(key, pk)")
+  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
+    todo!("SecondaryIndex::update: diff old vs new key and update Bucket entries")
   }
 
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk, _old: &Row) {
-    todo!("SecondaryIndex::remove: extract old key and remove PairKey::full(old_key, pk)")
+  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row) {
+    todo!("SecondaryIndex::remove: extract old key and remove row from Bucket (prune if empty)")
   }
 
   #[inline]
@@ -407,13 +445,14 @@ impl<Row, Pk: RadixKey + ?Sized, E: KeyExtractor<Row>> IndexSet<Row, Pk>
   }
 }
 
-/// A one-to-many secondary index mapping each `(key, Pk) -> Arc<Row>` via [`PairComp`].
-pub struct MultiIndex<Row, E: MultiKeyExtractor<Row>, Pk: RadixKey + ?Sized> {
-  trie: Radix<PairComp<<E::Key as RadixKey>::Owned, Pk::Owned>, Arc<Row>>,
-  _marker: PhantomData<fn() -> (Row, E, *const Pk)>,
+/// A one-to-many secondary index mapping each extracted `E::Key -> Bucket<Row>` with zero key
+/// encoding.
+pub struct MultiIndex<Row, E: MultiKeyExtractor<Row>> {
+  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: MultiKeyExtractor<Row>, Pk: RadixKey + ?Sized> MultiIndex<Row, E, Pk> {
+impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   /// Creates an empty multi-value secondary index.
   pub fn new() -> Self {
     Self {
@@ -422,26 +461,53 @@ impl<Row, E: MultiKeyExtractor<Row>, Pk: RadixKey + ?Sized> MultiIndex<Row, E, P
     }
   }
 
+  /// Returns the number of distinct indexed keys.
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.trie.len()
+  }
+
+  /// Returns `true` if no keys are indexed.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.trie.is_empty()
+  }
+
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
-  pub fn trie(&self) -> &Radix<PairComp<<E::Key as RadixKey>::Owned, Pk::Owned>, Arc<Row>> {
+  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
     &self.trie
   }
 
-  /// Iterates over all rows indexed under exact `key`.
-  pub fn iter_exact<'a>(&'a self, _key: &'a E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
-    let _ = &self.trie;
-    core::iter::empty()
+  /// Returns the [`Bucket`] stored at exact `key`, if any.
+  #[inline]
+  pub fn get_bucket(&self, key: &E::Key) -> Option<&Bucket<Row>> {
+    self.trie.get(key)
   }
 
-  /// Iterates over all rows having a key starting with `prefix`.
-  pub fn iter_prefix<'a>(&'a self, _prefix: &'a E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
-    let _ = &self.trie;
-    core::iter::empty()
+  /// Returns the number of rows indexed under exact `key` in `O(1)` bucket time.
+  #[inline]
+  pub fn count_exact(&self, key: &E::Key) -> usize {
+    self.trie.get(key).map_or(0, Bucket::len)
+  }
+
+  /// Iterates over all rows indexed under exact `key`.
+  #[inline]
+  pub fn iter_exact<'a>(&'a self, key: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+    self.trie.get(key).into_iter().flat_map(Bucket::iter)
+  }
+
+  /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches).
+  #[inline]
+  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+    self
+      .trie
+      .descendants_inclusive(prefix)
+      .flat_map(Bucket::iter)
   }
 }
 
-impl<Row, E: MultiKeyExtractor<Row>, Pk: RadixKey + ?Sized> Clone for MultiIndex<Row, E, Pk> {
+impl<Row, E: MultiKeyExtractor<Row>> Clone for MultiIndex<Row, E> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -451,7 +517,7 @@ impl<Row, E: MultiKeyExtractor<Row>, Pk: RadixKey + ?Sized> Clone for MultiIndex
   }
 }
 
-impl<Row, E: MultiKeyExtractor<Row>, Pk: RadixKey + ?Sized> Default for MultiIndex<Row, E, Pk> {
+impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
   #[inline]
   fn default() -> Self {
     Self::new()
@@ -459,23 +525,21 @@ impl<Row, E: MultiKeyExtractor<Row>, Pk: RadixKey + ?Sized> Default for MultiInd
 }
 
 /// Active write transaction handle for a [`MultiIndex`].
-pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>, Pk: RadixKey + ?Sized> {
-  trie: RadixTxn<PairComp<<E::Key as RadixKey>::Owned, Pk::Owned>, Arc<Row>>,
-  _marker: PhantomData<fn() -> (Row, E, *const Pk)>,
+pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
+  trie: RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: MultiKeyExtractor<Row>, Pk: RadixKey + ?Sized> MultiIndexTxn<Row, E, Pk> {
+impl<Row, E: MultiKeyExtractor<Row>> MultiIndexTxn<Row, E> {
   /// Returns a shared reference to the staged radix transaction.
   #[inline]
-  pub fn trie(&self) -> &RadixTxn<PairComp<<E::Key as RadixKey>::Owned, Pk::Owned>, Arc<Row>> {
+  pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>> {
     &self.trie
   }
 }
 
-impl<Row, Pk: RadixKey + ?Sized, E: MultiKeyExtractor<Row>> IndexSet<Row, Pk>
-  for MultiIndex<Row, E, Pk>
-{
-  type Txn = MultiIndexTxn<Row, E, Pk>;
+impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> IndexSet<Row, Pk> for MultiIndex<Row, E> {
+  type Txn = MultiIndexTxn<Row, E>;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
@@ -485,16 +549,16 @@ impl<Row, Pk: RadixKey + ?Sized, E: MultiKeyExtractor<Row>> IndexSet<Row, Pk>
     }
   }
 
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk, _row: &Arc<Row>) -> Result<(), Error> {
-    todo!("MultiIndex::insert: iterate extracted keys and insert each PairKey::full(key, pk)")
+  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Arc<Row>) -> Result<(), Error> {
+    todo!("MultiIndex::insert: iterate extracted keys and insert row into each Bucket")
   }
 
-  fn update(_txn: &mut Self::Txn, _pk: &Pk, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
-    todo!("MultiIndex::update: diff old vs new extracted keys and update trie entries")
+  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
+    todo!("MultiIndex::update: diff old vs new extracted keys and update Bucket entries")
   }
 
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk, _old: &Row) {
-    todo!("MultiIndex::remove: remove each PairKey::full(old_key, pk)")
+  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row) {
+    todo!("MultiIndex::remove: remove row from each Bucket for old extracted keys")
   }
 
   #[inline]

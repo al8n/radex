@@ -9,24 +9,31 @@ use crate::Schema;
 
 /// A single-threaded MVCC in-memory database usable in `no_std + alloc`, WASM, and
 /// thread-per-core architectures without atomic synchronization overhead.
-pub struct Radex<S: Schema> {
+///
+/// Carries no bounds on `S` at the type level; `Clone` and [`Schema`] are required only on the
+/// operations that clone snapshots or execute transactions.
+pub struct Radex<S> {
   state: RefCell<S>,
 }
 
-impl<S: Schema> Radex<S> {
-  /// Creates a new single-threaded database initialized with the given schema state.
+impl<S> Radex<S> {
+  /// Creates a new single-threaded database initialized with the given state.
   pub const fn new(initial: S) -> Self {
     Self {
       state: RefCell::new(initial),
     }
   }
+}
 
+impl<S: Clone> Radex<S> {
   /// Captures an `O(1)` point-in-time immutable snapshot of the entire database.
   #[inline]
   pub fn snapshot(&self) -> S {
     self.state.borrow().clone()
   }
+}
 
+impl<S: Schema + Clone> Radex<S> {
   /// Begins a write transaction against the current snapshot.
   ///
   /// Dropping the returned [`WriteTxn`] without calling [`commit`](WriteTxn::commit) aborts
@@ -42,7 +49,7 @@ impl<S: Schema> Radex<S> {
   }
 }
 
-impl<S: Schema + Default> Default for Radex<S> {
+impl<S: Default> Default for Radex<S> {
   fn default() -> Self {
     Self::new(S::default())
   }
@@ -62,6 +69,14 @@ impl<S: Schema> WriteTxn<'_, S> {
     &self.base
   }
 
+  /// Explicitly aborts the transaction, discarding all staged mutations.
+  #[inline]
+  pub fn abort(self) {
+    drop(self);
+  }
+}
+
+impl<S: Schema + Clone> WriteTxn<'_, S> {
   /// Commits and publishes the transaction, returning the new snapshot.
   pub fn commit(self) -> S {
     let Self { db, base, txn } = self;
@@ -72,12 +87,6 @@ impl<S: Schema> WriteTxn<'_, S> {
     #[cfg(not(feature = "watch"))]
     let _ = base;
     next
-  }
-
-  /// Explicitly aborts the transaction, discarding all staged mutations.
-  #[inline]
-  pub fn abort(self) {
-    drop(self);
   }
 }
 

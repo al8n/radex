@@ -1,4 +1,4 @@
-//! Thread-safe (`Send + Sync`) lock-free MVCC database wrapper.
+//! Thread-safe (`Send + Sync` when `S: Send + Sync`) lock-free MVCC database wrapper.
 
 use alloc::sync::Arc;
 use core::ops::{Deref, DerefMut};
@@ -8,7 +8,10 @@ use arc_swap::ArcSwap;
 
 use crate::Schema;
 
-/// A thread-safe, lock-free MVCC in-memory database parameterized over a typed [`Schema`].
+/// A lock-free MVCC in-memory database parameterized over a typed database state `S`.
+///
+/// `Radex<S>` carries no bounds on its type declaration and auto-derives `Send` / `Sync`
+/// whenever `S` does.
 ///
 /// - **Reads ([`read`](Self::read) / [`snapshot`](Self::snapshot)):** wait-free `O(1)` atomic
 ///   loads returning an immutable `Arc<S>` snapshot. Readers never block writers or each other.
@@ -16,13 +19,13 @@ use crate::Schema;
 ///   atomically following the **commit -> publish -> notify** discipline. Dropping a
 ///   [`WriteTxn`] without calling [`commit`](WriteTxn::commit) automatically aborts and
 ///   releases the writer lock.
-pub struct Radex<S: Schema> {
+pub struct Radex<S> {
   state: ArcSwap<S>,
   writer: Mutex<()>,
 }
 
-impl<S: Schema> Radex<S> {
-  /// Creates a new database initialized with the given schema state.
+impl<S> Radex<S> {
+  /// Creates a new database initialized with the given state.
   pub fn new(initial: S) -> Self {
     Self {
       state: ArcSwap::from_pointee(initial),
@@ -41,7 +44,9 @@ impl<S: Schema> Radex<S> {
   pub fn snapshot(&self) -> Arc<S> {
     self.read()
   }
+}
 
+impl<S: Schema> Radex<S> {
   /// Begins a serialized read-write transaction.
   ///
   /// Only one writer may be active at a time; concurrent readers continue observing the
@@ -59,7 +64,7 @@ impl<S: Schema> Radex<S> {
   }
 }
 
-impl<S: Schema + Default> Default for Radex<S> {
+impl<S: Default> Default for Radex<S> {
   fn default() -> Self {
     Self::new(S::default())
   }

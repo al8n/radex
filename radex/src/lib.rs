@@ -9,6 +9,7 @@ extern crate alloc;
 #[cfg(any(feature = "std", test))]
 extern crate std;
 
+mod bucket;
 mod error;
 mod index;
 mod key;
@@ -19,7 +20,7 @@ pub mod sync;
 mod table;
 pub mod unsync;
 
-pub use among::{self, Among};
+pub use bucket::{Bucket, BucketIter};
 pub use error::Error;
 pub use index::{
   IndexSet, KeyExtractor, MultiIndex, MultiIndexTxn, MultiKeyExtractor, PrimaryKey, SecondaryIndex,
@@ -38,7 +39,7 @@ pub use iradix::TokioRuntime;
 #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
 pub use iradix::sync::Watch;
 pub use iradix::{self, RadixKey};
-pub use key::{OwnedKey, PairComp, PairKey, PairKeyIter};
+pub use key::OwnedKey;
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use radex_derive::{IndexSet, Schema};
