@@ -8,8 +8,8 @@
 pub trait Schema {
   /// Working transaction state opened for a single writer.
   ///
-  /// Wrap per-table transactions in [`LazyTableTxn`](crate::LazyTableTxn) so untouched tables
-  /// incur zero copy-on-write or watch-notification overhead on commit.
+  /// Per-table [`TableTxn`](crate::TableTxn)s are lazy by default, so untouched tables incur
+  /// zero copy-on-write or watch-notification overhead on commit.
   type Txn;
 
   /// Opens a working write transaction against this snapshot.

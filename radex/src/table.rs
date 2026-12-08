@@ -6,7 +6,7 @@ use iradix::{
   sync::{Radix, Txn as RadixTxn},
 };
 
-use crate::{Error, IndexSet, PrimaryKey};
+use crate::{Error, PrimaryKey, TableIndex};
 
 /// A strongly typed, immutable, `O(1)`-clone in-memory table backed by persistent `iradix` tries.
 ///
@@ -68,24 +68,19 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> Table<Row, Pk, Idx> {
-  /// Opens an eager write transaction against this table.
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Table<Row, Pk, Idx> {
+  /// Opens a lazy write transaction against this table.
+  ///
+  /// Untouched tables stay clean and return their original `O(1)`-cloned [`Table`] on commit
+  /// without allocating per-index transactions.
   #[inline]
-  pub fn txn(&self) -> TableTxn<Row, Pk, Idx> {
-    TableTxn {
-      primary: self.primary.txn(),
-      indexes: self.indexes.begin(),
-      _marker: PhantomData,
-    }
-  }
-
-  /// Opens a lazy write transaction that allocates nothing unless mutated.
-  #[inline]
-  pub fn lazy_txn(&self) -> LazyTableTxn<Row, Pk, Idx>
+  pub fn txn(&self) -> TableTxn<Row, Pk, Idx>
   where
     Idx: Clone,
   {
-    LazyTableTxn::Clean(self.clone())
+    TableTxn {
+      inner: TxnInner::Clean(self.clone()),
+    }
   }
 
   /// Fires watch notifications for the primary trie and every secondary index that changed
@@ -116,96 +111,93 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx> {
   }
 }
 
-/// Active write transaction handle for a single [`Table`].
-pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> {
-  primary: RadixTxn<<Pk::Key as RadixKey>::Owned, Arc<Row>>,
-  indexes: Idx::Txn,
-  _marker: PhantomData<fn() -> Pk>,
+enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
+  Clean(Table<Row, Pk, Idx>),
+  Dirty {
+    primary: RadixTxn<<Pk::Key as RadixKey>::Owned, Arc<Row>>,
+    indexes: Idx::Txn,
+  },
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> TableTxn<Row, Pk, Idx> {
-  /// Returns a shared reference to the staged primary trie transaction.
+/// Write transaction handle for a single [`Table`], lazily promoted on first mutation.
+///
+/// Untouched tables remain clean and return the original `O(1)`-cloned [`Table`] untouched on
+/// [`commit`](Self::commit). Reads through [`get`](Self::get) observe staged uncommitted writes.
+pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
+  inner: TxnInner<Row, Pk, Idx>,
+}
+
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> {
+  /// Returns `true` if this table has been mutated in the current transaction.
   #[inline]
-  pub fn primary(&self) -> &RadixTxn<<Pk::Key as RadixKey>::Owned, Arc<Row>> {
-    &self.primary
+  pub const fn is_dirty(&self) -> bool {
+    matches!(self.inner, TxnInner::Dirty { .. })
   }
 
-  /// Returns a shared reference to the staged secondary index transactions.
+  /// Returns the number of rows currently visible in this transaction.
   #[inline]
-  pub fn indexes(&self) -> &Idx::Txn {
-    &self.indexes
+  pub const fn len(&self) -> usize {
+    match &self.inner {
+      TxnInner::Clean(table) => table.len(),
+      TxnInner::Dirty { primary, .. } => primary.len(),
+    }
+  }
+
+  /// Returns `true` if no rows are visible in this transaction.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
+  /// Looks up a row by primary key, reflecting staged uncommitted writes.
+  #[inline]
+  pub fn get(&self, pk: &Pk::Key) -> Option<&Arc<Row>> {
+    match &self.inner {
+      TxnInner::Clean(table) => table.get(pk),
+      TxnInner::Dirty { primary, .. } => primary.get(pk),
+    }
+  }
+
+  fn ensure_dirty(
+    &mut self,
+  ) -> (
+    &mut RadixTxn<<Pk::Key as RadixKey>::Owned, Arc<Row>>,
+    &mut Idx::Txn,
+  ) {
+    if let TxnInner::Clean(table) = &self.inner {
+      let primary = table.primary.txn();
+      let indexes = table.indexes.begin();
+      self.inner = TxnInner::Dirty { primary, indexes };
+    }
+    match &mut self.inner {
+      TxnInner::Dirty { primary, indexes } => (primary, indexes),
+      TxnInner::Clean(_) => unreachable!(),
+    }
   }
 
   /// Inserts or replaces a row, keeping primary and all secondary indexes atomically consistent.
   pub fn insert(&mut self, _row: Row) -> Result<Option<Arc<Row>>, Error> {
-    todo!("TableTxn::insert: upsert into primary trie and dispatch IndexSet::insert/update")
+    let (_primary, _indexes) = self.ensure_dirty();
+    todo!("TableTxn::insert: upsert into primary trie and dispatch TableIndex::insert/update")
   }
 
   /// Removes the row identified by `pk` from the primary and all secondary indexes.
   pub fn remove(&mut self, _pk: &Pk::Key) -> Option<Arc<Row>> {
-    todo!("TableTxn::remove: remove from primary trie and dispatch IndexSet::remove")
+    let (_primary, _indexes) = self.ensure_dirty();
+    todo!("TableTxn::remove: remove from primary trie and dispatch TableIndex::remove")
   }
 
-  /// Commits all staged primary and secondary mutations into the next immutable [`Table`].
+  /// Commits staged mutations into the next immutable [`Table`], returning the original untouched
+  /// if no writes occurred.
   #[inline]
   pub fn commit(self) -> Table<Row, Pk, Idx> {
-    Table {
-      primary: self.primary.commit(),
-      indexes: Idx::commit(self.indexes),
-      _marker: PhantomData,
-    }
-  }
-}
-
-/// Lazily initialized per-table transaction wrapper for multi-table [`Schema`](crate::Schema)s.
-///
-/// Tables untouched during a multi-table write transaction remain [`Clean`](Self::Clean) and
-/// return their original `O(1)`-cloned [`Table`] untouched on commit.
-pub enum LazyTableTxn<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> {
-  /// Table has not been mutated in this transaction.
-  Clean(Table<Row, Pk, Idx>),
-  /// Table has an active [`TableTxn`] with staged mutations.
-  Dirty(TableTxn<Row, Pk, Idx>),
-}
-
-impl<Row, Pk: PrimaryKey<Row>, Idx: IndexSet<Row, Pk>> LazyTableTxn<Row, Pk, Idx> {
-  /// Returns `true` if this table has been opened for mutation in the current transaction.
-  #[inline]
-  pub const fn is_dirty(&self) -> bool {
-    matches!(self, Self::Dirty(_))
-  }
-
-  /// Promotes this table to [`Dirty`](Self::Dirty) if needed and returns a mutable handle to its
-  /// [`TableTxn`].
-  pub fn get_mut(&mut self) -> &mut TableTxn<Row, Pk, Idx> {
-    if let Self::Clean(table) = self {
-      let txn = table.txn();
-      *self = Self::Dirty(txn);
-    }
-    match self {
-      Self::Dirty(txn) => txn,
-      Self::Clean(_) => unreachable!(),
-    }
-  }
-
-  /// Inserts or replaces a row, lazily opening the table transaction on first write.
-  #[inline]
-  pub fn insert(&mut self, row: Row) -> Result<Option<Arc<Row>>, Error> {
-    self.get_mut().insert(row)
-  }
-
-  /// Removes a row by primary key, lazily opening the table transaction on first write.
-  #[inline]
-  pub fn remove(&mut self, pk: &Pk::Key) -> Option<Arc<Row>> {
-    self.get_mut().remove(pk)
-  }
-
-  /// Finalizes into the next [`Table`] snapshot, returning the original unchanged if clean.
-  #[inline]
-  pub fn commit(self) -> Table<Row, Pk, Idx> {
-    match self {
-      Self::Clean(table) => table,
-      Self::Dirty(txn) => txn.commit(),
+    match self.inner {
+      TxnInner::Clean(table) => table,
+      TxnInner::Dirty { primary, indexes } => Table {
+        primary: primary.commit(),
+        indexes: Idx::commit(indexes),
+        _marker: PhantomData,
+      },
     }
   }
 }

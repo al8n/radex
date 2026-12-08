@@ -16,9 +16,8 @@ use crate::Schema;
 /// - **Reads ([`read`](Self::read) / [`snapshot`](Self::snapshot)):** wait-free `O(1)` atomic
 ///   loads returning an immutable `Arc<S>` snapshot. Readers never block writers or each other.
 /// - **Writes ([`write`](Self::write)):** serialized by a single-writer mutex and published
-///   atomically following the **commit -> publish -> notify** discipline. Dropping a
-///   [`WriteTxn`] without calling [`commit`](WriteTxn::commit) automatically aborts and
-///   releases the writer lock.
+///   atomically following the **commit -> publish -> notify** discipline. Dropping a [`Txn`]
+///   without calling [`commit`](Txn::commit) automatically aborts and releases the writer lock.
 pub struct Radex<S> {
   state: ArcSwap<S>,
   writer: Mutex<()>,
@@ -51,11 +50,11 @@ impl<S: Schema> Radex<S> {
   ///
   /// Only one writer may be active at a time; concurrent readers continue observing the
   /// previous snapshot without blocking.
-  pub fn write(&self) -> WriteTxn<'_, S> {
+  pub fn write(&self) -> Txn<'_, S> {
     let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
     let base = self.state.load_full();
     let txn = base.begin();
-    WriteTxn {
+    Txn {
       db: self,
       _guard: guard,
       base,
@@ -75,14 +74,14 @@ impl<S: Default> Default for Radex<S> {
 /// Access the schema's working transaction state through [`Deref`] / [`DerefMut`].
 /// Call [`commit`](Self::commit) to atomically publish all mutations; dropping without
 /// committing aborts cleanly with zero side effects.
-pub struct WriteTxn<'a, S: Schema> {
+pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
   _guard: MutexGuard<'a, ()>,
   base: Arc<S>,
   txn: S::Txn,
 }
 
-impl<S: Schema> WriteTxn<'_, S> {
+impl<S: Schema> Txn<'_, S> {
   /// Returns the immutable base snapshot this write transaction was opened against.
   #[inline]
   pub fn base(&self) -> &S {
@@ -117,7 +116,7 @@ impl<S: Schema> WriteTxn<'_, S> {
   }
 }
 
-impl<S: Schema> Deref for WriteTxn<'_, S> {
+impl<S: Schema> Deref for Txn<'_, S> {
   type Target = S::Txn;
 
   #[inline]
@@ -126,7 +125,7 @@ impl<S: Schema> Deref for WriteTxn<'_, S> {
   }
 }
 
-impl<S: Schema> DerefMut for WriteTxn<'_, S> {
+impl<S: Schema> DerefMut for Txn<'_, S> {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
     &mut self.txn

@@ -80,7 +80,7 @@ pub trait MultiKeyExtractor<Row> {
 /// Read queries bypass this trait and call strongly typed methods directly on [`UniqueIndex`],
 /// [`SecondaryIndex`], or [`MultiIndex`]. No `Clone` supertrait is imposed here; cloning bounds
 /// live only on the table methods that clone snapshots.
-pub trait IndexSet<Row, Pk: PrimaryKey<Row>> {
+pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   /// Per-transaction staged mutation state for this index or set of indexes.
   type Txn;
 
@@ -105,7 +105,7 @@ pub trait IndexSet<Row, Pk: PrimaryKey<Row>> {
   fn notify_changes_since(&self, old: &Self);
 }
 
-impl<Row, Pk: PrimaryKey<Row>> IndexSet<Row, Pk> for () {
+impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   type Txn = ();
 
   #[inline]
@@ -132,9 +132,9 @@ impl<Row, Pk: PrimaryKey<Row>> IndexSet<Row, Pk> for () {
   fn notify_changes_since(&self, _old: &Self) {}
 }
 
-macro_rules! impl_index_set_tuple {
+macro_rules! impl_table_index_tuple {
   ($(($idx:tt, $T:ident)),+ $(,)?) => {
-    impl<Row, Pk: PrimaryKey<Row>, $($T: IndexSet<Row, Pk>),+> IndexSet<Row, Pk> for ($($T,)+) {
+    impl<Row, Pk: PrimaryKey<Row>, $($T: TableIndex<Row, Pk>),+> TableIndex<Row, Pk> for ($($T,)+) {
       type Txn = ($($T::Txn,)+);
 
       #[inline]
@@ -173,13 +173,13 @@ macro_rules! impl_index_set_tuple {
   };
 }
 
-impl_index_set_tuple!((0, I0));
-impl_index_set_tuple!((0, I0), (1, I1));
-impl_index_set_tuple!((0, I0), (1, I1), (2, I2));
-impl_index_set_tuple!((0, I0), (1, I1), (2, I2), (3, I3));
-impl_index_set_tuple!((0, I0), (1, I1), (2, I2), (3, I3), (4, I4));
-impl_index_set_tuple!((0, I0), (1, I1), (2, I2), (3, I3), (4, I4), (5, I5));
-impl_index_set_tuple!(
+impl_table_index_tuple!((0, I0));
+impl_table_index_tuple!((0, I0), (1, I1));
+impl_table_index_tuple!((0, I0), (1, I1), (2, I2));
+impl_table_index_tuple!((0, I0), (1, I1), (2, I2), (3, I3));
+impl_table_index_tuple!((0, I0), (1, I1), (2, I2), (3, I3), (4, I4));
+impl_table_index_tuple!((0, I0), (1, I1), (2, I2), (3, I3), (4, I4), (5, I5));
+impl_table_index_tuple!(
   (0, I0),
   (1, I1),
   (2, I2),
@@ -188,7 +188,7 @@ impl_index_set_tuple!(
   (5, I5),
   (6, I6)
 );
-impl_index_set_tuple!(
+impl_table_index_tuple!(
   (0, I0),
   (1, I1),
   (2, I2),
@@ -277,7 +277,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> IndexSet<Row, Pk> for UniqueIndex<Row, E> {
+impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for UniqueIndex<Row, E> {
   type Txn = UniqueIndexTxn<Row, E>;
 
   #[inline]
@@ -407,7 +407,9 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndexTxn<Row, E> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> IndexSet<Row, Pk> for SecondaryIndex<Row, E> {
+impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
+  for SecondaryIndex<Row, E>
+{
   type Txn = SecondaryIndexTxn<Row, E>;
 
   #[inline]
@@ -538,7 +540,9 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndexTxn<Row, E> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> IndexSet<Row, Pk> for MultiIndex<Row, E> {
+impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
+  for MultiIndex<Row, E>
+{
   type Txn = MultiIndexTxn<Row, E>;
 
   #[inline]

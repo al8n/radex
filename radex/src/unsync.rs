@@ -36,12 +36,12 @@ impl<S: Clone> Radex<S> {
 impl<S: Schema + Clone> Radex<S> {
   /// Begins a write transaction against the current snapshot.
   ///
-  /// Dropping the returned [`WriteTxn`] without calling [`commit`](WriteTxn::commit) aborts
+  /// Dropping the returned [`Txn`] without calling [`commit`](Txn::commit) aborts
   /// all staged mutations.
-  pub fn write(&self) -> WriteTxn<'_, S> {
+  pub fn write(&self) -> Txn<'_, S> {
     let base = self.snapshot();
     let txn = base.begin();
-    WriteTxn {
+    Txn {
       db: self,
       base,
       txn,
@@ -56,13 +56,13 @@ impl<S: Default> Default for Radex<S> {
 }
 
 /// An active single-threaded write transaction on [`unsync::Radex`](Radex).
-pub struct WriteTxn<'a, S: Schema> {
+pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
   base: S,
   txn: S::Txn,
 }
 
-impl<S: Schema> WriteTxn<'_, S> {
+impl<S: Schema> Txn<'_, S> {
   /// Returns the immutable base snapshot this write transaction was opened against.
   #[inline]
   pub fn base(&self) -> &S {
@@ -76,7 +76,7 @@ impl<S: Schema> WriteTxn<'_, S> {
   }
 }
 
-impl<S: Schema + Clone> WriteTxn<'_, S> {
+impl<S: Schema + Clone> Txn<'_, S> {
   /// Commits and publishes the transaction, returning the new snapshot.
   pub fn commit(self) -> S {
     let Self { db, base, txn } = self;
@@ -90,7 +90,7 @@ impl<S: Schema + Clone> WriteTxn<'_, S> {
   }
 }
 
-impl<S: Schema> Deref for WriteTxn<'_, S> {
+impl<S: Schema> Deref for Txn<'_, S> {
   type Target = S::Txn;
 
   #[inline]
@@ -99,7 +99,7 @@ impl<S: Schema> Deref for WriteTxn<'_, S> {
   }
 }
 
-impl<S: Schema> DerefMut for WriteTxn<'_, S> {
+impl<S: Schema> DerefMut for Txn<'_, S> {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
     &mut self.txn

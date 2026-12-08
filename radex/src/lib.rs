@@ -23,8 +23,8 @@ pub mod unsync;
 pub use bucket::{Bucket, BucketIter};
 pub use error::Error;
 pub use index::{
-  IndexSet, KeyExtractor, MultiIndex, MultiIndexTxn, MultiKeyExtractor, PrimaryKey, SecondaryIndex,
-  SecondaryIndexTxn, UniqueIndex, UniqueIndexTxn,
+  KeyExtractor, MultiIndex, MultiIndexTxn, MultiKeyExtractor, PrimaryKey, SecondaryIndex,
+  SecondaryIndexTxn, TableIndex, UniqueIndex, UniqueIndexTxn,
 };
 #[cfg(feature = "future")]
 #[cfg_attr(docsrs, doc(cfg(feature = "future")))]
@@ -42,6 +42,6 @@ pub use iradix::{self, RadixKey};
 pub use key::OwnedKey;
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
-pub use radex_derive::{IndexSet, Schema};
+pub use radex_derive::{Schema, TableIndex};
 pub use schema::Schema;
-pub use table::{LazyTableTxn, Table, TableTxn};
+pub use table::{Table, TableTxn};

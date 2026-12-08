@@ -6,7 +6,7 @@ rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/radex-derive"
-description = "Derive macros for radex (#[derive(Schema)], #[derive(IndexSet)])."
+description = "Derive macros for radex (#[derive(Schema)], #[derive(TableIndex)])."
 license.workspace = true
 
 [lib]
