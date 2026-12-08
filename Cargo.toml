@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "radex-derive"]
+resolver = "3"
+
 [package]
 name = "radex"
 version = "0.1.0"
@@ -20,10 +24,12 @@ future = ["watch", "iradix/future"]
 tokio = ["future", "iradix/tokio"]
 smol = ["future", "iradix/smol"]
 triomphe = ["iradix/triomphe"]
+derive = ["dep:radex-derive"]
 
 [dependencies]
 iradix = { version = "0.3", default-features = false, features = ["alloc"] }
 arc-swap = { version = "1", optional = true }
+radex-derive = { version = "0.1", path = "radex-derive", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }

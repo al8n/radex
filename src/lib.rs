@@ -38,5 +38,8 @@ pub use iradix::TokioRuntime;
 pub use iradix::sync::Watch;
 pub use iradix::{self, RadixKey};
 pub use key::{OwnedKey, PairComp, PairKey, PairKeyIter};
+#[cfg(feature = "derive")]
+#[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
+pub use radex_derive::{IndexSet, Schema};
 pub use schema::Schema;
 pub use table::{LazyTableTxn, Table, TableTxn};

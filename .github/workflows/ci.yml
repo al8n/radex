@@ -55,9 +55,9 @@ jobs:
       - name: Install cargo-hack
         run: cargo install cargo-hack
       - name: Apply clippy lints
-        run: cargo hack clippy --each-feature --features alloc
+        run: cargo hack -p radex clippy --each-feature --features alloc
       - name: Clippy all features and targets
-        run: cargo clippy --all-features --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   cross:
     name: cross
@@ -97,7 +97,7 @@ jobs:
       - name: cargo build --target ${{ matrix.target }}
         run: |
           rustup target add ${{ matrix.target }}
-          cargo build --target ${{ matrix.target }}
+          cargo build -p radex --target ${{ matrix.target }}
 
   build:
     name: build
@@ -125,7 +125,7 @@ jobs:
       - name: Install cargo-hack
         run: cargo install cargo-hack
       - name: Run build
-        run: cargo hack build --feature-powerset --features alloc --exclude-features tokio,smol
+        run: cargo hack -p radex build --feature-powerset --features alloc --exclude-features tokio,smol
 
   test:
     name: test
@@ -153,7 +153,9 @@ jobs:
       - name: Install cargo-hack
         run: cargo install cargo-hack
       - name: Run test
-        run: cargo hack test --feature-powerset --features alloc --exclude-features tokio,smol
+        run: cargo hack -p radex test --feature-powerset --features alloc --exclude-features tokio,smol
+      - name: Run workspace test
+        run: cargo test --workspace --all-features
 
   sanitizer:
     name: sanitizer

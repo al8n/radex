@@ -1,0 +1,18 @@
+[package]
+name = "radex-derive"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/al8n/radex"
+homepage = "https://github.com/al8n/radex"
+documentation = "https://docs.rs/radex-derive"
+description = "Derive macros for radex (#[derive(Schema)], #[derive(IndexSet)])."
+license = "MIT OR Apache-2.0"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
