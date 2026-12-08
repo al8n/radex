@@ -1,21 +1,23 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::slice;
 
+use cheap_clone::CheapClone;
+
 use crate::PrimaryKey;
 
 enum BucketInner<Row> {
-  /// High-cardinality fast path: a single row with zero extra heap container allocation.
-  Single(Arc<Row>),
+  /// High-cardinality fast path: a single row stored inline with zero extra container allocation.
+  Single(Row),
   /// Multi-row path: rows sharing the same secondary key, kept ordered by primary key.
   #[allow(dead_code)] // Constructed by `Bucket::insert` once implemented.
-  Many(Arc<Vec<Arc<Row>>>),
+  Many(Arc<Vec<Row>>),
 }
 
 /// Zero-encoding, `O(1)`-clone container for rows sharing the same key in a non-unique
 /// [`SecondaryIndex`](crate::SecondaryIndex) or [`MultiIndex`](crate::MultiIndex).
 ///
-/// Single-row keys store the `Arc<Row>` inline without allocating an inner collection or
-/// secondary watch slot; multi-row keys promote to a copy-on-write sorted container.
+/// Single-row keys store `Row` inline without allocating an inner collection or secondary watch
+/// slot; multi-row keys promote to a copy-on-write sorted container.
 pub struct Bucket<Row> {
   inner: BucketInner<Row>,
 }
@@ -23,7 +25,7 @@ pub struct Bucket<Row> {
 impl<Row> Bucket<Row> {
   /// Creates a single-row bucket with zero extra container allocation.
   #[inline]
-  pub const fn single(row: Arc<Row>) -> Self {
+  pub const fn single(row: Row) -> Self {
     Self {
       inner: BucketInner::Single(row),
     }
@@ -58,9 +60,10 @@ impl<Row> Bucket<Row> {
   }
 
   /// Inserts or replaces `row` inside this bucket, ordered by `Pk`.
-  pub fn insert<Pk>(&self, _pk: &Pk::Key, _row: Arc<Row>) -> Self
+  pub fn insert<Pk>(&self, _pk: &Pk::Key, _row: Row) -> Self
   where
     Pk: PrimaryKey<Row>,
+    Row: CheapClone,
   {
     todo!("Bucket::insert: promote Single -> Many or COW-insert ordered by Pk")
   }
@@ -69,24 +72,27 @@ impl<Row> Bucket<Row> {
   pub fn remove<Pk>(&self, _pk: &Pk::Key) -> Option<Self>
   where
     Pk: PrimaryKey<Row>,
+    Row: CheapClone,
   {
     todo!("Bucket::remove: remove matching row by Pk and demote or return None when empty")
   }
 }
 
-impl<Row> Clone for Bucket<Row> {
+impl<Row: CheapClone> Clone for Bucket<Row> {
   #[inline]
   fn clone(&self) -> Self {
     let inner = match &self.inner {
-      BucketInner::Single(row) => BucketInner::Single(Arc::clone(row)),
+      BucketInner::Single(row) => BucketInner::Single(row.cheap_clone()),
       BucketInner::Many(rows) => BucketInner::Many(Arc::clone(rows)),
     };
     Self { inner }
   }
 }
 
+impl<Row: CheapClone> CheapClone for Bucket<Row> {}
+
 impl<'a, Row> IntoIterator for &'a Bucket<Row> {
-  type Item = &'a Arc<Row>;
+  type Item = &'a Row;
   type IntoIter = BucketIter<'a, Row>;
 
   #[inline]
@@ -96,8 +102,8 @@ impl<'a, Row> IntoIterator for &'a Bucket<Row> {
 }
 
 enum BucketIterInner<'a, Row> {
-  Single(Option<&'a Arc<Row>>),
-  Many(slice::Iter<'a, Arc<Row>>),
+  Single(Option<&'a Row>),
+  Many(slice::Iter<'a, Row>),
 }
 
 /// Iterator over rows stored in a [`Bucket`].
@@ -106,7 +112,7 @@ pub struct BucketIter<'a, Row> {
 }
 
 impl<'a, Row> Iterator for BucketIter<'a, Row> {
-  type Item = &'a Arc<Row>;
+  type Item = &'a Row;
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
@@ -142,19 +148,20 @@ impl<Row> ExactSizeIterator for BucketIter<'_, Row> {}
 
 #[cfg(test)]
 mod tests {
-  use alloc::{sync::Arc, vec::Vec};
+  use alloc::vec::Vec;
+
+  use cheap_clone::CheapClone;
 
   use super::Bucket;
 
   #[test]
-  fn single_bucket_iter_and_clone() {
-    let row = Arc::new(42u64);
-    let bucket = Bucket::single(Arc::clone(&row));
-    let cloned = bucket.clone();
+  fn single_bucket_iter_and_cheap_clone() {
+    let bucket = Bucket::single(42u64);
+    let cloned = bucket.cheap_clone();
 
     assert_eq!(bucket.len(), 1);
     assert!(!bucket.is_empty());
-    let collected: Vec<u64> = cloned.iter().map(|r| **r).collect();
+    let collected: Vec<u64> = cloned.iter().copied().collect();
     assert_eq!(collected, alloc::vec![42]);
   }
 }

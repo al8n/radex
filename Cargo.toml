@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 arc-swap = "1"
+cheap-clone = { version = "1", default-features = false, features = ["alloc"] }
 iradix = { version = "0.3", default-features = false, features = ["alloc"] }
 proc-macro2 = "1"
 quote = "1"

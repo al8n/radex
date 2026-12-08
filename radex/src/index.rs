@@ -1,6 +1,6 @@
-use alloc::sync::Arc;
 use core::{marker::PhantomData, ops::Deref};
 
+use cheap_clone::CheapClone;
 use iradix::{
   RadixKey,
   sync::{Radix, Txn as RadixTxn},
@@ -78,8 +78,9 @@ pub trait MultiKeyExtractor<Row> {
 /// [`Table`](crate::Table).
 ///
 /// Read queries bypass this trait and call strongly typed methods directly on [`UniqueIndex`],
-/// [`SecondaryIndex`], or [`MultiIndex`]. No `Clone` supertrait is imposed here; cloning bounds
-/// live only on the table methods that clone snapshots.
+/// [`SecondaryIndex`], or [`MultiIndex`]. `Row: CheapClone` is required only on the mutating
+/// methods that replicate handles across tries; `begin`, `commit`, and `notify_changes_since`
+/// impose no `Row` bounds.
 pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   /// Per-transaction staged mutation state for this index or set of indexes.
   type Txn;
@@ -88,13 +89,19 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   fn begin(&self) -> Self::Txn;
 
   /// Inserts a brand-new row into every index in this set.
-  fn insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Arc<Row>) -> Result<(), Error>;
+  fn insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone;
 
   /// Updates an existing row across every index in this set (diffing old vs. new keys).
-  fn update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Arc<Row>) -> Result<(), Error>;
+  fn update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone;
 
   /// Removes an existing row from every index in this set.
-  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row);
+  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+  where
+    Row: CheapClone;
 
   /// Finalizes staged mutations into the next immutable index set without firing watches.
   fn commit(txn: Self::Txn) -> Self;
@@ -112,17 +119,27 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   fn begin(&self) -> Self::Txn {}
 
   #[inline]
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Arc<Row>) -> Result<(), Error> {
+  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone,
+  {
     Ok(())
   }
 
   #[inline]
-  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
+  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone,
+  {
     Ok(())
   }
 
   #[inline]
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row) {}
+  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row)
+  where
+    Row: CheapClone,
+  {
+  }
 
   #[inline]
   fn commit(_txn: Self::Txn) -> Self {}
@@ -143,19 +160,28 @@ macro_rules! impl_table_index_tuple {
       }
 
       #[inline]
-      fn insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Arc<Row>) -> Result<(), Error> {
+      fn insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error>
+      where
+        Row: CheapClone,
+      {
         $($T::insert(&mut txn.$idx, pk, row)?;)+
         Ok(())
       }
 
       #[inline]
-      fn update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Arc<Row>) -> Result<(), Error> {
+      fn update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error>
+      where
+        Row: CheapClone,
+      {
         $($T::update(&mut txn.$idx, pk, old, new)?;)+
         Ok(())
       }
 
       #[inline]
-      fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row) {
+      fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+      where
+        Row: CheapClone,
+      {
         $($T::remove(&mut txn.$idx, pk, old);)+
       }
 
@@ -199,10 +225,10 @@ impl_table_index_tuple!(
   (7, I7)
 );
 
-/// A unique secondary index mapping `E::Key -> Arc<Row>` directly over `iradix::sync::Radix`
+/// A unique secondary index mapping `E::Key -> Row` directly over `iradix::sync::Radix`
 /// with zero key encoding.
 pub struct UniqueIndex<Row, E: KeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Arc<Row>>,
+  trie: Radix<<E::Key as RadixKey>::Owned, Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
@@ -229,19 +255,19 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
 
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
-  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Arc<Row>> {
+  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Row> {
     &self.trie
   }
 
   /// Looks up a row by exact unique key.
   #[inline]
-  pub fn get(&self, key: &E::Key) -> Option<&Arc<Row>> {
+  pub fn get(&self, key: &E::Key) -> Option<&Row> {
     self.trie.get(key)
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
   #[inline]
-  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Row> {
     self.trie.descendants_inclusive(prefix)
   }
 }
@@ -256,6 +282,8 @@ impl<Row, E: KeyExtractor<Row>> Clone for UniqueIndex<Row, E> {
   }
 }
 
+impl<Row, E: KeyExtractor<Row>> CheapClone for UniqueIndex<Row, E> {}
+
 impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
   #[inline]
   fn default() -> Self {
@@ -265,14 +293,14 @@ impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
 
 /// Active write transaction handle for a [`UniqueIndex`].
 pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
-  trie: RadixTxn<<E::Key as RadixKey>::Owned, Arc<Row>>,
+  trie: RadixTxn<<E::Key as RadixKey>::Owned, Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
 impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
   /// Returns a shared reference to the staged radix transaction.
   #[inline]
-  pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Arc<Row>> {
+  pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Row> {
     &self.trie
   }
 }
@@ -288,15 +316,24 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Arc<Row>) -> Result<(), Error> {
+  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone,
+  {
     todo!("UniqueIndex::insert: extract key, enforce uniqueness / ALLOW_MISSING, insert into trie")
   }
 
-  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
+  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone,
+  {
     todo!("UniqueIndex::update: diff old vs new key, delete stale key, enforce uniqueness")
   }
 
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row) {
+  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row)
+  where
+    Row: CheapClone,
+  {
     todo!("UniqueIndex::remove: extract old key and remove from trie")
   }
 
@@ -362,13 +399,13 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
 
   /// Iterates over all rows matching `key` exactly.
   #[inline]
-  pub fn iter_exact<'a>(&'a self, key: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+  pub fn iter_exact<'a>(&'a self, key: &E::Key) -> impl Iterator<Item = &'a Row> {
     self.trie.get(key).into_iter().flat_map(Bucket::iter)
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
   #[inline]
-  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Row> {
     self
       .trie
       .descendants_inclusive(prefix)
@@ -385,6 +422,8 @@ impl<Row, E: KeyExtractor<Row>> Clone for SecondaryIndex<Row, E> {
     }
   }
 }
+
+impl<Row, E: KeyExtractor<Row>> CheapClone for SecondaryIndex<Row, E> {}
 
 impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
   #[inline]
@@ -420,15 +459,24 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Arc<Row>) -> Result<(), Error> {
+  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone,
+  {
     todo!("SecondaryIndex::insert: extract key and insert row into Bucket at key")
   }
 
-  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
+  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone,
+  {
     todo!("SecondaryIndex::update: diff old vs new key and update Bucket entries")
   }
 
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row) {
+  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row)
+  where
+    Row: CheapClone,
+  {
     todo!("SecondaryIndex::remove: extract old key and remove row from Bucket (prune if empty)")
   }
 
@@ -495,13 +543,13 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
 
   /// Iterates over all rows indexed under exact `key`.
   #[inline]
-  pub fn iter_exact<'a>(&'a self, key: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+  pub fn iter_exact<'a>(&'a self, key: &E::Key) -> impl Iterator<Item = &'a Row> {
     self.trie.get(key).into_iter().flat_map(Bucket::iter)
   }
 
   /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches).
   #[inline]
-  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Arc<Row>> {
+  pub fn iter_prefix<'a>(&'a self, prefix: &E::Key) -> impl Iterator<Item = &'a Row> {
     self
       .trie
       .descendants_inclusive(prefix)
@@ -518,6 +566,8 @@ impl<Row, E: MultiKeyExtractor<Row>> Clone for MultiIndex<Row, E> {
     }
   }
 }
+
+impl<Row, E: MultiKeyExtractor<Row>> CheapClone for MultiIndex<Row, E> {}
 
 impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
   #[inline]
@@ -553,15 +603,24 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Arc<Row>) -> Result<(), Error> {
+  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone,
+  {
     todo!("MultiIndex::insert: iterate extracted keys and insert row into each Bucket")
   }
 
-  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Arc<Row>) -> Result<(), Error> {
+  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error>
+  where
+    Row: CheapClone,
+  {
     todo!("MultiIndex::update: diff old vs new extracted keys and update Bucket entries")
   }
 
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row) {
+  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row)
+  where
+    Row: CheapClone,
+  {
     todo!("MultiIndex::remove: remove row from each Bucket for old extracted keys")
   }
 

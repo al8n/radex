@@ -1,6 +1,6 @@
-use alloc::sync::Arc;
 use core::marker::PhantomData;
 
+use cheap_clone::CheapClone;
 use iradix::{
   RadixKey,
   sync::{Radix, Txn as RadixTxn},
@@ -10,12 +10,12 @@ use crate::{Error, PrimaryKey, TableIndex};
 
 /// A strongly typed, immutable, `O(1)`-clone in-memory table backed by persistent `iradix` tries.
 ///
-/// - `Row`: stored row type (wrapped in `Arc<Row>` so snapshots share rows without cloning `Row`
-///   and the borrow checker prevents in-place mutation).
+/// - `Row`: stored row type. `Copy` and `CheapClone` structs are stored inline with zero forced
+///   `Arc` allocation; heap-heavy rows can opt into `Arc<T>`, `Rc<T>`, or `triomphe::Arc<T>`.
 /// - `Pk`: [`PrimaryKey`] extractor identifying the table's unique primary key.
 /// - `Idx`: secondary index container (defaults to `()`; no bound on the type declaration).
 pub struct Table<Row, Pk: PrimaryKey<Row>, Idx = ()> {
-  primary: Radix<<Pk::Key as RadixKey>::Owned, Arc<Row>>,
+  primary: Radix<<Pk::Key as RadixKey>::Owned, Row>,
   indexes: Idx,
   _marker: PhantomData<fn() -> Pk>,
 }
@@ -51,13 +51,13 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
 
   /// Looks up a row by its primary key.
   #[inline]
-  pub fn get(&self, pk: &Pk::Key) -> Option<&Arc<Row>> {
+  pub fn get(&self, pk: &Pk::Key) -> Option<&Row> {
     self.primary.get(pk)
   }
 
   /// Returns a shared reference to the underlying primary-key radix trie.
   #[inline]
-  pub fn primary(&self) -> &Radix<<Pk::Key as RadixKey>::Owned, Arc<Row>> {
+  pub fn primary(&self) -> &Radix<<Pk::Key as RadixKey>::Owned, Row> {
     &self.primary
   }
 
@@ -104,6 +104,8 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Clone> Clone for Table<Row, Pk, Idx> {
   }
 }
 
+impl<Row, Pk: PrimaryKey<Row>, Idx: CheapClone> CheapClone for Table<Row, Pk, Idx> {}
+
 impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx> {
   #[inline]
   fn default() -> Self {
@@ -114,7 +116,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx> {
 enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
   Clean(Table<Row, Pk, Idx>),
   Dirty {
-    primary: RadixTxn<<Pk::Key as RadixKey>::Owned, Arc<Row>>,
+    primary: RadixTxn<<Pk::Key as RadixKey>::Owned, Row>,
     indexes: Idx::Txn,
   },
 }
@@ -151,7 +153,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
 
   /// Looks up a row by primary key, reflecting staged uncommitted writes.
   #[inline]
-  pub fn get(&self, pk: &Pk::Key) -> Option<&Arc<Row>> {
+  pub fn get(&self, pk: &Pk::Key) -> Option<&Row> {
     match &self.inner {
       TxnInner::Clean(table) => table.get(pk),
       TxnInner::Dirty { primary, .. } => primary.get(pk),
@@ -161,7 +163,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   fn ensure_dirty(
     &mut self,
   ) -> (
-    &mut RadixTxn<<Pk::Key as RadixKey>::Owned, Arc<Row>>,
+    &mut RadixTxn<<Pk::Key as RadixKey>::Owned, Row>,
     &mut Idx::Txn,
   ) {
     if let TxnInner::Clean(table) = &self.inner {
@@ -176,13 +178,19 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   }
 
   /// Inserts or replaces a row, keeping primary and all secondary indexes atomically consistent.
-  pub fn insert(&mut self, _row: Row) -> Result<Option<Arc<Row>>, Error> {
+  pub fn insert(&mut self, _row: Row) -> Result<Option<Row>, Error>
+  where
+    Row: CheapClone,
+  {
     let (_primary, _indexes) = self.ensure_dirty();
     todo!("TableTxn::insert: upsert into primary trie and dispatch TableIndex::insert/update")
   }
 
   /// Removes the row identified by `pk` from the primary and all secondary indexes.
-  pub fn remove(&mut self, _pk: &Pk::Key) -> Option<Arc<Row>> {
+  pub fn remove(&mut self, _pk: &Pk::Key) -> Option<Row>
+  where
+    Row: CheapClone,
+  {
     let (_primary, _indexes) = self.ensure_dirty();
     todo!("TableTxn::remove: remove from primary trie and dispatch TableIndex::remove")
   }

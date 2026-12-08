@@ -21,6 +21,7 @@ mod table;
 pub mod unsync;
 
 pub use bucket::{Bucket, BucketIter};
+pub use cheap_clone::{self, CheapClone};
 pub use error::Error;
 pub use index::{
   KeyExtractor, MultiIndex, MultiIndexTxn, MultiKeyExtractor, PrimaryKey, SecondaryIndex,

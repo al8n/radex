@@ -39,22 +39,25 @@ Radex<S: Schema>
 └── writer: Mutex<()>              (single active writer; RAII abort on Drop)
 
 S (user-defined Schema struct)
-├── users: Table<User, UserId, UserIndexes>
+├── users: Table<Arc<User>, UserId, UserIndexes>
 │    ├── primary: Radix<PkC, Arc<User>>
 │    └── indexes: UserIndexes
-│         ├── email: UniqueIndex<User, EmailKey>
-│         └── tags:  MultiIndex<User, TagKey>           (Radix<TagC, Bucket<User>>)
-└── sessions: Table<Session, SessionId, SessionIndexes>
+│         ├── email: UniqueIndex<Arc<User>, EmailKey>
+│         └── tags:  MultiIndex<Arc<User>, TagKey>      (Radix<TagC, Bucket<Arc<User>>>)
+└── orders: Table<Order, OrderId>                       (Copy/CheapClone row stored inline!)
 ```
 
 ## Highlights
 
 - **Strongly typed schemas & zero reflection.** Tables and indexes are ordinary Rust types—no
   string table names, no `Box<dyn Any>` downcasts, and compile-time primary-key uniqueness.
+- **Zero forced `Arc` via [`cheap-clone`](https://github.com/al8n/cheap-clone).** `Copy` and
+  `CheapClone` rows live inline inside tries and single-row buckets with zero extra heap
+  allocation; heap-heavy rows opt into `Arc<T>`, `Rc<T>`, or `triomphe::Arc<T>`.
 - **Zero key encoding via native `iradix::RadixKey` + `Bucket<Row>`.** Every primary, unique,
   secondary, and multi-value index walks native `RadixKey` components directly—zero byte
   serialization, zero delimiter escaping, and zero extra container allocation for single-row
-  buckets (`Bucket::Single(Arc<Row>)`).
+  buckets (`Bucket::single(row)`).
 - **O(1) snapshots & multi-table atomic transactions.** Reads load an immutable `Arc<S>` snapshot
   without blocking writers; writes build lazy per-table transactions and publish atomically via
   **commit → publish → notify**.
