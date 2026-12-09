@@ -1,5 +1,4 @@
-use alloc::{boxed::Box, ffi::CString, string::String, vec::Vec};
-use core::{cmp::Ordering, ffi::CStr, ops::Deref};
+use core::{borrow::Borrow, cmp::Ordering, ops::Deref};
 
 use iradix::RadixKey;
 
@@ -20,47 +19,39 @@ impl<T> Deref for OwnedKey<T> {
   }
 }
 
-/// Declares that `Self` is a type-safe, representation-compatible zero-copy query key for an
-/// index whose canonical key type is `K`.
+/// Declares that `Self` is a type-safe, zero-copy query key for an index whose canonical key type
+/// is `K`.
+///
+/// Blanket-implemented for every `Q: Borrow<K> + ?Sized` (including `K` itself, `String` /
+/// `Box<str>` / `Arc<str>` / `Cow<'_, str>` for `str`, `Vec<C>` / `Box<[C]>` / `[C; N]` for
+/// `[C]`, `CString` for `CStr`, `OsString` for `OsStr`, `PathBuf` for `Path`, and any custom
+/// newtype implementing `Borrow<K>`), without requiring `Q` to implement [`RadixKey`].
 ///
 /// Unlike accepting any `Q: RadixKey<Owned = K::Owned>`, `QueryKey<K>` prevents cross-width or
 /// cross-signedness numeric collisions (such as querying a `u64` index with `u32` or `i64`, where
-/// `iradix` shares `Owned = u8`) while still allowing zero-copy streaming query wrappers (for
-/// example, a non-allocating lowercase adapter implementing `RadixKey<Owned = char>` and
-/// `QueryKey<str>`).
-pub trait QueryKey<K: RadixKey + ?Sized>: RadixKey<Owned = K::Owned> {}
+/// `iradix` shares `Owned = u8`) while still allowing downstream zero-copy streaming query
+/// wrappers (for example, a non-allocating ASCII-lowercase adapter implementing
+/// `RadixKey<Owned = char>` and `QueryKey<str>`).
+pub trait QueryKey<K: RadixKey + ?Sized> {
+  /// The [`RadixKey`] view walked during trie lookup (for `Borrow<K>` types, simply `K`).
+  type Key: RadixKey<Owned = K::Owned> + ?Sized;
 
-impl<K: RadixKey + ?Sized> QueryKey<K> for K {}
+  /// Returns a zero-copy [`RadixKey`] view of `self` for trie traversal.
+  fn as_query_key(&self) -> &Self::Key;
+}
 
-impl QueryKey<str> for String {}
-impl QueryKey<String> for str {}
+impl<Q, K> QueryKey<K> for Q
+where
+  K: RadixKey + ?Sized,
+  Q: Borrow<K> + ?Sized,
+{
+  type Key = K;
 
-impl<C: Ord + Clone> QueryKey<[C]> for Vec<C> {}
-impl<C: Ord + Clone> QueryKey<Vec<C>> for [C] {}
-
-impl<C: Ord + Clone> QueryKey<[C]> for Box<[C]> {}
-impl<C: Ord + Clone> QueryKey<Box<[C]>> for [C] {}
-
-impl<C: Ord + Clone, const N: usize> QueryKey<[C]> for [C; N] {}
-
-impl QueryKey<CStr> for CString {}
-impl QueryKey<CString> for CStr {}
-
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-impl QueryKey<std::ffi::OsStr> for std::ffi::OsString {}
-
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-impl QueryKey<std::ffi::OsString> for std::ffi::OsStr {}
-
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-impl QueryKey<std::path::Path> for std::path::PathBuf {}
-
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-impl QueryKey<std::path::PathBuf> for std::path::Path {}
+  #[inline]
+  fn as_query_key(&self) -> &Self::Key {
+    self.borrow()
+  }
+}
 
 /// Compares two [`RadixKey`]s lexicographically by their walked components using `RadixKey`'s own
 /// ordering contract, without requiring `K: Ord`.

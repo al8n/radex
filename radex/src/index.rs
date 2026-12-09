@@ -299,7 +299,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key)
+    self.trie.get(key.as_query_key())
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
@@ -308,7 +308,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.descendants_inclusive(prefix)
+    self.trie.descendants_inclusive(prefix.as_query_key())
   }
 }
 
@@ -514,7 +514,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key)
+    self.trie.get(key.as_query_key())
   }
 
   /// Returns the number of rows matching `key` exactly in `O(1)` bucket time.
@@ -523,7 +523,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key).map_or(0, Bucket::len)
+    self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
   }
 
   /// Iterates over all rows matching `key` exactly.
@@ -532,7 +532,11 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key).into_iter().flat_map(Bucket::iter)
+    self
+      .trie
+      .get(key.as_query_key())
+      .into_iter()
+      .flat_map(Bucket::iter)
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
@@ -543,7 +547,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   {
     self
       .trie
-      .descendants_inclusive(prefix)
+      .descendants_inclusive(prefix.as_query_key())
       .flat_map(Bucket::iter)
   }
 }
@@ -704,7 +708,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key)
+    self.trie.get(key.as_query_key())
   }
 
   /// Returns the number of rows indexed under exact `key` in `O(1)` bucket time.
@@ -713,7 +717,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key).map_or(0, Bucket::len)
+    self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
   }
 
   /// Iterates over all rows indexed under exact `key`.
@@ -722,7 +726,11 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key).into_iter().flat_map(Bucket::iter)
+    self
+      .trie
+      .get(key.as_query_key())
+      .into_iter()
+      .flat_map(Bucket::iter)
   }
 
   /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches).
@@ -733,7 +741,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   {
     self
       .trie
-      .descendants_inclusive(prefix)
+      .descendants_inclusive(prefix.as_query_key())
       .flat_map(Bucket::iter)
   }
 }

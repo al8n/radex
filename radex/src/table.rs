@@ -55,7 +55,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    self.primary.get(pk)
+    self.primary.get(pk.as_query_key())
   }
 
   /// Returns a shared reference to the underlying primary-key radix trie.
@@ -185,7 +185,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   {
     match &self.inner {
       TxnInner::Clean(table) => table.get(pk),
-      TxnInner::Dirty { primary, .. } => primary.get(pk),
+      TxnInner::Dirty { primary, .. } => primary.get(pk.as_query_key()),
     }
   }
 
@@ -244,8 +244,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
+    let pk = pk.as_query_key();
     if let TxnInner::Clean(table) = &self.inner
-      && table.get(pk).is_none()
+      && table.primary.get(pk).is_none()
     {
       return None;
     }

@@ -446,3 +446,111 @@ fn derive_supports_custom_crate_path_and_txn_rename() {
     20
   );
 }
+
+#[test]
+fn query_key_blanket_borrow_and_custom_streaming_wrapper() {
+  use alloc::{borrow::Cow, boxed::Box};
+  use core::{borrow::Borrow, cmp::Ordering};
+
+  use radex::{QueryKey, RadixKey};
+
+  struct EmailNewtype(String);
+
+  impl Borrow<str> for EmailNewtype {
+    fn borrow(&self) -> &str {
+      self.0.as_str()
+    }
+  }
+
+  fn to_ascii_lower(c: char) -> char {
+    c.to_ascii_lowercase()
+  }
+
+  struct AsciiLower<'a>(&'a str);
+
+  impl RadixKey for AsciiLower<'_> {
+    type Component<'a>
+      = char
+    where
+      Self: 'a;
+    type Owned = char;
+    type Iter<'a>
+      = core::iter::Map<core::str::Chars<'a>, fn(char) -> char>
+    where
+      Self: 'a;
+
+    fn components(&self) -> Self::Iter<'_> {
+      self.0.chars().map(to_ascii_lower as fn(char) -> char)
+    }
+
+    fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+      c
+    }
+
+    fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+      owned.cmp(&walked)
+    }
+  }
+
+  impl QueryKey<str> for AsciiLower<'_> {
+    type Key = Self;
+
+    fn as_query_key(&self) -> &Self::Key {
+      self
+    }
+  }
+
+  let db = unsync::Radex::<UserSchema>::default();
+  let mut tx = db.write();
+  tx.users
+    .insert(Arc::new(User {
+      id: 1,
+      email: "alice@example.com".into(),
+      role: "admin".into(),
+      tags: alloc::vec!["rust".into()],
+    }))
+    .unwrap();
+  let snap = tx.commit();
+  let email_idx = &snap.users.indexes().0;
+
+  assert_eq!(email_idx.get("alice@example.com").unwrap().id, 1);
+  assert_eq!(
+    email_idx
+      .get(&String::from("alice@example.com"))
+      .unwrap()
+      .id,
+    1
+  );
+  assert_eq!(
+    email_idx
+      .get(&Cow::Borrowed("alice@example.com"))
+      .unwrap()
+      .id,
+    1
+  );
+  assert_eq!(
+    email_idx
+      .get(&Box::<str>::from("alice@example.com"))
+      .unwrap()
+      .id,
+    1
+  );
+  assert_eq!(
+    email_idx
+      .get(&Arc::<str>::from("alice@example.com"))
+      .unwrap()
+      .id,
+    1
+  );
+  assert_eq!(
+    email_idx
+      .get(&EmailNewtype(String::from("alice@example.com")))
+      .unwrap()
+      .id,
+    1
+  );
+  assert_eq!(
+    email_idx.get(&AsciiLower("ALICE@EXAMPLE.COM")).unwrap().id,
+    1
+  );
+}
