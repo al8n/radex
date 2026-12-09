@@ -1,6 +1,8 @@
 use core::marker::PhantomData;
 
 use cheap_clone::CheapClone;
+#[cfg(feature = "watch")]
+use iradix::sync::Watch;
 use iradix::{
   RadixKey,
   sync::{Radix, Txn as RadixTxn},
@@ -56,6 +58,48 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
     Q: QueryKey<Pk::Key> + ?Sized,
   {
     self.primary.get(pk.as_query_key())
+  }
+
+  /// Arms a [`Watch`] on `pk` using any compatible [`QueryKey`].
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch<Q>(&self, pk: &Q) -> Watch
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    self.primary.watch(pk.as_query_key())
+  }
+
+  /// Looks up `pk` and arms a [`Watch`] against the same immutable snapshot in one call.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn get_watch<Q>(&self, pk: &Q) -> (Option<&Row>, Watch)
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    self.primary.get_watch(pk.as_query_key())
+  }
+
+  /// Arms a [`Watch`] on every primary key starting with `prefix` (inclusive of exact matches).
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch_prefix<Q>(&self, prefix: &Q) -> Watch
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    self.primary.watch_prefix(prefix.as_query_key())
+  }
+
+  /// Arms a [`Watch`] that fires when any row in this table is inserted, updated, or removed.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch_all(&self) -> Watch {
+    let empty: &[<Pk::Key as RadixKey>::Owned] = &[];
+    self.primary.watch_prefix(empty)
   }
 
   /// Returns a shared reference to the underlying primary-key radix trie.

@@ -332,10 +332,21 @@ fn statement_atomicity_and_ownership_preserving_insert_error() {
 
 #[cfg(all(feature = "std", feature = "watch"))]
 #[test]
-fn sync_radex_watch_fires_after_publish() {
+fn sync_radex_watch_and_watch_set_fire_after_publish() {
+  use core::time::Duration;
+
+  use radex::WatchSet;
+
   let db = radex::sync::Radex::<TradingSchema>::default();
   let snap0 = db.read();
-  let watch = snap0.orders.primary().watch(&1u64);
+  let (missing, w_pk) = snap0.orders.get_watch(&1u64);
+  assert!(missing.is_none());
+
+  let mut ws = WatchSet::new();
+  ws.push(snap0.orders.watch_all());
+  let _ = ws.track(snap0.orders.indexes().1.iter_prefix_watch("HYPE"));
+  assert_eq!(ws.len(), 2);
+  assert!(!WatchSet::from(snap0.orders.watch(&999u64)).block_wait_timeout(Duration::ZERO));
 
   let mut tx = db.write();
   tx.orders
@@ -347,8 +358,9 @@ fn sync_radex_watch_fires_after_publish() {
     .unwrap();
   tx.commit();
 
-  // Notification fired after publish, so blocking wait completes immediately and sees the row.
-  watch.block_wait();
+  // Notification fired after publish, so both single Watch and WatchSet resolve immediately.
+  w_pk.block_wait();
+  assert!(ws.block_wait_timeout(Duration::ZERO));
   assert_eq!(db.read().orders.get(&1u64).unwrap().symbol, "HYPE-USD");
 }
 

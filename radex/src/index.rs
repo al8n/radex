@@ -1,6 +1,8 @@
 use core::{marker::PhantomData, ops::Deref};
 
 use cheap_clone::CheapClone;
+#[cfg(feature = "watch")]
+use iradix::sync::Watch;
 use iradix::{
   RadixKey,
   sync::{Radix, Txn as RadixTxn},
@@ -310,6 +312,65 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   {
     self.trie.descendants_inclusive(prefix.as_query_key())
   }
+
+  /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch<Q>(&self, key: &Q) -> Watch
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.watch(key.as_query_key())
+  }
+
+  /// Looks up `key` and arms a [`Watch`] against the same immutable snapshot in one call.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn get_watch<Q>(&self, key: &Q) -> (Option<&Row>, Watch)
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get_watch(key.as_query_key())
+  }
+
+  /// Arms a [`Watch`] on every key starting with `prefix` (inclusive of exact matches).
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch_prefix<Q>(&self, prefix: &Q) -> Watch
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.watch_prefix(prefix.as_query_key())
+  }
+
+  /// Iterates over rows whose key starts with `prefix` and arms a prefix [`Watch`] against the
+  /// same immutable snapshot.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn iter_prefix_watch<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let q = prefix.as_query_key();
+    let watch = self.trie.watch_prefix(q);
+    (self.trie.descendants_inclusive(q), watch)
+  }
+
+  /// Arms a [`Watch`] that fires when any entry in this index changes.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch_all(&self) -> Watch {
+    let empty: &[<E::Key as RadixKey>::Owned] = &[];
+    self.trie.watch_prefix(empty)
+  }
 }
 
 impl<Row, E: KeyExtractor<Row>> Clone for UniqueIndex<Row, E> {
@@ -548,6 +609,85 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
       .descendants_inclusive(prefix.as_query_key())
       .flat_map(Bucket::iter)
   }
+
+  /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch<Q>(&self, key: &Q) -> Watch
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.watch(key.as_query_key())
+  }
+
+  /// Returns the [`Bucket`] at exact `key` and arms a [`Watch`] against the same immutable
+  /// snapshot in one call.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn get_bucket_watch<Q>(&self, key: &Q) -> (Option<&Bucket<Row>>, Watch)
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get_watch(key.as_query_key())
+  }
+
+  /// Iterates over all rows matching exact `key` and arms a [`Watch`] against the same immutable
+  /// snapshot in a single trie walk.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn iter_exact_watch<'a, Q>(
+    &'a self,
+    key: &Q,
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
+    (bucket.into_iter().flat_map(Bucket::iter), watch)
+  }
+
+  /// Arms a [`Watch`] on every key starting with `prefix` (inclusive of exact matches).
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch_prefix<Q>(&self, prefix: &Q) -> Watch
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.watch_prefix(prefix.as_query_key())
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` and arms a prefix [`Watch`] against
+  /// the same immutable snapshot.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn iter_prefix_watch<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let q = prefix.as_query_key();
+    let watch = self.trie.watch_prefix(q);
+    (
+      self.trie.descendants_inclusive(q).flat_map(Bucket::iter),
+      watch,
+    )
+  }
+
+  /// Arms a [`Watch`] that fires when any entry in this index changes.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch_all(&self) -> Watch {
+    let empty: &[<E::Key as RadixKey>::Owned] = &[];
+    self.trie.watch_prefix(empty)
+  }
 }
 
 impl<Row, E: KeyExtractor<Row>> Clone for SecondaryIndex<Row, E> {
@@ -739,6 +879,85 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
       .trie
       .descendants_inclusive(prefix.as_query_key())
       .flat_map(Bucket::iter)
+  }
+
+  /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch<Q>(&self, key: &Q) -> Watch
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.watch(key.as_query_key())
+  }
+
+  /// Returns the [`Bucket`] at exact `key` and arms a [`Watch`] against the same immutable
+  /// snapshot in one call.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn get_bucket_watch<Q>(&self, key: &Q) -> (Option<&Bucket<Row>>, Watch)
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get_watch(key.as_query_key())
+  }
+
+  /// Iterates over all rows indexed under exact `key` and arms a [`Watch`] against the same
+  /// immutable snapshot in a single trie walk.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn iter_exact_watch<'a, Q>(
+    &'a self,
+    key: &Q,
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
+    (bucket.into_iter().flat_map(Bucket::iter), watch)
+  }
+
+  /// Arms a [`Watch`] on every key starting with `prefix` (inclusive of exact matches).
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch_prefix<Q>(&self, prefix: &Q) -> Watch
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.watch_prefix(prefix.as_query_key())
+  }
+
+  /// Iterates over all rows having a key starting with `prefix` and arms a prefix [`Watch`]
+  /// against the same immutable snapshot.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn iter_prefix_watch<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let q = prefix.as_query_key();
+    let watch = self.trie.watch_prefix(q);
+    (
+      self.trie.descendants_inclusive(q).flat_map(Bucket::iter),
+      watch,
+    )
+  }
+
+  /// Arms a [`Watch`] that fires when any entry in this index changes.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn watch_all(&self) -> Watch {
+    let empty: &[<E::Key as RadixKey>::Owned] = &[];
+    self.trie.watch_prefix(empty)
   }
 }
 

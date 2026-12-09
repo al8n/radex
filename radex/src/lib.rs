@@ -20,6 +20,8 @@ mod schema;
 pub mod sync;
 mod table;
 pub mod unsync;
+#[cfg(feature = "watch")]
+mod watch;
 
 pub use bucket::{Bucket, BucketIter};
 pub use cheap_clone::{self, CheapClone};
@@ -28,9 +30,6 @@ pub use index::{
   KeyExtractor, MultiIndex, MultiIndexTxn, MultiKeyExtractor, PrimaryKey, SecondaryIndex,
   SecondaryIndexTxn, TableIndex, UniqueIndex, UniqueIndexTxn,
 };
-#[cfg(feature = "future")]
-#[cfg_attr(docsrs, doc(cfg(feature = "future")))]
-pub use iradix::RuntimeLite;
 #[cfg(feature = "smol")]
 #[cfg_attr(docsrs, doc(cfg(feature = "smol")))]
 pub use iradix::SmolRuntime;
@@ -39,14 +38,23 @@ pub use iradix::SmolRuntime;
 pub use iradix::TokioRuntime;
 #[cfg(feature = "watch")]
 #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
-pub use iradix::sync::Watch;
+pub use iradix::sync::{Changed, Watch};
 pub use iradix::{self, RadixKey};
+#[cfg(feature = "future")]
+#[cfg_attr(docsrs, doc(cfg(feature = "future")))]
+pub use iradix::{RuntimeLite, sync::ChangedTimeout};
 pub use key::{OwnedKey, QueryKey};
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use radex_derive::{Schema, TableIndex};
 pub use schema::{Schema, SchemaTable};
 pub use table::{Table, TableTxn};
+#[cfg(feature = "future")]
+#[cfg_attr(docsrs, doc(cfg(feature = "future")))]
+pub use watch::WatchSetChangedTimeout;
+#[cfg(feature = "watch")]
+#[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+pub use watch::{WatchSet, WatchSetChanged};
 
 #[doc(hidden)]
 #[allow(missing_docs)]
