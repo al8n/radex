@@ -359,10 +359,10 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   fn validate_insert(txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
     match E::extract(row) {
       None if E::ALLOW_MISSING => Ok(()),
-      None => Err(Error::MissingKey { index: E::NAME }),
+      None => Err(Error::missing_key(E::NAME)),
       Some(key) => {
         if txn.trie.get(&*key).is_some() {
-          Err(Error::UniqueViolation { index: E::NAME })
+          Err(Error::unique_violation(E::NAME))
         } else {
           Ok(())
         }
@@ -374,7 +374,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     let old_key = E::extract(old);
     match E::extract(new) {
       None if E::ALLOW_MISSING => Ok(()),
-      None => Err(Error::MissingKey { index: E::NAME }),
+      None => Err(Error::missing_key(E::NAME)),
       Some(new_key) => {
         let unchanged = old_key
           .as_deref()
@@ -382,7 +382,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
         if unchanged || txn.trie.get(&*new_key).is_none() {
           Ok(())
         } else {
-          Err(Error::UniqueViolation { index: E::NAME })
+          Err(Error::unique_violation(E::NAME))
         }
       }
     }
@@ -598,7 +598,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
 
   fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(row).is_none() {
-      Err(Error::MissingKey { index: E::NAME })
+      Err(Error::missing_key(E::NAME))
     } else {
       Ok(())
     }
@@ -606,7 +606,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
 
   fn validate_update(_txn: &Self::Txn, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(new).is_none() {
-      Err(Error::MissingKey { index: E::NAME })
+      Err(Error::missing_key(E::NAME))
     } else {
       Ok(())
     }
@@ -790,7 +790,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
 
   fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(row).next().is_none() {
-      Err(Error::MissingKey { index: E::NAME })
+      Err(Error::missing_key(E::NAME))
     } else {
       Ok(())
     }
@@ -798,7 +798,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
 
   fn validate_update(_txn: &Self::Txn, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(new).next().is_none() {
-      Err(Error::MissingKey { index: E::NAME })
+      Err(Error::missing_key(E::NAME))
     } else {
       Ok(())
     }

@@ -4,7 +4,8 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 
-extern crate alloc;
+#[cfg(not(any(feature = "std", test)))]
+extern crate alloc as std;
 
 #[cfg(any(feature = "std", test))]
 extern crate std;
@@ -22,7 +23,7 @@ pub mod unsync;
 
 pub use bucket::{Bucket, BucketIter};
 pub use cheap_clone::{self, CheapClone};
-pub use error::{Error, InsertError};
+pub use error::{Error, InsertError, MissingKey, UniqueViolation};
 pub use index::{
   KeyExtractor, MultiIndex, MultiIndexTxn, MultiKeyExtractor, PrimaryKey, SecondaryIndex,
   SecondaryIndexTxn, TableIndex, UniqueIndex, UniqueIndexTxn,

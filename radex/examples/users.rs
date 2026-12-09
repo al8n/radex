@@ -265,12 +265,7 @@ fn main() -> Result<(), InsertError<UserRow>> {
         tags: vec![],
       }))
       .unwrap_err();
-    assert_eq!(
-      err.kind(),
-      &Error::UniqueViolation {
-        index: "users.email"
-      }
-    );
+    assert_eq!(err.kind(), Error::unique_violation("users.email"));
     assert_eq!(err.into_row().id, 3);
 
     tx.commit();

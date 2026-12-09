@@ -283,12 +283,9 @@ fn statement_atomicity_and_ownership_preserving_insert_error() {
       tags: alloc::vec!["ghost".into()],
     }))
     .unwrap_err();
-  assert_eq!(
-    bad_role.kind(),
-    &Error::MissingKey {
-      index: "users.role"
-    }
-  );
+  assert_eq!(bad_role.kind(), Error::missing_key("users.role"));
+  assert!(bad_role.kind().is_missing_key());
+  assert_eq!(bad_role.kind().index(), "users.role");
   assert_eq!(bad_role.into_row().id, 2);
 
   // Fail on UniqueViolation for email.
@@ -301,11 +298,15 @@ fn statement_atomicity_and_ownership_preserving_insert_error() {
       tags: alloc::vec!["rust".into()],
     }))
     .unwrap_err();
+  assert_eq!(dup_email.kind(), Error::unique_violation("users.email"));
+  assert!(dup_email.kind().is_unique_violation());
   assert_eq!(
-    dup_email.kind(),
-    &Error::UniqueViolation {
-      index: "users.email"
-    }
+    dup_email
+      .kind()
+      .try_unwrap_unique_violation()
+      .unwrap()
+      .index(),
+    "users.email"
   );
   assert_eq!(dup_email.into_row().id, 3);
 
