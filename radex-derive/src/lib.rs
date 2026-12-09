@@ -5,10 +5,28 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Error, Fields, Type, parse_macro_input};
+use syn::{
+  Data, DeriveInput, Error, Fields, LitStr, Path, Type, parse::ParseStream, parse_macro_input,
+  parse_quote,
+};
+
+fn default_crate_path() -> Path {
+  parse_quote!(::radex)
+}
+
+fn parse_crate_path(input: ParseStream<'_>) -> syn::Result<Path> {
+  if input.peek(LitStr) {
+    let lit: LitStr = input.parse()?;
+    lit.parse::<Path>()
+  } else {
+    input.parse::<Path>()
+  }
+}
 
 /// Derives `radex::Schema` and generates a companion `<Name>Txn` struct for a named struct of
 /// `radex::Table` (or `radex::SchemaTable`) fields.
+///
+/// Supports `#[radex(crate = "path::to::radex")]` when `radex` is re-exported or renamed.
 #[proc_macro_derive(Schema, attributes(radex))]
 pub fn derive_schema(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -22,6 +40,24 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let ident = &input.ident;
   let txn_ident = format_ident!("{ident}Txn");
   let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+
+  let mut crate_path: Option<Path> = None;
+  for attr in &input.attrs {
+    if !attr.path().is_ident("radex") {
+      continue;
+    }
+    attr.parse_nested_meta(|meta| {
+      if meta.path.is_ident("crate") {
+        let val = meta.value()?;
+        crate_path = Some(parse_crate_path(val)?);
+        Ok(())
+      } else {
+        Err(meta.error("expected `crate = \"path::to::radex\"`"))
+      }
+    })?;
+  }
+  let crate_path = crate_path.unwrap_or_else(default_crate_path);
+  let priv_mod = quote!(#crate_path::__private);
 
   let fields = match &input.data {
     Data::Struct(data) => match &data.fields {
@@ -46,7 +82,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      #fvis #fident: <#fty as ::radex::SchemaTable>::Txn
+      #fvis #fident: <#fty as #priv_mod::SchemaTable>::Txn
     }
   });
 
@@ -54,7 +90,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      #fident: <#fty as ::radex::SchemaTable>::begin_table(&self.#fident)
+      #fident: <#fty as #priv_mod::SchemaTable>::begin_table(&self.#fident)
     }
   });
 
@@ -62,7 +98,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      #fident: <#fty as ::radex::SchemaTable>::commit_table(txn.#fident)
+      #fident: <#fty as #priv_mod::SchemaTable>::commit_table(txn.#fident)
     }
   });
 
@@ -72,10 +108,11 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       let fident = f.ident.as_ref().expect("named field");
       let fty = &f.ty;
       quote! {
-        <#fty as ::radex::SchemaTable>::notify_table_changes_since(&self.#fident, &old.#fident);
+        <#fty as #priv_mod::SchemaTable>::notify_table_changes_since(&self.#fident, &old.#fident);
       }
     });
     quote! {
+      #[inline]
       fn notify_changes_since(&self, old: &Self) {
         #(#notify_fields)*
       }
@@ -90,7 +127,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       #(#txn_fields,)*
     }
 
-    impl #impl_generics ::radex::Schema for #ident #ty_generics #where_clause {
+    impl #impl_generics #priv_mod::Schema for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
       #[inline]
@@ -115,7 +152,8 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 /// Derives `radex::TableIndex<Row, Pk>` and generates a companion `<Name>Txn` struct for a named
 /// struct of secondary indexes.
 ///
-/// Requires `#[radex(row = RowType, pk = PrimaryKeyType)]` on the struct.
+/// Requires `#[radex(row = RowType, pk = PrimaryKeyType)]` on the struct. Also supports
+/// `#[radex(crate = "path::to::radex")]` when `radex` is re-exported or renamed.
 #[proc_macro_derive(TableIndex, attributes(radex))]
 pub fn derive_table_index(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -132,6 +170,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
   let mut row_ty: Option<Type> = None;
   let mut pk_ty: Option<Type> = None;
+  let mut crate_path: Option<Path> = None;
 
   for attr in &input.attrs {
     if !attr.path().is_ident("radex") {
@@ -146,8 +185,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         let val = meta.value()?;
         pk_ty = Some(val.parse()?);
         Ok(())
+      } else if meta.path.is_ident("crate") {
+        let val = meta.value()?;
+        crate_path = Some(parse_crate_path(val)?);
+        Ok(())
       } else {
-        Err(meta.error("expected `row = ...` or `pk = ...`"))
+        Err(meta.error("expected `row = ...`, `pk = ...`, or `crate = \"path::to::radex\"`"))
       }
     })?;
   }
@@ -164,6 +207,8 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       "`#[derive(TableIndex)]` requires `#[radex(row = ..., pk = ...)]`",
     )
   })?;
+  let crate_path = crate_path.unwrap_or_else(default_crate_path);
+  let priv_mod = quote!(#crate_path::__private);
 
   let fields = match &input.data {
     Data::Struct(data) => match &data.fields {
@@ -188,7 +233,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      #fvis #fident: <#fty as ::radex::TableIndex<#row_ty, #pk_ty>>::Txn
+      #fvis #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::Txn
     }
   });
 
@@ -196,7 +241,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      #fident: <#fty as ::radex::TableIndex<#row_ty, #pk_ty>>::begin(&self.#fident)
+      #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::begin(&self.#fident)
     }
   });
 
@@ -204,7 +249,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      <#fty as ::radex::TableIndex<#row_ty, #pk_ty>>::validate_insert(&txn.#fident, pk, row)?;
+      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert(&txn.#fident, pk, row)?;
     }
   });
 
@@ -212,7 +257,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      <#fty as ::radex::TableIndex<#row_ty, #pk_ty>>::validate_update(&txn.#fident, pk, old, new)?;
+      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_update(&txn.#fident, pk, old, new)?;
     }
   });
 
@@ -220,7 +265,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      <#fty as ::radex::TableIndex<#row_ty, #pk_ty>>::apply_insert(&mut txn.#fident, pk, row);
+      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_insert(&mut txn.#fident, pk, row);
     }
   });
 
@@ -228,7 +273,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      <#fty as ::radex::TableIndex<#row_ty, #pk_ty>>::apply_update(&mut txn.#fident, pk, old, new);
+      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_update(&mut txn.#fident, pk, old, new);
     }
   });
 
@@ -236,7 +281,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      <#fty as ::radex::TableIndex<#row_ty, #pk_ty>>::remove(&mut txn.#fident, pk, old);
+      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::remove(&mut txn.#fident, pk, old);
     }
   });
 
@@ -244,7 +289,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     quote! {
-      #fident: <#fty as ::radex::TableIndex<#row_ty, #pk_ty>>::commit(txn.#fident)
+      #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::commit(txn.#fident)
     }
   });
 
@@ -254,13 +299,14 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       let fident = f.ident.as_ref().expect("named field");
       let fty = &f.ty;
       quote! {
-        <#fty as ::radex::TableIndex<#row_ty, #pk_ty>>::notify_changes_since(
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::notify_changes_since(
           &self.#fident,
           &old.#fident,
         );
       }
     });
     quote! {
+      #[inline]
       fn notify_changes_since(&self, old: &Self) {
         #(#notify_stmts)*
       }
@@ -275,7 +321,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #(#txn_fields,)*
     }
 
-    impl #impl_generics ::radex::TableIndex<#row_ty, #pk_ty> for #ident #ty_generics #where_clause {
+    impl #impl_generics #priv_mod::TableIndex<#row_ty, #pk_ty> for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
       #[inline]
@@ -288,32 +334,32 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[inline]
       fn validate_insert(
         txn: &Self::Txn,
-        pk: &<#pk_ty as ::radex::PrimaryKey<#row_ty>>::Key,
+        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
         row: &#row_ty,
-      ) -> ::core::result::Result<(), ::radex::Error> {
+      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
         #(#validate_insert_stmts)*
-        ::core::result::Result::Ok(())
+        #priv_mod::core::result::Result::Ok(())
       }
 
       #[inline]
       fn validate_update(
         txn: &Self::Txn,
-        pk: &<#pk_ty as ::radex::PrimaryKey<#row_ty>>::Key,
+        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
         old: &#row_ty,
         new: &#row_ty,
-      ) -> ::core::result::Result<(), ::radex::Error> {
+      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
         #(#validate_update_stmts)*
-        ::core::result::Result::Ok(())
+        #priv_mod::core::result::Result::Ok(())
       }
 
       #[inline]
       fn apply_insert(
         txn: &mut Self::Txn,
-        pk: &<#pk_ty as ::radex::PrimaryKey<#row_ty>>::Key,
+        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
         row: &#row_ty,
       )
       where
-        #row_ty: ::radex::CheapClone,
+        #row_ty: #priv_mod::CheapClone,
       {
         #(#apply_insert_stmts)*
       }
@@ -321,12 +367,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[inline]
       fn apply_update(
         txn: &mut Self::Txn,
-        pk: &<#pk_ty as ::radex::PrimaryKey<#row_ty>>::Key,
+        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
         old: &#row_ty,
         new: &#row_ty,
       )
       where
-        #row_ty: ::radex::CheapClone,
+        #row_ty: #priv_mod::CheapClone,
       {
         #(#apply_update_stmts)*
       }
@@ -334,11 +380,11 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[inline]
       fn remove(
         txn: &mut Self::Txn,
-        pk: &<#pk_ty as ::radex::PrimaryKey<#row_ty>>::Key,
+        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
         old: &#row_ty,
       )
       where
-        #row_ty: ::radex::CheapClone,
+        #row_ty: #priv_mod::CheapClone,
       {
         #(#remove_stmts)*
       }

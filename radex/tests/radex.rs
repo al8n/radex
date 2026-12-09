@@ -393,3 +393,43 @@ fn derive_schema_and_table_index_work_end_to_end() {
   );
   assert_eq!(snap.users.indexes().tags.count_exact("macro"), 1);
 }
+
+#[cfg(feature = "derive")]
+#[test]
+fn derive_supports_custom_crate_path() {
+  use radex as custom_radex;
+
+  #[derive(Clone, Default, custom_radex::TableIndex)]
+  #[radex(crate = "custom_radex", row = UserRow, pk = UserId)]
+  struct CustomUserIndexes {
+    email: UniqueIndex<UserRow, ByEmail>,
+  }
+
+  #[derive(Clone, Default, custom_radex::Schema)]
+  #[radex(crate = "custom_radex")]
+  struct CustomAppSchema {
+    users: Table<UserRow, UserId, CustomUserIndexes>,
+  }
+
+  let db = custom_radex::unsync::Radex::<CustomAppSchema>::default();
+  let mut tx = db.write();
+  tx.users
+    .insert(Arc::new(User {
+      id: 20,
+      email: "custom@example.com".into(),
+      role: "member".into(),
+      tags: alloc::vec![],
+    }))
+    .unwrap();
+  let snap = tx.commit();
+  assert_eq!(
+    snap
+      .users
+      .indexes()
+      .email
+      .get("custom@example.com")
+      .unwrap()
+      .id,
+    20
+  );
+}

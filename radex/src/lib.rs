@@ -46,3 +46,19 @@ pub use key::{OwnedKey, QueryKey};
 pub use radex_derive::{Schema, TableIndex};
 pub use schema::{Schema, SchemaTable};
 pub use table::{Table, TableTxn};
+
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod __private {
+  pub use cheap_clone::CheapClone;
+  pub use core;
+
+  pub use crate::{
+    error::Error,
+    index::{PrimaryKey, TableIndex},
+    schema::{Schema, SchemaTable},
+  };
+}
+
+#[doc(hidden)]
+pub mod __private {}
