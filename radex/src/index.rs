@@ -354,7 +354,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   pub fn iter_prefix_watch<'a, Q>(
     &'a self,
     prefix: &Q,
-  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>, Watch)
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -641,7 +641,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   pub fn iter_exact_watch<'a, Q>(
     &'a self,
     key: &Q,
-  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>, Watch)
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -668,7 +668,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   pub fn iter_prefix_watch<'a, Q>(
     &'a self,
     prefix: &Q,
-  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>, Watch)
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -912,7 +912,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   pub fn iter_exact_watch<'a, Q>(
     &'a self,
     key: &Q,
-  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>, Watch)
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -939,7 +939,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   pub fn iter_prefix_watch<'a, Q>(
     &'a self,
     prefix: &Q,
-  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E>, Watch)
+  ) -> (impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>, Watch)
   where
     Q: QueryKey<E::Key> + ?Sized,
   {

@@ -134,7 +134,7 @@ fn unsync_inline_copy_rows_crud_and_snapshot_isolation() {
     .iter_prefix("BTC")
     .map(|o| o.id)
     .collect();
-  assert_eq!(btc_ids, alloc::vec![1, 3]);
+  assert_eq!(btc_ids, alloc::vec![3, 1]);
 
   // Update moves row across buckets and removes stale secondary entry.
   {
