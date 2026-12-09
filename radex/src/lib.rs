@@ -54,7 +54,7 @@ pub use table::{Table, TableTxn};
 pub use watch::WatchSetChangedTimeout;
 #[cfg(feature = "watch")]
 #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
-pub use watch::{WatchSet, WatchSetChanged};
+pub use watch::{WatchSet, WatchSetChanged, Watched};
 
 #[doc(hidden)]
 #[allow(missing_docs)]

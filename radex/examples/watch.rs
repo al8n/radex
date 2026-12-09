@@ -94,8 +94,8 @@ fn main() {
 
   // 1. Atomic read + arm on a single key, then wake from another thread after publish.
   let snap0 = db.read();
-  let (initial, watch_id1) = snap0.services.get_watch(&1u64);
-  assert!(initial.is_none());
+  let watched_id1 = snap0.services.get_watch(&1u64);
+  assert!(watched_id1.value().is_none());
 
   let writer_db = Arc::clone(&db);
   let writer = thread::spawn(move || {
@@ -112,15 +112,20 @@ fn main() {
     tx.commit();
   });
 
-  watch_id1.block_wait();
+  watched_id1.into_watch().block_wait();
   writer.join().unwrap();
   assert_eq!(db.read().services.get(&1u64).unwrap().name, "api-gateway");
 
   // 2. Compose multiple watches (primary key + secondary exact + multi-index prefix) into one
-  //    WatchSet using `ws.track(...)` — the go-memdb WatchSet reload-and-rearm pattern.
+  //    WatchSet using `Watched::track_in` / `WatchSet::track` — the go-memdb WatchSet pattern.
   let snap1 = db.read();
   let mut ws = WatchSet::new();
-  let _gateway = ws.track(snap1.services.indexes().name.get_watch("api-gateway"));
+  let _gateway = snap1
+    .services
+    .indexes()
+    .name
+    .get_watch("api-gateway")
+    .track_in(&mut ws);
   let eu_count = ws
     .track(
       snap1
@@ -130,9 +135,13 @@ fn main() {
         .iter_exact_watch("eu-west"),
     )
     .count();
-  let tls_count = ws
-    .track(snap1.services.indexes().tags.iter_prefix_watch("tls-"))
-    .count();
+  let tls_count = snap1
+    .services
+    .indexes()
+    .tags
+    .iter_prefix_watch("tls-")
+    .map(Iterator::count)
+    .track_in(&mut ws);
   assert_eq!(eu_count, 0);
   assert_eq!(tls_count, 1);
 

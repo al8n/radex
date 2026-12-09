@@ -8,6 +8,8 @@ use iradix::{
   sync::{Radix, Txn as RadixTxn},
 };
 
+#[cfg(feature = "watch")]
+use crate::Watched;
 use crate::{InsertError, PrimaryKey, QueryKey, SchemaTable, TableIndex};
 
 /// A strongly typed, immutable, `O(1)`-clone in-memory table backed by persistent `iradix` tries.
@@ -75,11 +77,12 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   #[inline]
-  pub fn get_watch<Q>(&self, pk: &Q) -> (Option<&Row>, Watch)
+  pub fn get_watch<Q>(&self, pk: &Q) -> Watched<Option<&Row>>
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    self.primary.get_watch(pk.as_query_key())
+    let (value, watch) = self.primary.get_watch(pk.as_query_key());
+    Watched::new(value, watch)
   }
 
   /// Arms a [`Watch`] on every primary key starting with `prefix` (inclusive of exact matches).

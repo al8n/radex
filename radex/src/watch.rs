@@ -13,6 +13,78 @@ use std::{vec, vec::Vec};
 use iradix::RuntimeLite;
 use iradix::sync::{Changed, Watch};
 
+/// Pairs a snapshot query result `T` with the [`Watch`] armed against the same immutable snapshot.
+///
+/// Returned by [`Table::get_watch`](crate::Table::get_watch),
+/// [`UniqueIndex::get_watch`](crate::UniqueIndex::get_watch),
+/// [`SecondaryIndex::iter_exact_watch`](crate::SecondaryIndex::iter_exact_watch), and related
+/// `*_watch` query methods.
+#[must_use = "contains a Watch handle and query result"]
+pub struct Watched<T> {
+  value: T,
+  watch: Watch,
+}
+
+impl<T> Watched<T> {
+  /// Creates a new `Watched` pairing `value` with `watch`.
+  #[inline]
+  pub const fn new(value: T, watch: Watch) -> Self {
+    Self { value, watch }
+  }
+
+  /// Borrows the query result.
+  #[inline]
+  pub const fn value(&self) -> &T {
+    &self.value
+  }
+
+  /// Mutably borrows the query result.
+  #[inline]
+  pub const fn value_mut(&mut self) -> &mut T {
+    &mut self.value
+  }
+
+  /// Borrows the armed [`Watch`].
+  #[inline]
+  pub const fn watch(&self) -> &Watch {
+    &self.watch
+  }
+
+  /// Consumes `self` and returns the query result, discarding the [`Watch`].
+  #[inline]
+  pub fn into_value(self) -> T {
+    self.value
+  }
+
+  /// Consumes `self` and returns the armed [`Watch`], discarding the query result.
+  #[inline]
+  pub fn into_watch(self) -> Watch {
+    self.watch
+  }
+
+  /// Consumes `self` and returns `(value, watch)`.
+  #[inline]
+  pub fn into_parts(self) -> (T, Watch) {
+    (self.value, self.watch)
+  }
+
+  /// Transforms the query result while keeping the armed [`Watch`] intact.
+  #[inline]
+  pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Watched<U> {
+    Watched {
+      value: f(self.value),
+      watch: self.watch,
+    }
+  }
+
+  /// Registers the armed [`Watch`] into `set` and returns the query result.
+  #[inline]
+  pub fn track_in(self, set: &mut WatchSet) -> T {
+    set.push(self.watch);
+    self.value
+  }
+}
+
 /// A composable set of [`Watch`] handles that resolves as soon as **any** watched key, prefix,
 /// index, or table changes in a published snapshot.
 ///
@@ -60,12 +132,11 @@ impl WatchSet {
     self.watches.push(watch);
   }
 
-  /// Convenience helper for `(value, Watch)` pairs returned by `get_watch`, `iter_exact_watch`,
-  /// `iter_prefix_watch`, and `get_bucket_watch`: records the [`Watch`] and returns `value`.
+  /// Records the [`Watch`] from a [`Watched`] query result and returns its value.
   #[inline]
-  pub fn track<T>(&mut self, (value, watch): (T, Watch)) -> T {
-    self.watches.push(watch);
-    value
+  pub fn track<T>(&mut self, watched: Watched<T>) -> T {
+    self.watches.push(watched.watch);
+    watched.value
   }
 
   /// Converts this set into a runtime-agnostic [`WatchSetChanged`] future that resolves when any
