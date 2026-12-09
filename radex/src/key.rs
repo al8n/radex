@@ -53,15 +53,21 @@ where
   }
 }
 
-/// Compares two [`RadixKey`]s lexicographically by their walked components using `RadixKey`'s own
-/// ordering contract, without requiring `K: Ord`.
-pub(crate) fn cmp_radix_keys<K: RadixKey + ?Sized>(a: &K, b: &K) -> Ordering {
+/// Compares a canonical [`RadixKey`] `a` against any compatible [`QueryKey`] `b`
+/// lexicographically by their walked components using `RadixKey`'s own ordering contract, without
+/// requiring `K: Ord` or `Q: Ord`.
+pub(crate) fn cmp_radix_keys<K, Q>(a: &K, b: &Q) -> Ordering
+where
+  K: RadixKey + ?Sized,
+  Q: QueryKey<K> + ?Sized,
+{
+  let b = b.as_query_key();
   let mut ia = a.components();
   let mut ib = b.components();
   loop {
     match (ia.next(), ib.next()) {
       (Some(ca), Some(cb)) => {
-        let ord = K::compare(&K::to_owned(ca), cb);
+        let ord = <Q::Key as RadixKey>::compare(&K::to_owned(ca), cb);
         if ord != Ordering::Equal {
           return ord;
         }
@@ -73,8 +79,13 @@ pub(crate) fn cmp_radix_keys<K: RadixKey + ?Sized>(a: &K, b: &K) -> Ordering {
   }
 }
 
-/// Returns `true` if two [`RadixKey`]s yield identical component sequences.
+/// Returns `true` if a canonical [`RadixKey`] `a` and a compatible [`QueryKey`] `b` yield
+/// identical component sequences.
 #[inline]
-pub(crate) fn eq_radix_keys<K: RadixKey + ?Sized>(a: &K, b: &K) -> bool {
+pub(crate) fn eq_radix_keys<K, Q>(a: &K, b: &Q) -> bool
+where
+  K: RadixKey + ?Sized,
+  Q: QueryKey<K> + ?Sized,
+{
   cmp_radix_keys(a, b) == Ordering::Equal
 }

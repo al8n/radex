@@ -378,7 +378,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
       Some(new_key) => {
         let unchanged = old_key
           .as_deref()
-          .is_some_and(|ok| eq_radix_keys::<E::Key>(ok, &*new_key));
+          .is_some_and(|ok| eq_radix_keys(ok, &*new_key));
         if unchanged || txn.trie.get(&*new_key).is_none() {
           Ok(())
         } else {
@@ -404,9 +404,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     let old_key = E::extract(old);
     let new_key = E::extract(new);
     if let Some(ok) = old_key {
-      let unchanged = new_key
-        .as_deref()
-        .is_some_and(|nk| eq_radix_keys::<E::Key>(&*ok, nk));
+      let unchanged = new_key.as_deref().is_some_and(|nk| eq_radix_keys(&*ok, nk));
       if !unchanged {
         txn.trie.remove(&*ok);
       }
@@ -453,7 +451,7 @@ fn bucket_txn_insert<Row, Pk, K>(
   Row: CheapClone,
 {
   let next = match trie.remove(key) {
-    Some(bucket) => bucket.insert::<Pk>(pk, row),
+    Some(bucket) => bucket.insert::<Pk, _>(pk, row),
     None => Bucket::single(row),
   };
   trie.insert(key, next);
@@ -469,7 +467,7 @@ where
   Row: CheapClone,
 {
   if let Some(bucket) = trie.remove(key)
-    && let Some(remaining) = bucket.remove::<Pk>(pk)
+    && let Some(remaining) = bucket.remove::<Pk, _>(pk)
   {
     trie.insert(key, remaining);
   }
@@ -630,9 +628,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     let old_key = E::extract(old);
     let new_key = E::extract(new);
     if let Some(ok) = old_key {
-      let unchanged = new_key
-        .as_deref()
-        .is_some_and(|nk| eq_radix_keys::<E::Key>(&*ok, nk));
+      let unchanged = new_key.as_deref().is_some_and(|nk| eq_radix_keys(&*ok, nk));
       if unchanged {
         bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk, new.cheap_clone());
         return;
@@ -822,7 +818,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     Row: CheapClone,
   {
     for ok in E::extract(old) {
-      let retained = E::extract(new).any(|nk| eq_radix_keys::<E::Key>(&*ok, &*nk));
+      let retained = E::extract(new).any(|nk| eq_radix_keys(&*ok, &*nk));
       if !retained {
         bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
       }

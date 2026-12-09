@@ -3,7 +3,10 @@ use core::{cmp::Ordering, slice};
 
 use cheap_clone::CheapClone;
 
-use crate::{PrimaryKey, key::cmp_radix_keys};
+use crate::{
+  PrimaryKey, QueryKey,
+  key::{cmp_radix_keys, eq_radix_keys},
+};
 
 enum BucketInner<Row> {
   /// High-cardinality fast path: a single row stored inline with zero extra container allocation.
@@ -59,20 +62,42 @@ impl<Row> Bucket<Row> {
     }
   }
 
+  /// Looks up a row inside this bucket by primary key using any compatible [`QueryKey`].
+  pub fn get<Pk, Q>(&self, pk: &Q) -> Option<&Row>
+  where
+    Pk: PrimaryKey<Row>,
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    match &self.inner {
+      BucketInner::Single(existing) => {
+        let existing_pk = Pk::extract(existing);
+        eq_radix_keys(&*existing_pk, pk).then_some(existing)
+      }
+      BucketInner::Many(rows) => rows
+        .binary_search_by(|r| {
+          let r_pk = Pk::extract(r);
+          cmp_radix_keys(&*r_pk, pk)
+        })
+        .ok()
+        .map(|idx| &rows[idx]),
+    }
+  }
+
   /// Inserts or replaces `row` inside this bucket, maintaining primary-key order.
   ///
   /// Takes `self` by value so `Arc::make_mut` mutates in place without cloning when no older
   /// snapshot shares the backing `Vec`.
-  pub fn insert<Pk>(self, pk: &Pk::Key, row: Row) -> Self
+  pub fn insert<Pk, Q>(self, pk: &Q, row: Row) -> Self
   where
     Pk: PrimaryKey<Row>,
+    Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
     match self.inner {
       BucketInner::Single(existing) => {
         let ord = {
           let existing_pk = Pk::extract(&existing);
-          cmp_radix_keys::<Pk::Key>(&*existing_pk, pk)
+          cmp_radix_keys(&*existing_pk, pk)
         };
         match ord {
           Ordering::Equal => Self::single(row),
@@ -88,7 +113,7 @@ impl<Row> Bucket<Row> {
         let vec = Arc::make_mut(&mut rows);
         match vec.binary_search_by(|r| {
           let r_pk = Pk::extract(r);
-          cmp_radix_keys::<Pk::Key>(&*r_pk, pk)
+          cmp_radix_keys(&*r_pk, pk)
         }) {
           Ok(idx) => vec[idx] = row,
           Err(idx) => vec.insert(idx, row),
@@ -100,18 +125,19 @@ impl<Row> Bucket<Row> {
     }
   }
 
-  /// Removes the row matching `pk` from this bucket, demoting `Many` of length 1 back to
-  /// `Single` or returning `None` if the bucket becomes empty.
-  pub fn remove<Pk>(self, pk: &Pk::Key) -> Option<Self>
+  /// Removes the row matching `pk` (using any compatible [`QueryKey`]) from this bucket, demoting
+  /// `Many` of length 1 back to `Single` or returning `None` if the bucket becomes empty.
+  pub fn remove<Pk, Q>(self, pk: &Q) -> Option<Self>
   where
     Pk: PrimaryKey<Row>,
+    Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
     match self.inner {
       BucketInner::Single(existing) => {
         let matches = {
           let existing_pk = Pk::extract(&existing);
-          cmp_radix_keys::<Pk::Key>(&*existing_pk, pk) == Ordering::Equal
+          eq_radix_keys(&*existing_pk, pk)
         };
         if matches {
           None
@@ -122,7 +148,7 @@ impl<Row> Bucket<Row> {
       BucketInner::Many(mut rows) => {
         let found = rows.binary_search_by(|r| {
           let r_pk = Pk::extract(r);
-          cmp_radix_keys::<Pk::Key>(&*r_pk, pk)
+          cmp_radix_keys(&*r_pk, pk)
         });
         let Ok(idx) = found else {
           return Some(Self {
@@ -235,10 +261,15 @@ mod tests {
   fn bucket_single_promote_replace_demote_prune() {
     let b = Bucket::single(20u64);
     assert_eq!(b.len(), 1);
+    assert_eq!(b.get::<SelfId, _>(&20u64), Some(&20));
+    assert_eq!(b.get::<SelfId, _>(&99u64), None);
 
     // Promote Single -> Many in sorted order.
-    let b = b.insert::<SelfId>(&10, 10).insert::<SelfId>(&30, 30);
+    let b = b
+      .insert::<SelfId, _>(&10u64, 10)
+      .insert::<SelfId, _>(&30u64, 30);
     assert_eq!(b.len(), 3);
+    assert_eq!(b.get::<SelfId, _>(&10u64), Some(&10));
     assert_eq!(
       b.iter().copied().collect::<Vec<_>>(),
       alloc::vec![10, 20, 30]
@@ -246,7 +277,9 @@ mod tests {
 
     // Snapshot isolation on COW insert.
     let snap = b.cheap_clone();
-    let b = b.insert::<SelfId>(&20, 20).insert::<SelfId>(&15, 15);
+    let b = b
+      .insert::<SelfId, _>(&20u64, 20)
+      .insert::<SelfId, _>(&15u64, 15);
     assert_eq!(
       snap.iter().copied().collect::<Vec<_>>(),
       alloc::vec![10, 20, 30]
@@ -257,17 +290,49 @@ mod tests {
     );
 
     // Remove absent key is a no-op; removing down to 1 demotes to Single; last returns None.
-    let b = b.remove::<SelfId>(&999).unwrap();
+    let b = b.remove::<SelfId, _>(&999u64).unwrap();
     assert_eq!(b.len(), 4);
     let b = b
-      .remove::<SelfId>(&15)
+      .remove::<SelfId, _>(&15u64)
       .unwrap()
-      .remove::<SelfId>(&30)
+      .remove::<SelfId, _>(&30u64)
       .unwrap()
-      .remove::<SelfId>(&10)
+      .remove::<SelfId, _>(&10u64)
       .unwrap();
     assert_eq!(b.len(), 1);
     assert_eq!(b.iter().copied().collect::<Vec<_>>(), alloc::vec![20]);
-    assert!(b.remove::<SelfId>(&20).is_none());
+    assert!(b.remove::<SelfId, _>(&20u64).is_none());
+  }
+
+  #[test]
+  fn bucket_query_key_flexibility() {
+    use alloc::{borrow::Cow, string::String};
+
+    struct StrId;
+
+    impl PrimaryKey<&'static str> for StrId {
+      type Key = str;
+      type Ref<'a> = &'a str;
+
+      fn extract(row: &&'static str) -> Self::Ref<'_> {
+        row
+      }
+    }
+
+    let b = Bucket::single("beta")
+      .insert::<StrId, _>(&String::from("alpha"), "alpha")
+      .insert::<StrId, _>(&Cow::Borrowed("gamma"), "gamma");
+
+    assert_eq!(b.get::<StrId, _>("alpha"), Some(&"alpha"));
+    assert_eq!(b.get::<StrId, _>(&String::from("beta")), Some(&"beta"));
+    assert_eq!(b.get::<StrId, _>(&Cow::Borrowed("gamma")), Some(&"gamma"));
+
+    let b = b
+      .remove::<StrId, _>(&String::from("beta"))
+      .unwrap()
+      .remove::<StrId, _>(&Cow::Borrowed("alpha"))
+      .unwrap();
+    assert_eq!(b.get::<StrId, _>(&String::from("gamma")), Some(&"gamma"));
+    assert!(b.remove::<StrId, _>("gamma").is_none());
   }
 }
