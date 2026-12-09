@@ -251,8 +251,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     let (primary, indexes) = self.ensure_dirty();
     let old = primary.remove(pk)?;
-    let old_pk = Pk::extract(&old);
-    Idx::remove(indexes, &*old_pk, &old);
+    {
+      let old_pk = Pk::extract(&old);
+      Idx::remove(indexes, &*old_pk, &old);
+    }
     Some(old)
   }
 

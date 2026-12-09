@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/radex"
 description = "A typed, lock-free MVCC in-memory multi-index database built on persistent radix tries (iradix) — O(1) snapshots, prefix queries, and reactive watches."
 license.workspace = true
