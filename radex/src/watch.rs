@@ -1,6 +1,3 @@
-#[cfg(feature = "future")]
-use alloc::boxed::Box;
-use alloc::vec::Vec;
 #[cfg(any(feature = "std", feature = "future"))]
 use core::time::Duration;
 use core::{
@@ -8,6 +5,9 @@ use core::{
   pin::Pin,
   task::{Context, Poll},
 };
+#[cfg(feature = "future")]
+use std::boxed::Box;
+use std::{vec, vec::Vec};
 
 #[cfg(feature = "future")]
 use iradix::RuntimeLite;
@@ -167,7 +167,7 @@ impl From<Watch> for WatchSet {
   #[inline]
   fn from(watch: Watch) -> Self {
     Self {
-      watches: alloc::vec![watch],
+      watches: vec![watch],
     }
   }
 }
@@ -246,8 +246,8 @@ impl<R: RuntimeLite> Future for WatchSetChangedTimeout<R> {
 
 #[cfg(feature = "std")]
 fn thread_waker() -> core::task::Waker {
-  use alloc::sync::Arc;
   use std::{
+    sync::Arc,
     task::Wake,
     thread::{self, Thread},
   };
