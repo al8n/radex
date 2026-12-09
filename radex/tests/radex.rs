@@ -568,7 +568,7 @@ fn derive_visibility_skip_cfg_and_nested_schema() {
     use super::{ByEmail, User, UserId, UserRow};
 
     #[derive(Clone, Default, TableIndex)]
-    #[radex(row = UserRow, pk = UserId, field_vis = "private")]
+    #[radex(row = UserRow, pk = UserId, txn(fields = "private"))]
     pub(super) struct GuardedUserIndexes {
       pub(super) email: UniqueIndex<UserRow, ByEmail>,
       #[radex(skip)]
@@ -576,7 +576,7 @@ fn derive_visibility_skip_cfg_and_nested_schema() {
     }
 
     #[derive(Clone, Default, Schema)]
-    #[radex(field_vis = "private")]
+    #[radex(txn(fields = "private"))]
     pub(super) struct SubSchema {
       pub(super) users: Table<UserRow, UserId, GuardedUserIndexes>,
       #[cfg(any())]
@@ -593,7 +593,7 @@ fn derive_visibility_skip_cfg_and_nested_schema() {
     }
 
     #[derive(Clone, Default, Schema)]
-    #[radex(field_vis = "private")]
+    #[radex(txn(name = GuardedRootTxn, vis = "pub(super)", fields = "private"))]
     pub(super) struct RootSchema {
       pub(super) sub: SubSchema,
       #[radex(skip)]
@@ -602,7 +602,7 @@ fn derive_visibility_skip_cfg_and_nested_schema() {
       pub(super) label: &'static str,
     }
 
-    impl RootSchemaTxn {
+    impl GuardedRootTxn {
       pub(super) fn register(&mut self, id: u64, email: &str) -> Result<(), InsertError<UserRow>> {
         self.sub.insert_user(Arc::new(User {
           id,
@@ -638,5 +638,59 @@ fn derive_visibility_skip_cfg_and_nested_schema() {
       .unwrap()
       .id,
     1
+  );
+}
+
+#[cfg(feature = "derive")]
+#[test]
+fn derive_generic_schema_and_index_with_bound() {
+  #[derive(Clone, Default, radex::TableIndex)]
+  #[radex(
+    row = UserRow,
+    pk = UserId,
+    txn(name = GenericIndexesTxn, fields = "private"),
+    bound = "I: radex::TableIndex<UserRow, UserId>"
+  )]
+  struct GenericIndexes<I> {
+    primary_sec: I,
+  }
+
+  #[derive(Clone, Default, radex::Schema)]
+  #[radex(
+    txn(name = GenericAppTxn, fields = "private"),
+    bound = "I: radex::TableIndex<UserRow, UserId> + Clone"
+  )]
+  struct GenericApp<I> {
+    users: Table<UserRow, UserId, GenericIndexes<I>>,
+  }
+
+  impl<I> GenericAppTxn<I>
+  where
+    I: radex::TableIndex<UserRow, UserId> + Clone,
+  {
+    fn add(&mut self, user: UserRow) -> Result<Option<UserRow>, radex::InsertError<UserRow>> {
+      self.users.insert(user)
+    }
+  }
+
+  let db = unsync::Radex::<GenericApp<UniqueIndex<UserRow, ByEmail>>>::default();
+  let mut tx = db.write();
+  tx.add(Arc::new(User {
+    id: 42,
+    email: "generic@example.com".into(),
+    role: "admin".into(),
+    tags: alloc::vec![],
+  }))
+  .unwrap();
+  let snap = tx.commit();
+  assert_eq!(
+    snap
+      .users
+      .indexes()
+      .primary_sec
+      .get("generic@example.com")
+      .unwrap()
+      .id,
+    42
   );
 }

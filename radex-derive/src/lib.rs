@@ -7,7 +7,8 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
   Attribute, Data, DeriveInput, Error, Field, Fields, Ident, LitStr, Path, Token, Type, Visibility,
-  parse::ParseStream, parse_macro_input, parse_quote,
+  WherePredicate, meta::ParseNestedMeta, parse::ParseStream, parse_macro_input, parse_quote,
+  punctuated::Punctuated,
 };
 
 fn default_crate_path() -> Path {
@@ -57,6 +58,46 @@ fn parse_visibility(input: ParseStream<'_>) -> syn::Result<Visibility> {
   }
 }
 
+fn parse_where_predicates(
+  input: ParseStream<'_>,
+) -> syn::Result<Punctuated<WherePredicate, Token![,]>> {
+  let lit: LitStr = input.parse()?;
+  lit.parse_with(Punctuated::<WherePredicate, Token![,]>::parse_terminated)
+}
+
+#[derive(Default)]
+struct TxnConfig {
+  name: Option<Ident>,
+  vis: Option<Visibility>,
+  fields_vis: Option<Visibility>,
+}
+
+fn parse_txn_attr(meta: &ParseNestedMeta<'_>, cfg: &mut TxnConfig) -> syn::Result<()> {
+  if meta.input.peek(Token![=]) {
+    let val = meta.value()?;
+    cfg.name = Some(parse_ident(val)?);
+    Ok(())
+  } else {
+    meta.parse_nested_meta(|nested| {
+      if nested.path.is_ident("name") {
+        let val = nested.value()?;
+        cfg.name = Some(parse_ident(val)?);
+        Ok(())
+      } else if nested.path.is_ident("vis") {
+        let val = nested.value()?;
+        cfg.vis = Some(parse_visibility(val)?);
+        Ok(())
+      } else if nested.path.is_ident("fields") {
+        let val = nested.value()?;
+        cfg.fields_vis = Some(parse_visibility(val)?);
+        Ok(())
+      } else {
+        Err(nested.error("expected `name = ...`, `vis = ...`, or `fields = ...`"))
+      }
+    })
+  }
+}
+
 struct FieldAttrs {
   skip: bool,
   vis: Option<Visibility>,
@@ -102,12 +143,14 @@ fn cfg_attrs(attrs: &[Attribute]) -> Vec<&Attribute> {
 /// or `radex::SchemaTable` fields.
 ///
 /// Supported struct attributes under `#[radex(...)]`:
-/// - `txn = CustomTxn` or `txn = "CustomTxn"`: renames the generated transaction struct.
-/// - `txn_vis = ...`: overrides the visibility of the generated transaction struct (defaults to
-///   the schema struct's visibility).
-/// - `field_vis = ...`: sets the default visibility of fields on the generated transaction struct
-///   (e.g. `"private"`, `""`, `"pub(crate)"`, or `pub(crate)`), useful when snapshots expose `pub`
-///   read-only tables while writes must go through validated methods on `<Name>Txn`.
+/// - `txn = CustomTxn` or `txn = "CustomTxn"`: shorthand to rename the generated transaction
+///   struct.
+/// - `txn(name = ..., vis = ..., fields = ...)`: configures the generated transaction struct's
+///   name, struct visibility, and default field visibility (e.g. `fields = "private"` or
+///   `fields = "pub(crate)"` so snapshots can expose `pub` read-only tables while writes go
+///   through validated methods on the transaction struct).
+/// - `bound = "T: Trait, ..."`: appends extra `where` predicates to the generated transaction
+///   struct and trait implementations (repeatable).
 /// - `crate = "path::to::radex"`: overrides the `radex` crate path when re-exported or renamed.
 ///
 /// Supported field attributes under `#[radex(...)]`:
@@ -115,7 +158,7 @@ fn cfg_attrs(attrs: &[Attribute]) -> Vec<&Attribute> {
 ///   transaction by `Clone` on `begin` and moves it back on `commit`, skipping `SchemaTable` and
 ///   watch notifications.
 /// - `vis = ...`: overrides the visibility of this specific field on the generated transaction
-///   struct (takes precedence over `field_vis` and the schema field's visibility).
+///   struct (takes precedence over `txn(fields = ...)` and the schema field's visibility).
 #[proc_macro_derive(Schema, attributes(radex))]
 pub fn derive_schema(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -126,12 +169,10 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
 
 fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let ident = &input.ident;
-  let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
   let mut crate_path: Option<Path> = None;
-  let mut txn_ident: Option<Ident> = None;
-  let mut txn_vis: Option<Visibility> = None;
-  let mut default_field_vis: Option<Visibility> = None;
+  let mut txn_cfg = TxnConfig::default();
+  let mut extra_bounds: Vec<WherePredicate> = Vec::new();
 
   for attr in &input.attrs {
     if !attr.path().is_ident("radex") {
@@ -143,28 +184,29 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         crate_path = Some(parse_crate_path(val)?);
         Ok(())
       } else if meta.path.is_ident("txn") {
+        parse_txn_attr(&meta, &mut txn_cfg)
+      } else if meta.path.is_ident("bound") {
         let val = meta.value()?;
-        txn_ident = Some(parse_ident(val)?);
-        Ok(())
-      } else if meta.path.is_ident("txn_vis") {
-        let val = meta.value()?;
-        txn_vis = Some(parse_visibility(val)?);
-        Ok(())
-      } else if meta.path.is_ident("field_vis") {
-        let val = meta.value()?;
-        default_field_vis = Some(parse_visibility(val)?);
+        extra_bounds.extend(parse_where_predicates(val)?);
         Ok(())
       } else {
         Err(meta.error(
-          "expected `crate = \"path::to::radex\"`, `txn = CustomTxn`, `txn_vis = ...`, or `field_vis = ...`",
+          "expected `crate = \"path::to::radex\"`, `txn = CustomTxn`, `txn(...)`, or `bound = \"...\"`",
         ))
       }
     })?;
   }
 
+  let mut generics = input.generics.clone();
+  if !extra_bounds.is_empty() {
+    generics.make_where_clause().predicates.extend(extra_bounds);
+  }
+  let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
-  let txn_ident = txn_ident.unwrap_or_else(|| format_ident!("{ident}Txn"));
-  let txn_vis = txn_vis.unwrap_or_else(|| input.vis.clone());
+  let txn_ident = txn_cfg.name.unwrap_or_else(|| format_ident!("{ident}Txn"));
+  let txn_vis = txn_cfg.vis.unwrap_or_else(|| input.vis.clone());
+  let default_field_vis = txn_cfg.fields_vis;
   let priv_mod = quote!(#crate_path::__private);
 
   let fields = match &input.data {
@@ -307,9 +349,12 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 /// Supported struct attributes under `#[radex(...)]`:
 /// - `row = RowType` (required)
 /// - `pk = PrimaryKeyType` (required)
-/// - `txn = CustomTxn` or `txn = "CustomTxn"`: renames the generated transaction struct.
-/// - `txn_vis = ...`: overrides the visibility of the generated transaction struct.
-/// - `field_vis = ...`: sets the default visibility of fields on the generated transaction struct.
+/// - `txn = CustomTxn` or `txn = "CustomTxn"`: shorthand to rename the generated transaction
+///   struct.
+/// - `txn(name = ..., vis = ..., fields = ...)`: configures the generated transaction struct's
+///   name, struct visibility, and default field visibility.
+/// - `bound = "T: Trait, ..."`: appends extra `where` predicates to the generated transaction
+///   struct and `TableIndex` implementation (repeatable).
 /// - `crate = "path::to::radex"`: overrides the `radex` crate path when re-exported or renamed.
 ///
 /// Supported field attributes under `#[radex(...)]`:
@@ -327,14 +372,12 @@ pub fn derive_table_index(input: TokenStream) -> TokenStream {
 
 fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let ident = &input.ident;
-  let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
   let mut row_ty: Option<Type> = None;
   let mut pk_ty: Option<Type> = None;
   let mut crate_path: Option<Path> = None;
-  let mut txn_ident: Option<Ident> = None;
-  let mut txn_vis: Option<Visibility> = None;
-  let mut default_field_vis: Option<Visibility> = None;
+  let mut txn_cfg = TxnConfig::default();
+  let mut extra_bounds: Vec<WherePredicate> = Vec::new();
 
   for attr in &input.attrs {
     if !attr.path().is_ident("radex") {
@@ -350,16 +393,10 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         pk_ty = Some(val.parse()?);
         Ok(())
       } else if meta.path.is_ident("txn") {
+        parse_txn_attr(&meta, &mut txn_cfg)
+      } else if meta.path.is_ident("bound") {
         let val = meta.value()?;
-        txn_ident = Some(parse_ident(val)?);
-        Ok(())
-      } else if meta.path.is_ident("txn_vis") {
-        let val = meta.value()?;
-        txn_vis = Some(parse_visibility(val)?);
-        Ok(())
-      } else if meta.path.is_ident("field_vis") {
-        let val = meta.value()?;
-        default_field_vis = Some(parse_visibility(val)?);
+        extra_bounds.extend(parse_where_predicates(val)?);
         Ok(())
       } else if meta.path.is_ident("crate") {
         let val = meta.value()?;
@@ -367,7 +404,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         Ok(())
       } else {
         Err(meta.error(
-          "expected `row = ...`, `pk = ...`, `txn = CustomTxn`, `txn_vis = ...`, `field_vis = ...`, or `crate = \"path::to::radex\"`",
+          "expected `row = ...`, `pk = ...`, `txn = CustomTxn`, `txn(...)`, `bound = \"...\"`, or `crate = \"path::to::radex\"`",
         ))
       }
     })?;
@@ -385,9 +422,17 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       "`#[derive(TableIndex)]` requires `#[radex(row = ..., pk = ...)]`",
     )
   })?;
+
+  let mut generics = input.generics.clone();
+  if !extra_bounds.is_empty() {
+    generics.make_where_clause().predicates.extend(extra_bounds);
+  }
+  let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
-  let txn_ident = txn_ident.unwrap_or_else(|| format_ident!("{ident}Txn"));
-  let txn_vis = txn_vis.unwrap_or_else(|| input.vis.clone());
+  let txn_ident = txn_cfg.name.unwrap_or_else(|| format_ident!("{ident}Txn"));
+  let txn_vis = txn_cfg.vis.unwrap_or_else(|| input.vis.clone());
+  let default_field_vis = txn_cfg.fields_vis;
   let priv_mod = quote!(#crate_path::__private);
 
   let fields = match &input.data {
