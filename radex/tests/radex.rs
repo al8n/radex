@@ -483,11 +483,11 @@ fn query_key_blanket_borrow_and_custom_streaming_wrapper() {
       self.0.chars().map(to_ascii_lower as fn(char) -> char)
     }
 
-    fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+    fn to_owned(c: char) -> char {
       c
     }
 
-    fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> Ordering {
+    fn compare(owned: &char, walked: char) -> Ordering {
       owned.cmp(&walked)
     }
   }

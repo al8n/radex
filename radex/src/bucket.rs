@@ -314,7 +314,7 @@ mod tests {
       type Key = str;
       type Ref<'a> = &'a str;
 
-      fn extract(row: &&'static str) -> Self::Ref<'_> {
+      fn extract<'a>(row: &'a &'static str) -> Self::Ref<'a> {
         row
       }
     }
