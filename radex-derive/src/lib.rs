@@ -6,8 +6,8 @@
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-  Data, DeriveInput, Error, Fields, LitStr, Path, Type, parse::ParseStream, parse_macro_input,
-  parse_quote,
+  Data, DeriveInput, Error, Fields, Ident, LitStr, Path, Type, parse::ParseStream,
+  parse_macro_input, parse_quote,
 };
 
 fn default_crate_path() -> Path {
@@ -23,10 +23,21 @@ fn parse_crate_path(input: ParseStream<'_>) -> syn::Result<Path> {
   }
 }
 
-/// Derives `radex::Schema` and generates a companion `<Name>Txn` struct for a named struct of
-/// `radex::Table` (or `radex::SchemaTable`) fields.
+fn parse_ident(input: ParseStream<'_>) -> syn::Result<Ident> {
+  if input.peek(LitStr) {
+    let lit: LitStr = input.parse()?;
+    lit.parse::<Ident>()
+  } else {
+    input.parse::<Ident>()
+  }
+}
+
+/// Derives `radex::Schema` and generates a companion transaction struct (defaulting to `<Name>Txn`)
+/// for a named struct of `radex::Table` (or `radex::SchemaTable`) fields.
 ///
-/// Supports `#[radex(crate = "path::to::radex")]` when `radex` is re-exported or renamed.
+/// Supported struct attributes under `#[radex(...)]`:
+/// - `txn = CustomTxn` or `txn = "CustomTxn"`: renames the generated transaction struct.
+/// - `crate = "path::to::radex"`: overrides the `radex` crate path when re-exported or renamed.
 #[proc_macro_derive(Schema, attributes(radex))]
 pub fn derive_schema(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -38,10 +49,10 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
 fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let vis = &input.vis;
   let ident = &input.ident;
-  let txn_ident = format_ident!("{ident}Txn");
   let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
   let mut crate_path: Option<Path> = None;
+  let mut txn_ident: Option<Ident> = None;
   for attr in &input.attrs {
     if !attr.path().is_ident("radex") {
       continue;
@@ -51,12 +62,17 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let val = meta.value()?;
         crate_path = Some(parse_crate_path(val)?);
         Ok(())
+      } else if meta.path.is_ident("txn") {
+        let val = meta.value()?;
+        txn_ident = Some(parse_ident(val)?);
+        Ok(())
       } else {
-        Err(meta.error("expected `crate = \"path::to::radex\"`"))
+        Err(meta.error("expected `crate = \"path::to::radex\"` or `txn = CustomTxn`"))
       }
     })?;
   }
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
+  let txn_ident = txn_ident.unwrap_or_else(|| format_ident!("{ident}Txn"));
   let priv_mod = quote!(#crate_path::__private);
 
   let fields = match &input.data {
@@ -149,11 +165,14 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   })
 }
 
-/// Derives `radex::TableIndex<Row, Pk>` and generates a companion `<Name>Txn` struct for a named
-/// struct of secondary indexes.
+/// Derives `radex::TableIndex<Row, Pk>` and generates a companion transaction struct (defaulting to
+/// `<Name>Txn`) for a named struct of secondary indexes.
 ///
-/// Requires `#[radex(row = RowType, pk = PrimaryKeyType)]` on the struct. Also supports
-/// `#[radex(crate = "path::to::radex")]` when `radex` is re-exported or renamed.
+/// Supported struct attributes under `#[radex(...)]`:
+/// - `row = RowType` (required)
+/// - `pk = PrimaryKeyType` (required)
+/// - `txn = CustomTxn` or `txn = "CustomTxn"`: renames the generated transaction struct.
+/// - `crate = "path::to::radex"`: overrides the `radex` crate path when re-exported or renamed.
 #[proc_macro_derive(TableIndex, attributes(radex))]
 pub fn derive_table_index(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -165,12 +184,12 @@ pub fn derive_table_index(input: TokenStream) -> TokenStream {
 fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let vis = &input.vis;
   let ident = &input.ident;
-  let txn_ident = format_ident!("{ident}Txn");
   let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
   let mut row_ty: Option<Type> = None;
   let mut pk_ty: Option<Type> = None;
   let mut crate_path: Option<Path> = None;
+  let mut txn_ident: Option<Ident> = None;
 
   for attr in &input.attrs {
     if !attr.path().is_ident("radex") {
@@ -185,12 +204,18 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         let val = meta.value()?;
         pk_ty = Some(val.parse()?);
         Ok(())
+      } else if meta.path.is_ident("txn") {
+        let val = meta.value()?;
+        txn_ident = Some(parse_ident(val)?);
+        Ok(())
       } else if meta.path.is_ident("crate") {
         let val = meta.value()?;
         crate_path = Some(parse_crate_path(val)?);
         Ok(())
       } else {
-        Err(meta.error("expected `row = ...`, `pk = ...`, or `crate = \"path::to::radex\"`"))
+        Err(meta.error(
+          "expected `row = ...`, `pk = ...`, `txn = CustomTxn`, or `crate = \"path::to::radex\"`",
+        ))
       }
     })?;
   }
@@ -208,6 +233,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     )
   })?;
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
+  let txn_ident = txn_ident.unwrap_or_else(|| format_ident!("{ident}Txn"));
   let priv_mod = quote!(#crate_path::__private);
 
   let fields = match &input.data {

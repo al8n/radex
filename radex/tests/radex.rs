@@ -396,20 +396,33 @@ fn derive_schema_and_table_index_work_end_to_end() {
 
 #[cfg(feature = "derive")]
 #[test]
-fn derive_supports_custom_crate_path() {
+fn derive_supports_custom_crate_path_and_txn_rename() {
   use radex as custom_radex;
 
   #[derive(Clone, Default, custom_radex::TableIndex)]
-  #[radex(crate = "custom_radex", row = UserRow, pk = UserId)]
+  #[radex(
+    crate = "custom_radex",
+    row = UserRow,
+    pk = UserId,
+    txn = RenamedUserIndexesTxn
+  )]
   struct CustomUserIndexes {
     email: UniqueIndex<UserRow, ByEmail>,
   }
 
   #[derive(Clone, Default, custom_radex::Schema)]
-  #[radex(crate = "custom_radex")]
+  #[radex(crate = "custom_radex", txn = "RenamedAppSchemaTxn")]
   struct CustomAppSchema {
     users: Table<UserRow, UserId, CustomUserIndexes>,
   }
+
+  // Verify the renamed transaction struct names match the associated `Txn` types.
+  let _idx_txn: RenamedUserIndexesTxn = <CustomUserIndexes as custom_radex::TableIndex<
+    UserRow,
+    UserId,
+  >>::begin(&CustomUserIndexes::default());
+  let _schema_txn: RenamedAppSchemaTxn =
+    <CustomAppSchema as custom_radex::Schema>::begin(&CustomAppSchema::default());
 
   let db = custom_radex::unsync::Radex::<CustomAppSchema>::default();
   let mut tx = db.write();
