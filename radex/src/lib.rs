@@ -52,7 +52,7 @@ pub use table::{Table, TableTxn};
 #[allow(missing_docs)]
 pub mod __private {
   pub use cheap_clone::CheapClone;
-  pub use core;
+  pub use core::{self, clone::Clone};
 
   pub use crate::{
     error::Error,

@@ -555,3 +555,88 @@ fn query_key_blanket_borrow_and_custom_streaming_wrapper() {
     1
   );
 }
+
+#[cfg(feature = "derive")]
+#[test]
+fn derive_visibility_skip_cfg_and_nested_schema() {
+  mod encapsulated {
+    use alloc::sync::Arc;
+    use core::marker::PhantomData;
+
+    use radex::{InsertError, Schema, Table, TableIndex, UniqueIndex};
+
+    use super::{ByEmail, User, UserId, UserRow};
+
+    #[derive(Clone, Default, TableIndex)]
+    #[radex(row = UserRow, pk = UserId, field_vis = "private")]
+    pub(super) struct GuardedUserIndexes {
+      pub(super) email: UniqueIndex<UserRow, ByEmail>,
+      #[radex(skip)]
+      _marker: PhantomData<u8>,
+    }
+
+    #[derive(Clone, Default, Schema)]
+    #[radex(field_vis = "private")]
+    pub(super) struct SubSchema {
+      pub(super) users: Table<UserRow, UserId, GuardedUserIndexes>,
+      #[cfg(any())]
+      pub(super) disabled_table: Table<UserRow, UserId, GuardedUserIndexes>,
+    }
+
+    impl SubSchemaTxn {
+      pub(super) fn insert_user(
+        &mut self,
+        user: UserRow,
+      ) -> Result<Option<UserRow>, InsertError<UserRow>> {
+        self.users.insert(user)
+      }
+    }
+
+    #[derive(Clone, Default, Schema)]
+    #[radex(field_vis = "private")]
+    pub(super) struct RootSchema {
+      pub(super) sub: SubSchema,
+      #[radex(skip)]
+      pub(super) revision: u64,
+      #[radex(vis = "pub(super)", skip)]
+      pub(super) label: &'static str,
+    }
+
+    impl RootSchemaTxn {
+      pub(super) fn register(&mut self, id: u64, email: &str) -> Result<(), InsertError<UserRow>> {
+        self.sub.insert_user(Arc::new(User {
+          id,
+          email: email.into(),
+          role: "member".into(),
+          tags: alloc::vec![],
+        }))?;
+        self.revision += 1;
+        Ok(())
+      }
+    }
+  }
+
+  let db = unsync::Radex::<encapsulated::RootSchema>::default();
+  {
+    let mut tx = db.write();
+    tx.register(1, "guarded@example.com").unwrap();
+    // Explicitly opt-in `#[radex(vis = "pub(super)")]` field is accessible outside the module.
+    tx.label = "v1";
+    tx.commit();
+  }
+
+  let snap = db.snapshot();
+  assert_eq!(snap.revision, 1);
+  assert_eq!(snap.label, "v1");
+  assert_eq!(
+    snap
+      .sub
+      .users
+      .indexes()
+      .email
+      .get("guarded@example.com")
+      .unwrap()
+      .id,
+    1
+  );
+}

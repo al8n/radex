@@ -6,8 +6,8 @@
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-  Data, DeriveInput, Error, Fields, Ident, LitStr, Path, Type, parse::ParseStream,
-  parse_macro_input, parse_quote,
+  Attribute, Data, DeriveInput, Error, Field, Fields, Ident, LitStr, Path, Token, Type, Visibility,
+  parse::ParseStream, parse_macro_input, parse_quote,
 };
 
 fn default_crate_path() -> Path {
@@ -32,12 +32,90 @@ fn parse_ident(input: ParseStream<'_>) -> syn::Result<Ident> {
   }
 }
 
-/// Derives `radex::Schema` and generates a companion transaction struct (defaulting to `<Name>Txn`)
-/// for a named struct of `radex::Table` (or `radex::SchemaTable`) fields.
+fn parse_visibility(input: ParseStream<'_>) -> syn::Result<Visibility> {
+  if input.peek(LitStr) {
+    let lit: LitStr = input.parse()?;
+    if lit.value().trim() == "private" {
+      Ok(Visibility::Inherited)
+    } else {
+      lit.parse::<Visibility>()
+    }
+  } else if input.peek(Token![pub]) {
+    input.parse::<Visibility>()
+  } else if input.peek(Ident) {
+    let ident: Ident = input.parse()?;
+    if ident == "private" {
+      Ok(Visibility::Inherited)
+    } else {
+      Err(Error::new_spanned(
+        ident,
+        "expected visibility (`pub`, `pub(crate)`, `pub(super)`, `private`, or \"\")",
+      ))
+    }
+  } else {
+    Err(input.error("expected visibility (`pub`, `pub(crate)`, `pub(super)`, `private`, or \"\")"))
+  }
+}
+
+struct FieldAttrs {
+  skip: bool,
+  vis: Option<Visibility>,
+}
+
+fn parse_field_attrs(field: &Field) -> syn::Result<FieldAttrs> {
+  let mut skip = false;
+  let mut vis: Option<Visibility> = None;
+
+  for attr in &field.attrs {
+    if !attr.path().is_ident("radex") {
+      continue;
+    }
+    attr.parse_nested_meta(|meta| {
+      if meta.path.is_ident("skip") {
+        if meta.input.peek(Token![=]) {
+          return Err(meta.error("`skip` does not take a value"));
+        }
+        skip = true;
+        Ok(())
+      } else if meta.path.is_ident("vis") {
+        let val = meta.value()?;
+        vis = Some(parse_visibility(val)?);
+        Ok(())
+      } else {
+        Err(meta.error("expected `skip` or `vis = ...`"))
+      }
+    })?;
+  }
+
+  Ok(FieldAttrs { skip, vis })
+}
+
+fn cfg_attrs(attrs: &[Attribute]) -> Vec<&Attribute> {
+  attrs
+    .iter()
+    .filter(|attr| attr.path().is_ident("cfg"))
+    .collect()
+}
+
+/// Derives `radex::Schema` (and `radex::SchemaTable` for composable nested schemas) and generates
+/// a companion transaction struct (defaulting to `<Name>Txn`) for a named struct of `radex::Table`
+/// or `radex::SchemaTable` fields.
 ///
 /// Supported struct attributes under `#[radex(...)]`:
 /// - `txn = CustomTxn` or `txn = "CustomTxn"`: renames the generated transaction struct.
+/// - `txn_vis = ...`: overrides the visibility of the generated transaction struct (defaults to
+///   the schema struct's visibility).
+/// - `field_vis = ...`: sets the default visibility of fields on the generated transaction struct
+///   (e.g. `"private"`, `""`, `"pub(crate)"`, or `pub(crate)`), useful when snapshots expose `pub`
+///   read-only tables while writes must go through validated methods on `<Name>Txn`.
 /// - `crate = "path::to::radex"`: overrides the `radex` crate path when re-exported or renamed.
+///
+/// Supported field attributes under `#[radex(...)]`:
+/// - `skip`: carries a non-table field (such as a revision counter or `PhantomData`) into the
+///   transaction by `Clone` on `begin` and moves it back on `commit`, skipping `SchemaTable` and
+///   watch notifications.
+/// - `vis = ...`: overrides the visibility of this specific field on the generated transaction
+///   struct (takes precedence over `field_vis` and the schema field's visibility).
 #[proc_macro_derive(Schema, attributes(radex))]
 pub fn derive_schema(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -47,12 +125,14 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
 }
 
 fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
-  let vis = &input.vis;
   let ident = &input.ident;
   let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
   let mut crate_path: Option<Path> = None;
   let mut txn_ident: Option<Ident> = None;
+  let mut txn_vis: Option<Visibility> = None;
+  let mut default_field_vis: Option<Visibility> = None;
+
   for attr in &input.attrs {
     if !attr.path().is_ident("radex") {
       continue;
@@ -66,13 +146,25 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let val = meta.value()?;
         txn_ident = Some(parse_ident(val)?);
         Ok(())
+      } else if meta.path.is_ident("txn_vis") {
+        let val = meta.value()?;
+        txn_vis = Some(parse_visibility(val)?);
+        Ok(())
+      } else if meta.path.is_ident("field_vis") {
+        let val = meta.value()?;
+        default_field_vis = Some(parse_visibility(val)?);
+        Ok(())
       } else {
-        Err(meta.error("expected `crate = \"path::to::radex\"` or `txn = CustomTxn`"))
+        Err(meta.error(
+          "expected `crate = \"path::to::radex\"`, `txn = CustomTxn`, `txn_vis = ...`, or `field_vis = ...`",
+        ))
       }
     })?;
   }
+
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
   let txn_ident = txn_ident.unwrap_or_else(|| format_ident!("{ident}Txn"));
+  let txn_vis = txn_vis.unwrap_or_else(|| input.vis.clone());
   let priv_mod = quote!(#crate_path::__private);
 
   let fields = match &input.data {
@@ -93,53 +185,81 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
   };
 
-  let txn_fields = fields.iter().map(|f| {
-    let fvis = &f.vis;
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      #fvis #fident: <#fty as #priv_mod::SchemaTable>::Txn
-    }
-  });
+  let mut txn_fields = Vec::with_capacity(fields.len());
+  let mut begin_fields = Vec::with_capacity(fields.len());
+  let mut commit_fields = Vec::with_capacity(fields.len());
+  #[cfg(feature = "watch")]
+  let mut notify_fields = Vec::with_capacity(fields.len());
 
-  let begin_fields = fields.iter().map(|f| {
+  for f in fields {
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
-    quote! {
-      #fident: <#fty as #priv_mod::SchemaTable>::begin_table(&self.#fident)
-    }
-  });
+    let fattrs = parse_field_attrs(f)?;
+    let cfgs = cfg_attrs(&f.attrs);
+    let fvis = fattrs
+      .vis
+      .as_ref()
+      .or(default_field_vis.as_ref())
+      .unwrap_or(&f.vis);
 
-  let commit_fields = fields.iter().map(|f| {
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      #fident: <#fty as #priv_mod::SchemaTable>::commit_table(txn.#fident)
+    if fattrs.skip {
+      txn_fields.push(quote! {
+        #(#cfgs)*
+        #fvis #fident: #fty
+      });
+      begin_fields.push(quote! {
+        #(#cfgs)*
+        #fident: <#fty as #priv_mod::Clone>::clone(&self.#fident)
+      });
+      commit_fields.push(quote! {
+        #(#cfgs)*
+        #fident: txn.#fident
+      });
+    } else {
+      txn_fields.push(quote! {
+        #(#cfgs)*
+        #fvis #fident: <#fty as #priv_mod::SchemaTable>::Txn
+      });
+      begin_fields.push(quote! {
+        #(#cfgs)*
+        #fident: <#fty as #priv_mod::SchemaTable>::begin_table(&self.#fident)
+      });
+      commit_fields.push(quote! {
+        #(#cfgs)*
+        #fident: <#fty as #priv_mod::SchemaTable>::commit_table(txn.#fident)
+      });
+      #[cfg(feature = "watch")]
+      notify_fields.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::SchemaTable>::notify_table_changes_since(&self.#fident, &old.#fident);
+      });
     }
-  });
+  }
 
   #[cfg(feature = "watch")]
-  let watch_impl = {
-    let notify_fields = fields.iter().map(|f| {
-      let fident = f.ident.as_ref().expect("named field");
-      let fty = &f.ty;
-      quote! {
-        <#fty as #priv_mod::SchemaTable>::notify_table_changes_since(&self.#fident, &old.#fident);
-      }
-    });
-    quote! {
-      #[inline]
-      fn notify_changes_since(&self, old: &Self) {
-        #(#notify_fields)*
-      }
+  let watch_impl = quote! {
+    #[inline]
+    #[allow(unused_variables)]
+    fn notify_changes_since(&self, old: &Self) {
+      #(#notify_fields)*
     }
   };
   #[cfg(not(feature = "watch"))]
   let watch_impl = quote! {};
 
+  #[cfg(feature = "watch")]
+  let schema_table_watch_impl = quote! {
+    #[inline]
+    fn notify_table_changes_since(&self, old: &Self) {
+      <Self as #priv_mod::Schema>::notify_changes_since(self, old);
+    }
+  };
+  #[cfg(not(feature = "watch"))]
+  let schema_table_watch_impl = quote! {};
+
   Ok(quote! {
     #[allow(missing_docs)]
-    #vis struct #txn_ident #impl_generics #where_clause {
+    #txn_vis struct #txn_ident #impl_generics #where_clause {
       #(#txn_fields,)*
     }
 
@@ -162,6 +282,22 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
       #watch_impl
     }
+
+    impl #impl_generics #priv_mod::SchemaTable for #ident #ty_generics #where_clause {
+      type Txn = #txn_ident #ty_generics;
+
+      #[inline]
+      fn begin_table(&self) -> Self::Txn {
+        <Self as #priv_mod::Schema>::begin(self)
+      }
+
+      #[inline]
+      fn commit_table(txn: Self::Txn) -> Self {
+        <Self as #priv_mod::Schema>::commit(txn)
+      }
+
+      #schema_table_watch_impl
+    }
   })
 }
 
@@ -172,7 +308,15 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 /// - `row = RowType` (required)
 /// - `pk = PrimaryKeyType` (required)
 /// - `txn = CustomTxn` or `txn = "CustomTxn"`: renames the generated transaction struct.
+/// - `txn_vis = ...`: overrides the visibility of the generated transaction struct.
+/// - `field_vis = ...`: sets the default visibility of fields on the generated transaction struct.
 /// - `crate = "path::to::radex"`: overrides the `radex` crate path when re-exported or renamed.
+///
+/// Supported field attributes under `#[radex(...)]`:
+/// - `skip`: carries a non-index field (such as `PhantomData`) by `Clone` on `begin` and moves it
+///   back on `commit`, skipping index validation, mutation, and watch notifications.
+/// - `vis = ...`: overrides the visibility of this specific field on the generated transaction
+///   struct.
 #[proc_macro_derive(TableIndex, attributes(radex))]
 pub fn derive_table_index(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -182,7 +326,6 @@ pub fn derive_table_index(input: TokenStream) -> TokenStream {
 }
 
 fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
-  let vis = &input.vis;
   let ident = &input.ident;
   let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
@@ -190,6 +333,8 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   let mut pk_ty: Option<Type> = None;
   let mut crate_path: Option<Path> = None;
   let mut txn_ident: Option<Ident> = None;
+  let mut txn_vis: Option<Visibility> = None;
+  let mut default_field_vis: Option<Visibility> = None;
 
   for attr in &input.attrs {
     if !attr.path().is_ident("radex") {
@@ -208,13 +353,21 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         let val = meta.value()?;
         txn_ident = Some(parse_ident(val)?);
         Ok(())
+      } else if meta.path.is_ident("txn_vis") {
+        let val = meta.value()?;
+        txn_vis = Some(parse_visibility(val)?);
+        Ok(())
+      } else if meta.path.is_ident("field_vis") {
+        let val = meta.value()?;
+        default_field_vis = Some(parse_visibility(val)?);
+        Ok(())
       } else if meta.path.is_ident("crate") {
         let val = meta.value()?;
         crate_path = Some(parse_crate_path(val)?);
         Ok(())
       } else {
         Err(meta.error(
-          "expected `row = ...`, `pk = ...`, `txn = CustomTxn`, or `crate = \"path::to::radex\"`",
+          "expected `row = ...`, `pk = ...`, `txn = CustomTxn`, `txn_vis = ...`, `field_vis = ...`, or `crate = \"path::to::radex\"`",
         ))
       }
     })?;
@@ -234,6 +387,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   })?;
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
   let txn_ident = txn_ident.unwrap_or_else(|| format_ident!("{ident}Txn"));
+  let txn_vis = txn_vis.unwrap_or_else(|| input.vis.clone());
   let priv_mod = quote!(#crate_path::__private);
 
   let fields = match &input.data {
@@ -254,88 +408,91 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
-  let txn_fields = fields.iter().map(|f| {
-    let fvis = &f.vis;
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      #fvis #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::Txn
-    }
-  });
-
-  let begin_fields = fields.iter().map(|f| {
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::begin(&self.#fident)
-    }
-  });
-
-  let validate_insert_stmts = fields.iter().map(|f| {
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert(&txn.#fident, pk, row)?;
-    }
-  });
-
-  let validate_update_stmts = fields.iter().map(|f| {
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_update(&txn.#fident, pk, old, new)?;
-    }
-  });
-
-  let apply_insert_stmts = fields.iter().map(|f| {
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_insert(&mut txn.#fident, pk, row);
-    }
-  });
-
-  let apply_update_stmts = fields.iter().map(|f| {
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_update(&mut txn.#fident, pk, old, new);
-    }
-  });
-
-  let remove_stmts = fields.iter().map(|f| {
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::remove(&mut txn.#fident, pk, old);
-    }
-  });
-
-  let commit_fields = fields.iter().map(|f| {
-    let fident = f.ident.as_ref().expect("named field");
-    let fty = &f.ty;
-    quote! {
-      #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::commit(txn.#fident)
-    }
-  });
-
+  let mut txn_fields = Vec::with_capacity(fields.len());
+  let mut begin_fields = Vec::with_capacity(fields.len());
+  let mut validate_insert_stmts = Vec::with_capacity(fields.len());
+  let mut validate_update_stmts = Vec::with_capacity(fields.len());
+  let mut apply_insert_stmts = Vec::with_capacity(fields.len());
+  let mut apply_update_stmts = Vec::with_capacity(fields.len());
+  let mut remove_stmts = Vec::with_capacity(fields.len());
+  let mut commit_fields = Vec::with_capacity(fields.len());
   #[cfg(feature = "watch")]
-  let watch_impl = {
-    let notify_stmts = fields.iter().map(|f| {
-      let fident = f.ident.as_ref().expect("named field");
-      let fty = &f.ty;
-      quote! {
+  let mut notify_stmts = Vec::with_capacity(fields.len());
+
+  for f in fields {
+    let fident = f.ident.as_ref().expect("named field");
+    let fty = &f.ty;
+    let fattrs = parse_field_attrs(f)?;
+    let cfgs = cfg_attrs(&f.attrs);
+    let fvis = fattrs
+      .vis
+      .as_ref()
+      .or(default_field_vis.as_ref())
+      .unwrap_or(&f.vis);
+
+    if fattrs.skip {
+      txn_fields.push(quote! {
+        #(#cfgs)*
+        #fvis #fident: #fty
+      });
+      begin_fields.push(quote! {
+        #(#cfgs)*
+        #fident: <#fty as #priv_mod::Clone>::clone(&self.#fident)
+      });
+      commit_fields.push(quote! {
+        #(#cfgs)*
+        #fident: txn.#fident
+      });
+    } else {
+      txn_fields.push(quote! {
+        #(#cfgs)*
+        #fvis #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::Txn
+      });
+      begin_fields.push(quote! {
+        #(#cfgs)*
+        #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::begin(&self.#fident)
+      });
+      validate_insert_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert(&txn.#fident, pk, row)?;
+      });
+      validate_update_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_update(&txn.#fident, pk, old, new)?;
+      });
+      apply_insert_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_insert(&mut txn.#fident, pk, row);
+      });
+      apply_update_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_update(&mut txn.#fident, pk, old, new);
+      });
+      remove_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::remove(&mut txn.#fident, pk, old);
+      });
+      commit_fields.push(quote! {
+        #(#cfgs)*
+        #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::commit(txn.#fident)
+      });
+      #[cfg(feature = "watch")]
+      notify_stmts.push(quote! {
+        #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::notify_changes_since(
           &self.#fident,
           &old.#fident,
         );
-      }
-    });
-    quote! {
-      #[inline]
-      fn notify_changes_since(&self, old: &Self) {
-        #(#notify_stmts)*
-      }
+      });
+    }
+  }
+
+  #[cfg(feature = "watch")]
+  let watch_impl = quote! {
+    #[inline]
+    #[allow(unused_variables)]
+    fn notify_changes_since(&self, old: &Self) {
+      #(#notify_stmts)*
     }
   };
   #[cfg(not(feature = "watch"))]
@@ -343,7 +500,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
   Ok(quote! {
     #[allow(missing_docs)]
-    #vis struct #txn_ident #impl_generics #where_clause {
+    #txn_vis struct #txn_ident #impl_generics #where_clause {
       #(#txn_fields,)*
     }
 
@@ -358,6 +515,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       }
 
       #[inline]
+      #[allow(unused_variables)]
       fn validate_insert(
         txn: &Self::Txn,
         pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
@@ -368,6 +526,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       }
 
       #[inline]
+      #[allow(unused_variables)]
       fn validate_update(
         txn: &Self::Txn,
         pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
@@ -379,6 +538,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       }
 
       #[inline]
+      #[allow(unused_variables)]
       fn apply_insert(
         txn: &mut Self::Txn,
         pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
@@ -391,6 +551,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       }
 
       #[inline]
+      #[allow(unused_variables)]
       fn apply_update(
         txn: &mut Self::Txn,
         pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
@@ -404,6 +565,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       }
 
       #[inline]
+      #[allow(unused_variables)]
       fn remove(
         txn: &mut Self::Txn,
         pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
