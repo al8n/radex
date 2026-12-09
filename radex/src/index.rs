@@ -6,7 +6,7 @@ use iradix::{
   sync::{Radix, Txn as RadixTxn},
 };
 
-use crate::{Bucket, Error, QueryKey};
+use crate::{Bucket, Error, QueryKey, key::eq_radix_keys};
 
 /// Extracts the unique primary key from a row.
 ///
@@ -74,13 +74,17 @@ pub trait MultiKeyExtractor<Row> {
   fn extract(row: &Row) -> Self::Iter<'_>;
 }
 
-/// Write-path maintenance contract implemented by every index and tuple/struct of indexes on a
-/// [`Table`](crate::Table).
+/// Two-phase write-path maintenance contract implemented by every index and tuple/struct of
+/// indexes on a [`Table`](crate::Table).
+///
+/// - **Phase 1 (`validate_insert` / `validate_update`):** purely read-only checks for
+///   [`Error::MissingKey`] and [`Error::UniqueViolation`] across every index before any trie is
+///   mutated, guaranteeing statement-level atomicity.
+/// - **Phase 2 (`apply_insert` / `apply_update` / `remove`):** infallible mutation executed only
+///   after every index passes Phase 1.
 ///
 /// Read queries bypass this trait and call strongly typed methods directly on [`UniqueIndex`],
-/// [`SecondaryIndex`], or [`MultiIndex`]. `Row: CheapClone` is required only on the mutating
-/// methods that replicate handles across tries; `begin`, `commit`, and `notify_changes_since`
-/// impose no `Row` bounds.
+/// [`SecondaryIndex`], or [`MultiIndex`].
 pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   /// Per-transaction staged mutation state for this index or set of indexes.
   type Txn;
@@ -88,13 +92,20 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   /// Opens a write transaction against this index set.
   fn begin(&self) -> Self::Txn;
 
-  /// Inserts a brand-new row into every index in this set.
-  fn insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error>
+  /// Phase 1 (read-only): validates inserting a brand-new row without mutating any index.
+  fn validate_insert(txn: &Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error>;
+
+  /// Phase 1 (read-only): validates updating `old` to `new` without mutating any index.
+  fn validate_update(txn: &Self::Txn, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error>;
+
+  /// Phase 2 (infallible): applies an already-validated insert across every index in this set.
+  fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
   where
     Row: CheapClone;
 
-  /// Updates an existing row across every index in this set (diffing old vs. new keys).
-  fn update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error>
+  /// Phase 2 (infallible): applies an already-validated update across every index (diffing old
+  /// vs. new keys to avoid unnecessary deletions and spurious watch notifications).
+  fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
   where
     Row: CheapClone;
 
@@ -119,19 +130,27 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   fn begin(&self) -> Self::Txn {}
 
   #[inline]
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error>
-  where
-    Row: CheapClone,
-  {
+  fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error> {
     Ok(())
   }
 
   #[inline]
-  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error>
+  fn validate_update(_txn: &Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error> {
+    Ok(())
+  }
+
+  #[inline]
+  fn apply_insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row)
   where
     Row: CheapClone,
   {
-    Ok(())
+  }
+
+  #[inline]
+  fn apply_update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row)
+  where
+    Row: CheapClone,
+  {
   }
 
   #[inline]
@@ -160,21 +179,36 @@ macro_rules! impl_table_index_tuple {
       }
 
       #[inline]
-      fn insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error>
-      where
-        Row: CheapClone,
-      {
-        $($T::insert(&mut txn.$idx, pk, row)?;)+
+      fn validate_insert(txn: &Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+        $($T::validate_insert(&txn.$idx, pk, row)?;)+
         Ok(())
       }
 
       #[inline]
-      fn update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error>
+      fn validate_update(
+        txn: &Self::Txn,
+        pk: &Pk::Key,
+        old: &Row,
+        new: &Row,
+      ) -> Result<(), Error> {
+        $($T::validate_update(&txn.$idx, pk, old, new)?;)+
+        Ok(())
+      }
+
+      #[inline]
+      fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
       where
         Row: CheapClone,
       {
-        $($T::update(&mut txn.$idx, pk, old, new)?;)+
-        Ok(())
+        $($T::apply_insert(&mut txn.$idx, pk, row);)+
+      }
+
+      #[inline]
+      fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
+      where
+        Row: CheapClone,
+      {
+        $($T::apply_update(&mut txn.$idx, pk, old, new);)+
       }
 
       #[inline]
@@ -322,25 +356,73 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error>
-  where
-    Row: CheapClone,
-  {
-    todo!("UniqueIndex::insert: extract key, enforce uniqueness / ALLOW_MISSING, insert into trie")
+  fn validate_insert(txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+    match E::extract(row) {
+      None if E::ALLOW_MISSING => Ok(()),
+      None => Err(Error::MissingKey { index: E::NAME }),
+      Some(key) => {
+        if txn.trie.get(&*key).is_some() {
+          Err(Error::UniqueViolation { index: E::NAME })
+        } else {
+          Ok(())
+        }
+      }
+    }
   }
 
-  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error>
-  where
-    Row: CheapClone,
-  {
-    todo!("UniqueIndex::update: diff old vs new key, delete stale key, enforce uniqueness")
+  fn validate_update(txn: &Self::Txn, _pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
+    let old_key = E::extract(old);
+    match E::extract(new) {
+      None if E::ALLOW_MISSING => Ok(()),
+      None => Err(Error::MissingKey { index: E::NAME }),
+      Some(new_key) => {
+        let unchanged = old_key
+          .as_deref()
+          .is_some_and(|ok| eq_radix_keys::<E::Key>(ok, &*new_key));
+        if unchanged || txn.trie.get(&*new_key).is_none() {
+          Ok(())
+        } else {
+          Err(Error::UniqueViolation { index: E::NAME })
+        }
+      }
+    }
   }
 
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row)
+  fn apply_insert(txn: &mut Self::Txn, _pk: &Pk::Key, row: &Row)
   where
     Row: CheapClone,
   {
-    todo!("UniqueIndex::remove: extract old key and remove from trie")
+    if let Some(key) = E::extract(row) {
+      txn.trie.insert(&*key, row.cheap_clone());
+    }
+  }
+
+  fn apply_update(txn: &mut Self::Txn, _pk: &Pk::Key, old: &Row, new: &Row)
+  where
+    Row: CheapClone,
+  {
+    let old_key = E::extract(old);
+    let new_key = E::extract(new);
+    if let Some(ok) = old_key {
+      let unchanged = new_key
+        .as_deref()
+        .is_some_and(|nk| eq_radix_keys::<E::Key>(&*ok, nk));
+      if !unchanged {
+        txn.trie.remove(&*ok);
+      }
+    }
+    if let Some(nk) = new_key {
+      txn.trie.insert(&*nk, new.cheap_clone());
+    }
+  }
+
+  fn remove(txn: &mut Self::Txn, _pk: &Pk::Key, old: &Row)
+  where
+    Row: CheapClone,
+  {
+    if let Some(ok) = E::extract(old) {
+      txn.trie.remove(&*ok);
+    }
   }
 
   #[inline]
@@ -355,6 +437,41 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   #[inline]
   fn notify_changes_since(&self, old: &Self) {
     self.trie.notify_changes_since(&old.trie);
+  }
+}
+
+/// Inserts or replaces `row` inside the bucket at `key` in a staged bucket radix transaction.
+#[inline]
+fn bucket_txn_insert<Row, Pk, K>(
+  trie: &mut RadixTxn<K::Owned, Bucket<Row>>,
+  key: &K,
+  pk: &Pk::Key,
+  row: Row,
+) where
+  Pk: PrimaryKey<Row>,
+  K: RadixKey + ?Sized,
+  Row: CheapClone,
+{
+  let next = match trie.remove(key) {
+    Some(bucket) => bucket.insert::<Pk>(pk, row),
+    None => Bucket::single(row),
+  };
+  trie.insert(key, next);
+}
+
+/// Removes `pk` from the bucket at `key` in a staged bucket radix transaction, pruning empty
+/// buckets.
+#[inline]
+fn bucket_txn_remove<Row, Pk, K>(trie: &mut RadixTxn<K::Owned, Bucket<Row>>, key: &K, pk: &Pk::Key)
+where
+  Pk: PrimaryKey<Row>,
+  K: RadixKey + ?Sized,
+  Row: CheapClone,
+{
+  if let Some(bucket) = trie.remove(key)
+    && let Some(remaining) = bucket.remove::<Pk>(pk)
+  {
+    trie.insert(key, remaining);
   }
 }
 
@@ -477,25 +594,59 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error>
-  where
-    Row: CheapClone,
-  {
-    todo!("SecondaryIndex::insert: extract key and insert row into Bucket at key")
+  fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+    if !E::ALLOW_MISSING && E::extract(row).is_none() {
+      Err(Error::MissingKey { index: E::NAME })
+    } else {
+      Ok(())
+    }
   }
 
-  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error>
-  where
-    Row: CheapClone,
-  {
-    todo!("SecondaryIndex::update: diff old vs new key and update Bucket entries")
+  fn validate_update(_txn: &Self::Txn, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
+    if !E::ALLOW_MISSING && E::extract(new).is_none() {
+      Err(Error::MissingKey { index: E::NAME })
+    } else {
+      Ok(())
+    }
   }
 
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row)
+  fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
   where
     Row: CheapClone,
   {
-    todo!("SecondaryIndex::remove: extract old key and remove row from Bucket (prune if empty)")
+    if let Some(key) = E::extract(row) {
+      bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*key, pk, row.cheap_clone());
+    }
+  }
+
+  fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
+  where
+    Row: CheapClone,
+  {
+    let old_key = E::extract(old);
+    let new_key = E::extract(new);
+    if let Some(ok) = old_key {
+      let unchanged = new_key
+        .as_deref()
+        .is_some_and(|nk| eq_radix_keys::<E::Key>(&*ok, nk));
+      if unchanged {
+        bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk, new.cheap_clone());
+        return;
+      }
+      bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
+    }
+    if let Some(nk) = new_key {
+      bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*nk, pk, new.cheap_clone());
+    }
+  }
+
+  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+  where
+    Row: CheapClone,
+  {
+    if let Some(ok) = E::extract(old) {
+      bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
+    }
   }
 
   #[inline]
@@ -633,25 +784,53 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error>
-  where
-    Row: CheapClone,
-  {
-    todo!("MultiIndex::insert: iterate extracted keys and insert row into each Bucket")
+  fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+    if !E::ALLOW_MISSING && E::extract(row).next().is_none() {
+      Err(Error::MissingKey { index: E::NAME })
+    } else {
+      Ok(())
+    }
   }
 
-  fn update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error>
-  where
-    Row: CheapClone,
-  {
-    todo!("MultiIndex::update: diff old vs new extracted keys and update Bucket entries")
+  fn validate_update(_txn: &Self::Txn, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
+    if !E::ALLOW_MISSING && E::extract(new).next().is_none() {
+      Err(Error::MissingKey { index: E::NAME })
+    } else {
+      Ok(())
+    }
   }
 
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row)
+  fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
   where
     Row: CheapClone,
   {
-    todo!("MultiIndex::remove: remove row from each Bucket for old extracted keys")
+    for key in E::extract(row) {
+      bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*key, pk, row.cheap_clone());
+    }
+  }
+
+  fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
+  where
+    Row: CheapClone,
+  {
+    for ok in E::extract(old) {
+      let retained = E::extract(new).any(|nk| eq_radix_keys::<E::Key>(&*ok, &*nk));
+      if !retained {
+        bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
+      }
+    }
+    for nk in E::extract(new) {
+      bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*nk, pk, new.cheap_clone());
+    }
+  }
+
+  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+  where
+    Row: CheapClone,
+  {
+    for ok in E::extract(old) {
+      bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
+    }
   }
 
   #[inline]

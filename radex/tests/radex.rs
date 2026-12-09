@@ -1,0 +1,395 @@
+extern crate alloc;
+
+use alloc::{string::String, sync::Arc, vec::Vec};
+
+use radex::{
+  CheapClone, Error, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema,
+  SecondaryIndex, Table, TableTxn, UniqueIndex, unsync,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Order {
+  id: u64,
+  account_id: u64,
+  symbol: &'static str,
+}
+
+impl CheapClone for Order {}
+
+struct OrderId;
+
+impl PrimaryKey<Order> for OrderId {
+  type Key = u64;
+  type Ref<'a> = &'a u64;
+
+  fn extract(row: &Order) -> Self::Ref<'_> {
+    &row.id
+  }
+}
+
+struct ByAccount;
+
+impl KeyExtractor<Order> for ByAccount {
+  const NAME: &'static str = "orders.account_id";
+  type Key = u64;
+  type Ref<'a> = &'a u64;
+
+  fn extract(row: &Order) -> Option<Self::Ref<'_>> {
+    Some(&row.account_id)
+  }
+}
+
+struct BySymbol;
+
+impl KeyExtractor<Order> for BySymbol {
+  const NAME: &'static str = "orders.symbol";
+  type Key = str;
+  type Ref<'a> = &'a str;
+
+  fn extract(row: &Order) -> Option<Self::Ref<'_>> {
+    (!row.symbol.is_empty()).then_some(row.symbol)
+  }
+}
+
+type OrderIndexes = (
+  SecondaryIndex<Order, ByAccount>,
+  SecondaryIndex<Order, BySymbol>,
+);
+
+#[derive(Clone, Default)]
+struct TradingSchema {
+  orders: Table<Order, OrderId, OrderIndexes>,
+}
+
+struct TradingSchemaTxn {
+  orders: TableTxn<Order, OrderId, OrderIndexes>,
+}
+
+impl Schema for TradingSchema {
+  type Txn = TradingSchemaTxn;
+
+  fn begin(&self) -> Self::Txn {
+    TradingSchemaTxn {
+      orders: self.orders.txn(),
+    }
+  }
+
+  fn commit(txn: Self::Txn) -> Self {
+    Self {
+      orders: txn.orders.commit(),
+    }
+  }
+
+  #[cfg(feature = "watch")]
+  fn notify_changes_since(&self, old: &Self) {
+    self.orders.notify_changes_since(&old.orders);
+  }
+}
+
+#[test]
+fn unsync_inline_copy_rows_crud_and_snapshot_isolation() {
+  let db = unsync::Radex::<TradingSchema>::default();
+  let empty = db.snapshot();
+  assert!(empty.orders.is_empty());
+
+  {
+    let mut tx = db.write();
+    assert!(!tx.orders.is_dirty());
+    // Removing a non-existent key keeps the table clean.
+    assert!(tx.orders.remove(&99u64).is_none());
+    assert!(!tx.orders.is_dirty());
+
+    let o1 = Order {
+      id: 1,
+      account_id: 7,
+      symbol: "BTC-USD",
+    };
+    let o2 = Order {
+      id: 2,
+      account_id: 7,
+      symbol: "ETH-USD",
+    };
+    let o3 = Order {
+      id: 3,
+      account_id: 8,
+      symbol: "BTC-PERP",
+    };
+    assert_eq!(tx.orders.insert(o1).unwrap(), None);
+    assert_eq!(tx.orders.insert(o2).unwrap(), None);
+    assert_eq!(tx.orders.insert(o3).unwrap(), None);
+    assert!(tx.orders.is_dirty());
+    assert_eq!(tx.orders.get(&2u64), Some(&o2));
+    tx.commit();
+  }
+
+  assert!(empty.orders.is_empty());
+
+  let snap = db.snapshot();
+  assert_eq!(snap.orders.len(), 3);
+  assert_eq!(snap.orders.indexes().0.count_exact(&7u64), 2);
+  let btc_ids: Vec<u64> = snap
+    .orders
+    .indexes()
+    .1
+    .iter_prefix("BTC")
+    .map(|o| o.id)
+    .collect();
+  assert_eq!(btc_ids, alloc::vec![1, 3]);
+
+  // Update moves row across buckets and removes stale secondary entry.
+  {
+    let mut tx = db.write();
+    let updated = Order {
+      id: 1,
+      account_id: 9,
+      symbol: "SOL-USD",
+    };
+    let prev = tx.orders.insert(updated).unwrap().unwrap();
+    assert_eq!(prev.account_id, 7);
+    tx.commit();
+  }
+
+  let snap2 = db.snapshot();
+  assert_eq!(snap2.orders.indexes().0.count_exact(&7u64), 1);
+  assert_eq!(snap2.orders.indexes().0.count_exact(&9u64), 1);
+  assert_eq!(snap2.orders.indexes().1.count_exact("BTC-USD"), 0);
+  assert_eq!(snap2.orders.indexes().1.count_exact("SOL-USD"), 1);
+
+  // Uncommitted transaction aborts cleanly on drop.
+  {
+    let mut tx = db.write();
+    assert!(tx.orders.remove(&2u64).is_some());
+    assert_eq!(tx.orders.len(), 2);
+  }
+  assert_eq!(db.snapshot().orders.len(), 3);
+}
+
+#[derive(Debug)]
+struct User {
+  id: u64,
+  email: String,
+  role: String,
+  tags: Vec<String>,
+}
+
+type UserRow = Arc<User>;
+
+struct UserId;
+
+impl PrimaryKey<UserRow> for UserId {
+  type Key = u64;
+  type Ref<'a> = &'a u64;
+
+  fn extract(row: &UserRow) -> Self::Ref<'_> {
+    &row.id
+  }
+}
+
+struct ByEmail;
+
+impl KeyExtractor<UserRow> for ByEmail {
+  const NAME: &'static str = "users.email";
+  type Key = str;
+  type Ref<'a> = &'a str;
+
+  fn extract(row: &UserRow) -> Option<Self::Ref<'_>> {
+    (!row.email.is_empty()).then_some(row.email.as_str())
+  }
+}
+
+struct ByRole;
+
+impl KeyExtractor<UserRow> for ByRole {
+  const NAME: &'static str = "users.role";
+  type Key = str;
+  type Ref<'a> = &'a str;
+
+  fn extract(row: &UserRow) -> Option<Self::Ref<'_>> {
+    (!row.role.is_empty()).then_some(row.role.as_str())
+  }
+}
+
+struct ByTag;
+
+impl MultiKeyExtractor<UserRow> for ByTag {
+  const NAME: &'static str = "users.tags";
+  type Key = str;
+  type Ref<'a> = &'a str;
+  type Iter<'a> = core::iter::Map<core::slice::Iter<'a, String>, fn(&'a String) -> &'a str>;
+
+  fn extract(row: &UserRow) -> Self::Iter<'_> {
+    row.tags.iter().map(String::as_str as fn(&String) -> &str)
+  }
+}
+
+type UserTupleIndexes = (
+  UniqueIndex<UserRow, ByEmail>,
+  SecondaryIndex<UserRow, ByRole>,
+  MultiIndex<UserRow, ByTag>,
+);
+
+#[derive(Clone, Default)]
+struct UserSchema {
+  users: Table<UserRow, UserId, UserTupleIndexes>,
+}
+
+struct UserSchemaTxn {
+  users: TableTxn<UserRow, UserId, UserTupleIndexes>,
+}
+
+impl Schema for UserSchema {
+  type Txn = UserSchemaTxn;
+
+  fn begin(&self) -> Self::Txn {
+    UserSchemaTxn {
+      users: self.users.txn(),
+    }
+  }
+
+  fn commit(txn: Self::Txn) -> Self {
+    Self {
+      users: txn.users.commit(),
+    }
+  }
+
+  #[cfg(feature = "watch")]
+  fn notify_changes_since(&self, old: &Self) {
+    self.users.notify_changes_since(&old.users);
+  }
+}
+
+#[test]
+fn statement_atomicity_and_ownership_preserving_insert_error() {
+  let db = unsync::Radex::<UserSchema>::default();
+
+  let mut tx = db.write();
+  tx.users
+    .insert(Arc::new(User {
+      id: 1,
+      email: "alice@example.com".into(),
+      role: "admin".into(),
+      tags: alloc::vec!["rust".into(), "db".into()],
+    }))
+    .unwrap();
+
+  // Fail on the 2nd index (MissingKey on role) AFTER 1st index (email) would have passed:
+  // must leave zero phantom entry in `email` and return the rejected row intact.
+  let bad_role = tx
+    .users
+    .insert(Arc::new(User {
+      id: 2,
+      email: "phantom@example.com".into(),
+      role: String::new(),
+      tags: alloc::vec!["ghost".into()],
+    }))
+    .unwrap_err();
+  assert_eq!(
+    bad_role.kind(),
+    &Error::MissingKey {
+      index: "users.role"
+    }
+  );
+  assert_eq!(bad_role.into_row().id, 2);
+
+  // Fail on UniqueViolation for email.
+  let dup_email = tx
+    .users
+    .insert(Arc::new(User {
+      id: 3,
+      email: "alice@example.com".into(),
+      role: "member".into(),
+      tags: alloc::vec!["rust".into()],
+    }))
+    .unwrap_err();
+  assert_eq!(
+    dup_email.kind(),
+    &Error::UniqueViolation {
+      index: "users.email"
+    }
+  );
+  assert_eq!(dup_email.into_row().id, 3);
+
+  // Updating an existing row while keeping its own unique email succeeds.
+  tx.users
+    .insert(Arc::new(User {
+      id: 1,
+      email: "alice@example.com".into(),
+      role: "staff".into(),
+      tags: alloc::vec!["rust".into(), "systems".into()],
+    }))
+    .unwrap();
+
+  let snap = tx.commit();
+  assert_eq!(snap.users.len(), 1);
+  assert!(snap.users.indexes().0.get("phantom@example.com").is_none());
+  assert_eq!(snap.users.indexes().1.count_exact("admin"), 0);
+  assert_eq!(snap.users.indexes().1.count_exact("staff"), 1);
+  assert_eq!(snap.users.indexes().2.count_exact("db"), 0);
+  assert_eq!(snap.users.indexes().2.count_exact("rust"), 1);
+  assert_eq!(snap.users.indexes().2.count_exact("systems"), 1);
+}
+
+#[cfg(all(feature = "std", feature = "watch"))]
+#[test]
+fn sync_radex_watch_fires_after_publish() {
+  let db = radex::sync::Radex::<TradingSchema>::default();
+  let snap0 = db.read();
+  let watch = snap0.orders.primary().watch(&1u64);
+
+  let mut tx = db.write();
+  tx.orders
+    .insert(Order {
+      id: 1,
+      account_id: 42,
+      symbol: "HYPE-USD",
+    })
+    .unwrap();
+  tx.commit();
+
+  // Notification fired after publish, so blocking wait completes immediately and sees the row.
+  watch.block_wait();
+  assert_eq!(db.read().orders.get(&1u64).unwrap().symbol, "HYPE-USD");
+}
+
+#[cfg(feature = "derive")]
+#[test]
+fn derive_schema_and_table_index_work_end_to_end() {
+  use radex::{Schema as DeriveSchema, TableIndex as DeriveTableIndex};
+
+  #[derive(Clone, Default, DeriveTableIndex)]
+  #[radex(row = UserRow, pk = UserId)]
+  struct DerivedUserIndexes {
+    email: UniqueIndex<UserRow, ByEmail>,
+    role: SecondaryIndex<UserRow, ByRole>,
+    tags: MultiIndex<UserRow, ByTag>,
+  }
+
+  #[derive(Clone, Default, DeriveSchema)]
+  struct DerivedAppSchema {
+    users: Table<UserRow, UserId, DerivedUserIndexes>,
+  }
+
+  let db = unsync::Radex::<DerivedAppSchema>::default();
+  let mut tx = db.write();
+  tx.users
+    .insert(Arc::new(User {
+      id: 10,
+      email: "derived@example.com".into(),
+      role: "owner".into(),
+      tags: alloc::vec!["macro".into()],
+    }))
+    .unwrap();
+  let snap = tx.commit();
+
+  assert_eq!(
+    snap
+      .users
+      .indexes()
+      .email
+      .get(&String::from("derived@example.com"))
+      .unwrap()
+      .id,
+    10
+  );
+  assert_eq!(snap.users.indexes().tags.count_exact("macro"), 1);
+}

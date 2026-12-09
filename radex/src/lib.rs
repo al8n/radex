@@ -22,7 +22,7 @@ pub mod unsync;
 
 pub use bucket::{Bucket, BucketIter};
 pub use cheap_clone::{self, CheapClone};
-pub use error::Error;
+pub use error::{Error, InsertError};
 pub use index::{
   KeyExtractor, MultiIndex, MultiIndexTxn, MultiKeyExtractor, PrimaryKey, SecondaryIndex,
   SecondaryIndexTxn, TableIndex, UniqueIndex, UniqueIndexTxn,
@@ -44,5 +44,5 @@ pub use key::{OwnedKey, QueryKey};
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use radex_derive::{Schema, TableIndex};
-pub use schema::Schema;
+pub use schema::{Schema, SchemaTable};
 pub use table::{Table, TableTxn};

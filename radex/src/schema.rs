@@ -1,10 +1,10 @@
 /// A multi-table database state snapshot managed by `sync::Radex` (with the `std` feature) or
 /// [`unsync::Radex`](crate::unsync::Radex).
 ///
-/// Implement `Schema` on a user-defined struct whose fields are [`Table`](crate::Table)s.
-/// No `Send`, `Sync`, `'static`, or `Clone` supertraits are imposed here; concurrency and
-/// snapshot-cloning bounds live only on the specific [`Radex`](crate::unsync::Radex) operations
-/// that require them.
+/// Implement `Schema` on a user-defined struct whose fields are [`Table`](crate::Table)s (or
+/// derive it with `#[derive(Schema)]` when the `derive` feature is enabled). No `Send`, `Sync`,
+/// `'static`, or `Clone` supertraits are imposed here; concurrency and snapshot-cloning bounds
+/// live only on the specific [`Radex`](crate::unsync::Radex) operations that require them.
 pub trait Schema {
   /// Working transaction state opened for a single writer.
   ///
@@ -27,4 +27,22 @@ pub trait Schema {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   fn notify_changes_since(&self, old: &Self);
+}
+
+/// Bridge trait implemented by [`Table`](crate::Table) (and any custom sub-schema) so
+/// `#[derive(Schema)]` can drive fields uniformly, including through type aliases.
+pub trait SchemaTable {
+  /// Per-table transaction handle.
+  type Txn;
+
+  /// Opens a per-table transaction against this table snapshot.
+  fn begin_table(&self) -> Self::Txn;
+
+  /// Finalizes the per-table transaction into the next immutable table snapshot.
+  fn commit_table(txn: Self::Txn) -> Self;
+
+  /// Fires watch notifications for changes between `old` and `self`.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  fn notify_table_changes_since(&self, old: &Self);
 }

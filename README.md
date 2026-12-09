@@ -28,8 +28,9 @@ Instead of flattening every index key into null-terminated byte slices with runt
 `dyn Any` downcasting, `radex` builds directly on `iradix::RadixKey` so schemas, tables, primary
 keys, secondary indexes, and multi-value indexes remain strongly typed and zero-copy on reads.
 
-> **Status:** Early scaffold — traits, key combinators, table/schema contracts, and transaction
-> shells are in place; index and transaction internals are being implemented incrementally.
+> **Status:** Core foundation implemented — zero-encoding `Bucket`, two-phase atomic `TableIndex`,
+> ownership-preserving `InsertError`, `QueryKey`, `sync`/`unsync` MVCC transactions, watches, and
+> `radex-derive` (`#[derive(Schema)]`, `#[derive(TableIndex)]`). APIs are still pre-1.0.
 
 ## Architecture
 

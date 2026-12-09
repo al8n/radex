@@ -9,6 +9,9 @@ documentation = "https://docs.rs/radex-derive"
 description = "Derive macros for radex (#[derive(Schema)], #[derive(TableIndex)])."
 license.workspace = true
 
+[features]
+watch = []
+
 [lib]
 proc-macro = true
 

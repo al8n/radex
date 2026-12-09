@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, ffi::CString, string::String, vec::Vec};
-use core::{ffi::CStr, ops::Deref};
+use core::{cmp::Ordering, ffi::CStr, ops::Deref};
 
 use iradix::RadixKey;
 
@@ -61,3 +61,29 @@ impl QueryKey<std::path::Path> for std::path::PathBuf {}
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl QueryKey<std::path::PathBuf> for std::path::Path {}
+
+/// Compares two [`RadixKey`]s lexicographically by their walked components using `RadixKey`'s own
+/// ordering contract, without requiring `K: Ord`.
+pub(crate) fn cmp_radix_keys<K: RadixKey + ?Sized>(a: &K, b: &K) -> Ordering {
+  let mut ia = a.components();
+  let mut ib = b.components();
+  loop {
+    match (ia.next(), ib.next()) {
+      (Some(ca), Some(cb)) => {
+        let ord = K::compare(&K::to_owned(ca), cb);
+        if ord != Ordering::Equal {
+          return ord;
+        }
+      }
+      (None, None) => return Ordering::Equal,
+      (None, Some(_)) => return Ordering::Less,
+      (Some(_), None) => return Ordering::Greater,
+    }
+  }
+}
+
+/// Returns `true` if two [`RadixKey`]s yield identical component sequences.
+#[inline]
+pub(crate) fn eq_radix_keys<K: RadixKey + ?Sized>(a: &K, b: &K) -> bool {
+  cmp_radix_keys(a, b) == Ordering::Equal
+}

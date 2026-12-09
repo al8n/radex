@@ -6,7 +6,7 @@ use iradix::{
   sync::{Radix, Txn as RadixTxn},
 };
 
-use crate::{Error, PrimaryKey, QueryKey, TableIndex};
+use crate::{InsertError, PrimaryKey, QueryKey, SchemaTable, TableIndex};
 
 /// A strongly typed, immutable, `O(1)`-clone in-memory table backed by persistent `iradix` tries.
 ///
@@ -93,6 +93,28 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Table<Row, Pk, Idx> {
   pub fn notify_changes_since(&self, old: &Self) {
     self.primary.notify_changes_since(&old.primary);
     self.indexes.notify_changes_since(&old.indexes);
+  }
+}
+
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> + Clone> SchemaTable
+  for Table<Row, Pk, Idx>
+{
+  type Txn = TableTxn<Row, Pk, Idx>;
+
+  #[inline]
+  fn begin_table(&self) -> Self::Txn {
+    self.txn()
+  }
+
+  #[inline]
+  fn commit_table(txn: Self::Txn) -> Self {
+    txn.commit()
+  }
+
+  #[cfg(feature = "watch")]
+  #[inline]
+  fn notify_table_changes_since(&self, old: &Self) {
+    self.notify_changes_since(old);
   }
 }
 
@@ -184,23 +206,54 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
   }
 
-  /// Inserts or replaces a row, keeping primary and all secondary indexes atomically consistent.
-  pub fn insert(&mut self, _row: Row) -> Result<Option<Row>, Error>
+  /// Atomically inserts or replaces a row, keeping primary and all secondary indexes consistent.
+  ///
+  /// Runs read-only Phase 1 validation across every index before mutating any trie. On failure,
+  /// zero state is modified and ownership of `row` is returned inside [`InsertError`].
+  pub fn insert(&mut self, row: Row) -> Result<Option<Row>, InsertError<Row>>
   where
     Row: CheapClone,
   {
-    let (_primary, _indexes) = self.ensure_dirty();
-    todo!("TableTxn::insert: upsert into primary trie and dispatch TableIndex::insert/update")
+    let (primary, indexes) = self.ensure_dirty();
+    let validation = {
+      let pk = Pk::extract(&row);
+      match primary.get(&*pk) {
+        Some(old) => Idx::validate_update(indexes, &*pk, old, &row),
+        None => Idx::validate_insert(indexes, &*pk, &row),
+      }
+    };
+    if let Err(kind) = validation {
+      return Err(InsertError::new(row, kind));
+    }
+
+    let old = {
+      let pk = Pk::extract(&row);
+      let prev = primary.insert(&*pk, row.cheap_clone());
+      match &prev {
+        Some(old) => Idx::apply_update(indexes, &*pk, old, &row),
+        None => Idx::apply_insert(indexes, &*pk, &row),
+      }
+      prev
+    };
+    Ok(old)
   }
 
   /// Removes the row identified by `pk` from the primary and all secondary indexes.
-  pub fn remove<Q>(&mut self, _pk: &Q) -> Option<Row>
+  pub fn remove<Q>(&mut self, pk: &Q) -> Option<Row>
   where
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    let (_primary, _indexes) = self.ensure_dirty();
-    todo!("TableTxn::remove: remove from primary trie and dispatch TableIndex::remove")
+    if let TxnInner::Clean(table) = &self.inner
+      && table.get(pk).is_none()
+    {
+      return None;
+    }
+    let (primary, indexes) = self.ensure_dirty();
+    let old = primary.remove(pk)?;
+    let old_pk = Pk::extract(&old);
+    Idx::remove(indexes, &*old_pk, &old);
+    Some(old)
   }
 
   /// Commits staged mutations into the next immutable [`Table`], returning the original untouched
