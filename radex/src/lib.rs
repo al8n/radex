@@ -59,6 +59,3 @@ pub mod __private {
     schema::{Schema, SchemaTable},
   };
 }
-
-#[doc(hidden)]
-pub mod __private {}
