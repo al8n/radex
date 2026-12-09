@@ -36,4 +36,4 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [[example]]
 name = "users"
-required-features = ["std"]
+required-features = ["std", "derive"]

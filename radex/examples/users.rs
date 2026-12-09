@@ -1,16 +1,16 @@
 //! End-to-end runnable example illustrating a typed `User` table (stored via `Arc<User>`) with
-//! unique, secondary, and multi-value indexes on [`radex::sync::Radex`].
+//! unique, secondary, and multi-value indexes derived via `#[derive(TableIndex)]` and
+//! `#[derive(Schema)]` on [`radex::sync::Radex`].
 //!
 //! ```sh
-//! cargo run -p radex --example users
+//! cargo run -p radex --features derive --example users
 //! ```
 
 use std::sync::Arc;
 
 use radex::{
-  CheapClone, Error, InsertError, KeyExtractor, MultiIndex, MultiIndexTxn, MultiKeyExtractor,
-  PrimaryKey, Schema, SecondaryIndex, SecondaryIndexTxn, Table, TableIndex, TableTxn, UniqueIndex,
-  UniqueIndexTxn, sync::Radex,
+  CheapClone, Error, InsertError, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema,
+  SecondaryIndex, Table, TableIndex, UniqueIndex, sync::Radex,
 };
 
 /// Domain row for a heap-heavy record.
@@ -76,8 +76,9 @@ impl MultiKeyExtractor<UserRow> for ByTag {
   }
 }
 
-/// Named secondary index bundle for `UserRow` (can also be derived via `#[derive(TableIndex)]`).
-#[derive(Clone, Default)]
+/// Named secondary index bundle for `UserRow`.
+#[derive(Clone, Default, TableIndex)]
+#[radex(row = UserRow, pk = UserId)]
 struct UserIndexes {
   email: UniqueIndex<UserRow, ByEmail>,
   role: SecondaryIndex<UserRow, ByRole>,
@@ -86,150 +87,10 @@ struct UserIndexes {
 
 impl CheapClone for UserIndexes {}
 
-struct UserIndexesTxn {
-  email: UniqueIndexTxn<UserRow, ByEmail>,
-  role: SecondaryIndexTxn<UserRow, ByRole>,
-  tags: MultiIndexTxn<UserRow, ByTag>,
-}
-
-impl TableIndex<UserRow, UserId> for UserIndexes {
-  type Txn = UserIndexesTxn;
-
-  fn begin(&self) -> Self::Txn {
-    UserIndexesTxn {
-      email: <UniqueIndex<UserRow, ByEmail> as TableIndex<UserRow, UserId>>::begin(&self.email),
-      role: <SecondaryIndex<UserRow, ByRole> as TableIndex<UserRow, UserId>>::begin(&self.role),
-      tags: <MultiIndex<UserRow, ByTag> as TableIndex<UserRow, UserId>>::begin(&self.tags),
-    }
-  }
-
-  fn validate_insert(txn: &Self::Txn, pk: &u64, row: &UserRow) -> Result<(), Error> {
-    <UniqueIndex<UserRow, ByEmail> as TableIndex<UserRow, UserId>>::validate_insert(
-      &txn.email, pk, row,
-    )?;
-    <SecondaryIndex<UserRow, ByRole> as TableIndex<UserRow, UserId>>::validate_insert(
-      &txn.role, pk, row,
-    )?;
-    <MultiIndex<UserRow, ByTag> as TableIndex<UserRow, UserId>>::validate_insert(
-      &txn.tags, pk, row,
-    )?;
-    Ok(())
-  }
-
-  fn validate_update(txn: &Self::Txn, pk: &u64, old: &UserRow, new: &UserRow) -> Result<(), Error> {
-    <UniqueIndex<UserRow, ByEmail> as TableIndex<UserRow, UserId>>::validate_update(
-      &txn.email, pk, old, new,
-    )?;
-    <SecondaryIndex<UserRow, ByRole> as TableIndex<UserRow, UserId>>::validate_update(
-      &txn.role, pk, old, new,
-    )?;
-    <MultiIndex<UserRow, ByTag> as TableIndex<UserRow, UserId>>::validate_update(
-      &txn.tags, pk, old, new,
-    )?;
-    Ok(())
-  }
-
-  fn apply_insert(txn: &mut Self::Txn, pk: &u64, row: &UserRow) {
-    <UniqueIndex<UserRow, ByEmail> as TableIndex<UserRow, UserId>>::apply_insert(
-      &mut txn.email,
-      pk,
-      row,
-    );
-    <SecondaryIndex<UserRow, ByRole> as TableIndex<UserRow, UserId>>::apply_insert(
-      &mut txn.role,
-      pk,
-      row,
-    );
-    <MultiIndex<UserRow, ByTag> as TableIndex<UserRow, UserId>>::apply_insert(
-      &mut txn.tags,
-      pk,
-      row,
-    );
-  }
-
-  fn apply_update(txn: &mut Self::Txn, pk: &u64, old: &UserRow, new: &UserRow) {
-    <UniqueIndex<UserRow, ByEmail> as TableIndex<UserRow, UserId>>::apply_update(
-      &mut txn.email,
-      pk,
-      old,
-      new,
-    );
-    <SecondaryIndex<UserRow, ByRole> as TableIndex<UserRow, UserId>>::apply_update(
-      &mut txn.role,
-      pk,
-      old,
-      new,
-    );
-    <MultiIndex<UserRow, ByTag> as TableIndex<UserRow, UserId>>::apply_update(
-      &mut txn.tags,
-      pk,
-      old,
-      new,
-    );
-  }
-
-  fn remove(txn: &mut Self::Txn, pk: &u64, old: &UserRow) {
-    <UniqueIndex<UserRow, ByEmail> as TableIndex<UserRow, UserId>>::remove(&mut txn.email, pk, old);
-    <SecondaryIndex<UserRow, ByRole> as TableIndex<UserRow, UserId>>::remove(
-      &mut txn.role,
-      pk,
-      old,
-    );
-    <MultiIndex<UserRow, ByTag> as TableIndex<UserRow, UserId>>::remove(&mut txn.tags, pk, old);
-  }
-
-  fn commit(txn: Self::Txn) -> Self {
-    Self {
-      email: <UniqueIndex<UserRow, ByEmail> as TableIndex<UserRow, UserId>>::commit(txn.email),
-      role: <SecondaryIndex<UserRow, ByRole> as TableIndex<UserRow, UserId>>::commit(txn.role),
-      tags: <MultiIndex<UserRow, ByTag> as TableIndex<UserRow, UserId>>::commit(txn.tags),
-    }
-  }
-
-  #[cfg(feature = "watch")]
-  fn notify_changes_since(&self, old: &Self) {
-    <UniqueIndex<UserRow, ByEmail> as TableIndex<UserRow, UserId>>::notify_changes_since(
-      &self.email,
-      &old.email,
-    );
-    <SecondaryIndex<UserRow, ByRole> as TableIndex<UserRow, UserId>>::notify_changes_since(
-      &self.role, &old.role,
-    );
-    <MultiIndex<UserRow, ByTag> as TableIndex<UserRow, UserId>>::notify_changes_since(
-      &self.tags, &old.tags,
-    );
-  }
-}
-
-/// Multi-table database schema (can also be derived via `#[derive(Schema)]`).
-#[derive(Clone, Default)]
+/// Multi-table database schema.
+#[derive(Clone, Default, Schema)]
 struct AppSchema {
   users: Table<UserRow, UserId, UserIndexes>,
-}
-
-struct AppSchemaTxn {
-  users: TableTxn<UserRow, UserId, UserIndexes>,
-}
-
-impl Schema for AppSchema {
-  type Txn = AppSchemaTxn;
-
-  fn begin(&self) -> Self::Txn {
-    AppSchemaTxn {
-      users: self.users.txn(),
-    }
-  }
-
-  fn commit(txn: Self::Txn) -> Self {
-    Self {
-      users: txn.users.commit(),
-    }
-  }
-
-  #[cfg(feature = "watch")]
-  fn notify_changes_since(&self, old: &Self) {
-    self.users.notify_changes_since(&old.users);
-  }
 }
 
 fn main() -> Result<(), InsertError<UserRow>> {
