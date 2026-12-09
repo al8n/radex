@@ -1,8 +1,7 @@
 //! Thread-safe (`Send + Sync` when `S: Send + Sync`) lock-free MVCC database wrapper.
 
-use alloc::sync::Arc;
 use core::ops::{Deref, DerefMut};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use arc_swap::ArcSwap;
 
