@@ -13,6 +13,7 @@ extern crate std;
 mod bucket;
 mod error;
 mod index;
+mod iter;
 mod key;
 mod schema;
 #[cfg(feature = "std")]
@@ -43,6 +44,7 @@ pub use iradix::{self, RadixKey};
 #[cfg(feature = "future")]
 #[cfg_attr(docsrs, doc(cfg(feature = "future")))]
 pub use iradix::{RuntimeLite, sync::ChangedTimeout};
+pub use iter::{BucketedIter, RowIter};
 pub use key::{OwnedKey, QueryKey};
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
@@ -61,10 +63,77 @@ pub use watch::{WatchSet, WatchSetChanged, Watched};
 pub mod __private {
   pub use cheap_clone::CheapClone;
   pub use core::{self, clone::Clone};
+  pub use iradix::RadixKey;
 
   pub use crate::{
     error::Error,
     index::{PrimaryKey, TableIndex},
     schema::{Schema, SchemaTable},
   };
+}
+
+#[cfg(feature = "std")]
+pub(crate) type PanicPayload = std::boxed::Box<dyn core::any::Any + Send>;
+
+/// Runs `f` inside `catch_unwind`, storing the first captured panic payload in `first_panic` and
+/// safely disposing of any later payload so a panicking payload destructor cannot abort the drain
+/// or overwrite `first_panic`.
+#[cfg(feature = "std")]
+pub(crate) fn catch_first_panic(first_panic: &mut Option<PanicPayload>, f: impl FnOnce()) {
+  if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+    if first_panic.is_none() {
+      *first_panic = Some(payload);
+    } else if let Err(drop_panic) =
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+    {
+      core::mem::forget(drop_panic);
+    }
+  }
+}
+
+/// Executes post-commit deferred callbacks in LIFO order, returning the first captured panic
+/// payload (if any) after all remaining callbacks have had a chance to run.
+#[cfg(feature = "std")]
+pub(crate) fn run_deferred_lifo<F>(
+  mut deferred: std::vec::Vec<F>,
+  invoke: fn(F),
+  mut first_panic: Option<PanicPayload>,
+) -> Option<PanicPayload> {
+  while let Some(f) = deferred.pop() {
+    catch_first_panic(&mut first_panic, || invoke(f));
+  }
+  first_panic
+}
+
+/// Drop guard that drains post-commit deferred callbacks in LIFO order on `no_std + alloc`,
+/// ensuring remaining callbacks still execute if post-publication cleanup or an earlier callback
+/// unwinds.
+#[cfg(not(feature = "std"))]
+pub(crate) struct DeferredLifoGuard<F> {
+  deferred: std::vec::Vec<F>,
+  invoke: fn(F),
+}
+
+#[cfg(not(feature = "std"))]
+impl<F> DeferredLifoGuard<F> {
+  #[inline]
+  pub(crate) const fn new(deferred: std::vec::Vec<F>, invoke: fn(F)) -> Self {
+    Self { deferred, invoke }
+  }
+
+  #[inline]
+  pub(crate) fn run(mut self) {
+    while let Some(f) = self.deferred.pop() {
+      (self.invoke)(f);
+    }
+  }
+}
+
+#[cfg(not(feature = "std"))]
+impl<F> Drop for DeferredLifoGuard<F> {
+  fn drop(&mut self) {
+    while let Some(f) = self.deferred.pop() {
+      (self.invoke)(f);
+    }
+  }
 }

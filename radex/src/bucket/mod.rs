@@ -1,28 +1,53 @@
-use core::{cmp::Ordering, slice};
-use std::{sync::Arc, vec, vec::Vec};
+use core::iter::FusedIterator;
 
 use cheap_clone::CheapClone;
+use iradix::RadixKey;
 
-use crate::{
-  PrimaryKey, QueryKey,
-  key::{cmp_radix_keys, eq_radix_keys},
-};
+use crate::{PrimaryKey, QueryKey};
 
-enum BucketInner<Row> {
-  /// High-cardinality fast path: a single row stored inline with zero extra container allocation.
-  Single(Row),
-  /// Multi-row path: rows sharing the same secondary key, kept ordered by primary key.
-  Many(Arc<Vec<Row>>),
+/// Maximum number of rows kept in the flat sorted `Small` tier before promoting to a persistent
+/// COW B-tree (`Tree`).
+pub(crate) const SMALL_PROMOTE_THRESHOLD: usize = 64;
+
+/// Low-water mark below/at which a `Tree` bucket demotes back to the flat sorted `Small` tier.
+///
+/// The hysteresis gap (`17..=64`) prevents promotion/demotion thrashing around the boundary.
+pub(crate) const TREE_DEMOTE_THRESHOLD: usize = 16;
+
+#[macro_use]
+mod btree;
+#[macro_use]
+mod storage;
+
+pub(crate) mod sync_core {
+  mod btree {
+    use std::sync::Arc;
+    define_btree!(Arc);
+  }
+  use std::sync::Arc;
+  define_bucket_core!(Arc);
+}
+
+pub(crate) mod unsync_core {
+  mod btree {
+    use std::rc::Rc;
+    define_btree!(Rc);
+  }
+  use std::rc::Rc;
+  define_bucket_core!(Rc);
 }
 
 /// Zero-encoding, `O(1)`-clone container for rows sharing the same key in a non-unique
 /// [`SecondaryIndex`](crate::SecondaryIndex) or [`MultiIndex`](crate::MultiIndex).
 ///
-/// Single-row keys store `Row` inline without allocating an inner collection or secondary watch
-/// slot; multi-row keys promote to a copy-on-write sorted container (`Arc::make_mut` mutates in
-/// place at refcount 1 within a transaction).
+/// Internally uses a three-tier layout to stay fast across both high-cardinality and
+/// low-cardinality indexes:
+/// 1. **Single** (`1` row): stored inline with zero extra container allocation.
+/// 2. **Small** (`2..=64` rows): cache-local sorted `Arc<Vec<Row>>` mutated in place at refcount 1.
+/// 3. **Tree** (`> 64` rows, hysteresis demotion at `<= 16`): watch-less persistent COW B-tree
+///    providing `O(log N)` structural-sharing writes under live snapshots.
 pub struct Bucket<Row> {
-  inner: BucketInner<Row>,
+  core: sync_core::BucketCore<Row>,
 }
 
 impl<Row> Bucket<Row> {
@@ -30,153 +55,107 @@ impl<Row> Bucket<Row> {
   #[inline]
   pub const fn single(row: Row) -> Self {
     Self {
-      inner: BucketInner::Single(row),
+      core: sync_core::BucketCore::single(row),
     }
   }
 
   /// Returns the number of rows stored in this bucket in `O(1)` time.
   #[inline]
   pub fn len(&self) -> usize {
-    match &self.inner {
-      BucketInner::Single(_) => 1,
-      BucketInner::Many(rows) => rows.len(),
-    }
+    self.core.len()
   }
 
   /// Returns `true` if this bucket contains no rows.
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.len() == 0
+    self.core.is_empty()
+  }
+
+  /// Returns the smallest row in this bucket (by primary key).
+  #[inline]
+  pub fn first(&self) -> Option<&Row> {
+    self.core.first()
+  }
+
+  /// Returns the largest row in this bucket (by primary key).
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    self.core.last()
   }
 
   /// Returns an iterator over every row stored in this bucket, ordered by primary key.
   #[inline]
   pub fn iter(&self) -> BucketIter<'_, Row> {
-    match &self.inner {
-      BucketInner::Single(row) => BucketIter {
-        inner: BucketIterInner::Single(Some(row)),
-      },
-      BucketInner::Many(rows) => BucketIter {
-        inner: BucketIterInner::Many(rows.iter()),
-      },
+    BucketIter {
+      core: self.core.iter(),
     }
   }
 
   /// Looks up a row inside this bucket by primary key using any compatible [`QueryKey`].
+  #[inline]
   pub fn get<Pk, Q>(&self, pk: &Q) -> Option<&Row>
   where
     Pk: PrimaryKey<Row>,
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    match &self.inner {
-      BucketInner::Single(existing) => {
-        let existing_pk = Pk::extract(existing);
-        eq_radix_keys(&*existing_pk, pk).then_some(existing)
-      }
-      BucketInner::Many(rows) => rows
-        .binary_search_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_radix_keys(&*r_pk, pk)
-        })
-        .ok()
-        .map(|idx| &rows[idx]),
-    }
+    self.core.get::<Pk, _>(pk.as_query_key())
   }
 
   /// Inserts or replaces `row` inside this bucket, maintaining primary-key order.
   ///
   /// Takes `self` by value so `Arc::make_mut` mutates in place without cloning when no older
-  /// snapshot shares the backing `Vec`.
+  /// snapshot shares the backing storage.
+  #[inline]
   pub fn insert<Pk, Q>(self, pk: &Q, row: Row) -> Self
   where
     Pk: PrimaryKey<Row>,
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    match self.inner {
-      BucketInner::Single(existing) => {
-        let ord = {
-          let existing_pk = Pk::extract(&existing);
-          cmp_radix_keys(&*existing_pk, pk)
-        };
-        match ord {
-          Ordering::Equal => Self::single(row),
-          Ordering::Less => Self {
-            inner: BucketInner::Many(Arc::new(vec![existing, row])),
-          },
-          Ordering::Greater => Self {
-            inner: BucketInner::Many(Arc::new(vec![row, existing])),
-          },
-        }
-      }
-      BucketInner::Many(mut rows) => {
-        let vec = Arc::make_mut(&mut rows);
-        match vec.binary_search_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_radix_keys(&*r_pk, pk)
-        }) {
-          Ok(idx) => vec[idx] = row,
-          Err(idx) => vec.insert(idx, row),
-        }
-        Self {
-          inner: BucketInner::Many(rows),
-        }
-      }
+    self.insert_key::<Pk, _>(pk.as_query_key(), row)
+  }
+
+  #[inline]
+  pub(crate) fn insert_key<Pk, K>(self, pk: &K, row: Row) -> Self
+  where
+    Pk: PrimaryKey<Row>,
+    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+    Row: CheapClone,
+  {
+    Self {
+      core: self.core.insert::<Pk, K>(pk, row),
     }
   }
 
-  /// Removes the row matching `pk` (using any compatible [`QueryKey`]) from this bucket, demoting
-  /// `Many` of length 1 back to `Single` or returning `None` if the bucket becomes empty.
+  /// Removes the row matching `pk` (using any compatible [`QueryKey`]) from this bucket,
+  /// demoting tiers as needed or returning `None` if the bucket becomes empty.
+  #[inline]
   pub fn remove<Pk, Q>(self, pk: &Q) -> Option<Self>
   where
     Pk: PrimaryKey<Row>,
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    match self.inner {
-      BucketInner::Single(existing) => {
-        let matches = {
-          let existing_pk = Pk::extract(&existing);
-          eq_radix_keys(&*existing_pk, pk)
-        };
-        if matches {
-          None
-        } else {
-          Some(Self::single(existing))
-        }
-      }
-      BucketInner::Many(mut rows) => {
-        let found = rows.binary_search_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_radix_keys(&*r_pk, pk)
-        });
-        let Ok(idx) = found else {
-          return Some(Self {
-            inner: BucketInner::Many(rows),
-          });
-        };
-        let vec = Arc::make_mut(&mut rows);
-        vec.remove(idx);
-        match vec.len() {
-          0 => None,
-          1 => vec.pop().map(Self::single),
-          _ => Some(Self {
-            inner: BucketInner::Many(rows),
-          }),
-        }
-      }
-    }
+    self.remove_key::<Pk, _>(pk.as_query_key())
+  }
+
+  #[inline]
+  pub(crate) fn remove_key<Pk, K>(self, pk: &K) -> Option<Self>
+  where
+    Pk: PrimaryKey<Row>,
+    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+    Row: CheapClone,
+  {
+    self.core.remove::<Pk, K>(pk).map(|core| Self { core })
   }
 }
 
 impl<Row: CheapClone> Clone for Bucket<Row> {
   #[inline]
   fn clone(&self) -> Self {
-    let inner = match &self.inner {
-      BucketInner::Single(row) => BucketInner::Single(row.cheap_clone()),
-      BucketInner::Many(rows) => BucketInner::Many(Arc::clone(rows)),
-    };
-    Self { inner }
+    Self {
+      core: self.core.clone(),
+    }
   }
 }
 
@@ -192,14 +171,9 @@ impl<'a, Row> IntoIterator for &'a Bucket<Row> {
   }
 }
 
-enum BucketIterInner<'a, Row> {
-  Single(Option<&'a Row>),
-  Many(slice::Iter<'a, Row>),
-}
-
 /// Iterator over rows stored in a [`Bucket`].
 pub struct BucketIter<'a, Row> {
-  inner: BucketIterInner<'a, Row>,
+  core: sync_core::BucketIterCore<'a, Row>,
 }
 
 impl<'a, Row> Iterator for BucketIter<'a, Row> {
@@ -207,35 +181,58 @@ impl<'a, Row> Iterator for BucketIter<'a, Row> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    match &mut self.inner {
-      BucketIterInner::Single(slot) => slot.take(),
-      BucketIterInner::Many(iter) => iter.next(),
-    }
+    self.core.next()
   }
 
   #[inline]
   fn size_hint(&self) -> (usize, Option<usize>) {
-    match &self.inner {
-      BucketIterInner::Single(slot) => {
-        let n = usize::from(slot.is_some());
-        (n, Some(n))
-      }
-      BucketIterInner::Many(iter) => iter.size_hint(),
-    }
+    self.core.size_hint()
   }
 }
 
 impl<Row> DoubleEndedIterator for BucketIter<'_, Row> {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
-    match &mut self.inner {
-      BucketIterInner::Single(slot) => slot.take(),
-      BucketIterInner::Many(iter) => iter.next_back(),
-    }
+    self.core.next_back()
   }
 }
 
 impl<Row> ExactSizeIterator for BucketIter<'_, Row> {}
+impl<Row> FusedIterator for BucketIter<'_, Row> {}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BucketTier {
+  Single,
+  Small,
+  Tree,
+}
+
+#[cfg(test)]
+impl<Row> Bucket<Row> {
+  pub(crate) fn tier(&self) -> BucketTier {
+    self.core.tier()
+  }
+
+  pub(crate) fn assert_invariants<Pk>(&self)
+  where
+    Pk: PrimaryKey<Row>,
+  {
+    self.core.assert_invariants::<Pk>();
+  }
+
+  pub(crate) fn tree_height(&self) -> Option<usize> {
+    self.core.tree_height()
+  }
+
+  pub(crate) fn shares_root_with(&self, other: &Self) -> bool {
+    self.core.shares_root_with(&other.core)
+  }
+
+  pub(crate) fn shared_root_child_count(&self, other: &Self) -> usize {
+    self.core.shared_root_child_count(&other.core)
+  }
+}
 
 #[cfg(test)]
 mod tests;

@@ -53,21 +53,20 @@ where
   }
 }
 
-/// Compares a canonical [`RadixKey`] `a` against any compatible [`QueryKey`] `b`
-/// lexicographically by their walked components using `RadixKey`'s own ordering contract, without
-/// requiring `K: Ord` or `Q: Ord`.
-pub(crate) fn cmp_radix_keys<K, Q>(a: &K, b: &Q) -> Ordering
+/// Compares two [`RadixKey`] values sharing the same owned component type lexicographically by
+/// their walked components using `RadixKey`'s own ordering contract, without requiring either type
+/// to implement `Ord`.
+pub(crate) fn cmp_radix_pair<A, B>(a: &A, b: &B) -> Ordering
 where
-  K: RadixKey + ?Sized,
-  Q: QueryKey<K> + ?Sized,
+  A: RadixKey + ?Sized,
+  B: RadixKey<Owned = A::Owned> + ?Sized,
 {
-  let b = b.as_query_key();
   let mut ia = a.components();
   let mut ib = b.components();
   loop {
     match (ia.next(), ib.next()) {
       (Some(ca), Some(cb)) => {
-        let ord = <Q::Key as RadixKey>::compare(&K::to_owned(ca), cb);
+        let ord = B::compare(&A::to_owned(ca), cb);
         if ord != Ordering::Equal {
           return ord;
         }
@@ -79,13 +78,31 @@ where
   }
 }
 
-/// Returns `true` if a canonical [`RadixKey`] `a` and a compatible [`QueryKey`] `b` yield
-/// identical component sequences.
+/// Returns `true` if two [`RadixKey`] values sharing the same owned component type yield identical
+/// component sequences.
 #[inline]
-pub(crate) fn eq_radix_keys<K, Q>(a: &K, b: &Q) -> bool
+pub(crate) fn eq_radix_pair<A, B>(a: &A, b: &B) -> bool
 where
-  K: RadixKey + ?Sized,
-  Q: QueryKey<K> + ?Sized,
+  A: RadixKey + ?Sized,
+  B: RadixKey<Owned = A::Owned> + ?Sized,
 {
-  cmp_radix_keys(a, b) == Ordering::Equal
+  cmp_radix_pair(a, b) == Ordering::Equal
+}
+
+/// Compares a materialized owned component slice against a walked [`RadixKey`] without allocating.
+#[inline]
+pub(crate) fn cmp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked: &K) -> Ordering {
+  let mut si = stored.iter();
+  let mut wi = walked.components();
+  loop {
+    match (si.next(), wi.next()) {
+      (Some(s), Some(w)) => match K::compare(s, w) {
+        Ordering::Equal => continue,
+        ord => return ord,
+      },
+      (None, None) => return Ordering::Equal,
+      (None, Some(_)) => return Ordering::Less,
+      (Some(_), None) => return Ordering::Greater,
+    }
+  }
 }

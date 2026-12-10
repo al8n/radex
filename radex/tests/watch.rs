@@ -1,0 +1,724 @@
+#![cfg(feature = "watch")]
+
+extern crate alloc;
+
+use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::{
+  future::Future,
+  pin::Pin,
+  task::{Context, Poll, Waker},
+};
+
+use radex::{
+  KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema, SchemaTable, SecondaryIndex,
+  Table, TableTxn, UniqueIndex, Watch, WatchSet, Watched, unsync,
+};
+
+#[derive(Debug)]
+struct Entry {
+  id: String,
+  code: String,
+  group: String,
+  tags: Vec<String>,
+}
+
+type EntryRow = Arc<Entry>;
+
+struct EntryId;
+impl PrimaryKey<EntryRow> for EntryId {
+  type Key = str;
+  type Ref<'a> = &'a str;
+  fn extract(row: &EntryRow) -> Self::Ref<'_> {
+    row.id.as_str()
+  }
+}
+
+struct EntryCode;
+impl KeyExtractor<EntryRow> for EntryCode {
+  const NAME: &'static str = "entries.code";
+  const ALLOW_MISSING: bool = false;
+  type Key = str;
+  type Ref<'a> = &'a str;
+  fn extract(row: &EntryRow) -> Option<Self::Ref<'_>> {
+    (!row.code.is_empty()).then_some(row.code.as_str())
+  }
+}
+
+struct EntryGroup;
+impl KeyExtractor<EntryRow> for EntryGroup {
+  const NAME: &'static str = "entries.group";
+  const ALLOW_MISSING: bool = true;
+  type Key = str;
+  type Ref<'a> = &'a str;
+  fn extract(row: &EntryRow) -> Option<Self::Ref<'_>> {
+    (!row.group.is_empty()).then_some(row.group.as_str())
+  }
+}
+
+struct EntryTags;
+impl MultiKeyExtractor<EntryRow> for EntryTags {
+  const NAME: &'static str = "entries.tags";
+  const ALLOW_MISSING: bool = true;
+  type Key = str;
+  type Ref<'a> = &'a str;
+  type Iter<'a> = core::iter::Map<core::slice::Iter<'a, String>, fn(&'a String) -> &'a str>;
+  fn extract(row: &EntryRow) -> Self::Iter<'_> {
+    row.tags.iter().map(String::as_str as fn(&String) -> &str)
+  }
+}
+
+type EntryIdx = (
+  UniqueIndex<EntryRow, EntryCode>,
+  SecondaryIndex<EntryRow, EntryGroup>,
+  MultiIndex<EntryRow, EntryTags>,
+);
+
+#[derive(Clone, Default)]
+struct WatchSchema {
+  entries: Table<EntryRow, EntryId, EntryIdx>,
+  other: Table<EntryRow, EntryId>,
+}
+
+struct WatchSchemaTxn {
+  entries: TableTxn<EntryRow, EntryId, EntryIdx>,
+  other: TableTxn<EntryRow, EntryId>,
+}
+
+impl Schema for WatchSchema {
+  type Txn = WatchSchemaTxn;
+
+  fn begin(&self) -> Self::Txn {
+    WatchSchemaTxn {
+      entries: self.entries.begin_table(),
+      other: self.other.begin_table(),
+    }
+  }
+
+  fn commit(txn: Self::Txn) -> Self {
+    Self {
+      entries: Table::commit_table(txn.entries),
+      other: Table::commit_table(txn.other),
+    }
+  }
+
+  fn notify_changes_since(&self, old: &Self) {
+    self.entries.notify_table_changes_since(&old.entries);
+    self.other.notify_table_changes_since(&old.other);
+  }
+}
+
+fn entry(id: &str, code: &str, group: &str, tags: &[&str]) -> EntryRow {
+  Arc::new(Entry {
+    id: id.into(),
+    code: code.into(),
+    group: group.into(),
+    tags: tags.iter().map(|s| String::from(*s)).collect(),
+  })
+}
+
+fn is_ready(fut: &mut (impl Future<Output = ()> + Unpin)) -> bool {
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  matches!(Pin::new(fut).poll(&mut cx), Poll::Ready(()))
+}
+
+fn watch_fired(watch: Watch) -> bool {
+  let mut fut = watch.changed();
+  is_ready(&mut fut)
+}
+
+#[test]
+fn watched_struct_accessors_and_combinators() {
+  let db = unsync::Radex::<WatchSchema>::default();
+  let snap = db.snapshot();
+
+  let mut w = snap.entries.get_watch("k1");
+  assert!(w.value().is_none());
+  *w.value_mut() = None;
+  let _wref: &Watch = w.watch();
+  let mapped = w.map(|opt| opt.is_some());
+  assert!(!*mapped.value());
+  let (val, watch) = mapped.into_parts();
+  assert!(!val);
+  assert!(!watch_fired(watch));
+
+  let w2 = Watched::new(42u32, snap.entries.watch("k1"));
+  assert_eq!(w2.into_value(), 42);
+
+  let mut ws = WatchSet::with_capacity(2);
+  assert!(ws.is_empty());
+  let count = ws.track(snap.entries.iter_prefix_watch("k")).count();
+  assert_eq!(count, 0);
+  let _ = snap.entries.get_watch("k2").track_in(&mut ws);
+  assert_eq!(ws.len(), 2);
+  assert!(!ws.is_empty());
+}
+
+#[test]
+fn watch_fires_on_insert_update_delete_prefix_and_clear() {
+  let db = unsync::Radex::<WatchSchema>::default();
+
+  // 1. Insert fires watches armed on empty table and indexes.
+  let snap0 = db.snapshot();
+  let w_tbl_key = snap0.entries.watch("a-1");
+  let w_tbl_prefix = snap0.entries.watch_prefix("a-");
+  let w_tbl_all = snap0.entries.watch_all();
+  let w_uniq = snap0.entries.indexes().0.watch("c-1");
+  let w_uniq_all = snap0.entries.indexes().0.watch_all();
+  let w_sec_exact = snap0
+    .entries
+    .indexes()
+    .1
+    .get_bucket_watch("g1")
+    .into_watch();
+  let w_sec_all = snap0.entries.indexes().1.watch_all();
+  let w_multi_exact = snap0
+    .entries
+    .indexes()
+    .2
+    .get_bucket_watch("t1")
+    .into_watch();
+  let w_multi_prefix = snap0.entries.indexes().2.watch_prefix("t");
+  let w_multi_all = snap0.entries.indexes().2.watch_all();
+
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("a-1", "c-1", "g1", &["t1", "t2"]))
+      .unwrap();
+    tx.entries
+      .insert(entry("b-1", "c-2", "g2", &["u1"]))
+      .unwrap();
+    tx.commit();
+  }
+
+  assert!(watch_fired(w_tbl_key));
+  assert!(watch_fired(w_tbl_prefix));
+  assert!(watch_fired(w_tbl_all));
+  assert!(watch_fired(w_uniq));
+  assert!(watch_fired(w_uniq_all));
+  assert!(watch_fired(w_sec_exact));
+  assert!(watch_fired(w_sec_all));
+  assert!(watch_fired(w_multi_exact));
+  assert!(watch_fired(w_multi_prefix));
+  assert!(watch_fired(w_multi_all));
+
+  // 2. Update fires watches on modified key/group/tag, NOT on disjoint branch.
+  let snap1 = db.snapshot();
+  let w_a1 = snap1.entries.watch("a-1");
+  let w_b1 = snap1.entries.watch("b-1");
+  let w_sec_g1 = snap1
+    .entries
+    .indexes()
+    .1
+    .iter_exact_watch("g1")
+    .into_watch();
+  let w_multi_t2 = snap1
+    .entries
+    .indexes()
+    .2
+    .iter_exact_watch("t2")
+    .into_watch();
+  let w_multi_u1 = snap1
+    .entries
+    .indexes()
+    .2
+    .iter_exact_watch("u1")
+    .into_watch();
+
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("a-1", "c-1", "g3", &["t1"]))
+      .unwrap();
+    tx.commit();
+  }
+
+  assert!(watch_fired(w_a1));
+  assert!(!watch_fired(w_b1));
+  assert!(watch_fired(w_sec_g1));
+  assert!(watch_fired(w_multi_t2));
+  assert!(!watch_fired(w_multi_u1));
+
+  // 3. Delete (`remove`) fires watches on deleted entry & its secondary/multi keys.
+  let snap2 = db.snapshot();
+  let w_del_pk = snap2.entries.watch("a-1");
+  let w_del_code = snap2.entries.indexes().0.get_watch("c-1").into_watch();
+  let w_del_tag = snap2
+    .entries
+    .indexes()
+    .2
+    .iter_prefix_watch("t")
+    .into_watch();
+  {
+    let mut tx = db.write();
+    assert!(tx.entries.remove("a-1").is_some());
+    tx.commit();
+  }
+  assert!(watch_fired(w_del_pk));
+  assert!(watch_fired(w_del_code));
+  assert!(watch_fired(w_del_tag));
+
+  // 4. `remove_prefix` and `clear` fire watches cleanly.
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("p-1", "cp1", "gp", &["tp1"]))
+      .unwrap();
+    tx.entries
+      .insert(entry("p-2", "cp2", "gp", &["tp2"]))
+      .unwrap();
+    tx.entries
+      .insert(entry("z-1", "cz1", "gz", &["tz1"]))
+      .unwrap();
+    tx.commit();
+  }
+  let snap3 = db.snapshot();
+  let w_pref = snap3.entries.watch_prefix("p-");
+  let w_other_key = snap3.entries.watch("b-1");
+  {
+    let mut tx = db.write();
+    assert_eq!(tx.entries.remove_prefix("p-"), 2);
+    tx.commit();
+  }
+  assert!(watch_fired(w_pref));
+  assert!(!watch_fired(w_other_key));
+
+  let snap4 = db.snapshot();
+  let w_clear = snap4.entries.watch_all();
+  let w_clear_code = snap4.entries.indexes().0.watch("c-2");
+  {
+    let mut tx = db.write();
+    assert_eq!(tx.entries.clear(), 2);
+    tx.commit();
+  }
+  assert!(watch_fired(w_clear));
+  assert!(watch_fired(w_clear_code));
+}
+
+#[test]
+fn no_spurious_notification_on_abort_failed_insert_detached_or_unrelated_table() {
+  let db = unsync::Radex::<WatchSchema>::default();
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("a-1", "c-1", "g1", &["t1"]))
+      .unwrap();
+    tx.other.insert(entry("o-1", "co-1", "", &[])).unwrap();
+    tx.commit();
+  }
+
+  let snap = db.snapshot();
+  let w_entries_all = snap.entries.watch_all();
+  let w_other_all = snap.other.watch_all();
+  let w_entries_key = snap.entries.watch("a-1");
+
+  // 1. Aborted write transaction fires zero watches.
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("a-2", "c-2", "g1", &["t1"]))
+      .unwrap();
+    tx.other.insert(entry("o-2", "co-2", "", &[])).unwrap();
+    tx.abort();
+  }
+  assert!(!watch_fired(snap.entries.watch_all()));
+  assert!(!watch_fired(snap.other.watch_all()));
+
+  // 2. Detached snapshot mutation (go-memdb TestWatchUpdate) never fires watches on live DB.
+  {
+    let mut detached_tx = snap.entries.txn();
+    detached_tx.remove("a-1");
+    let _detached_next = detached_tx.commit();
+  }
+  assert!(!watch_fired(snap.entries.watch("a-1")));
+
+  // 3. Failed Phase-1 insert on Clean table followed by commit fires zero watches.
+  {
+    let mut tx = db.write();
+    let err = tx
+      .entries
+      .insert(entry("a-dup", "c-1", "g1", &["t1"]))
+      .unwrap_err();
+    assert!(err.kind().is_unique_violation());
+    assert!(!tx.entries.is_dirty());
+    tx.commit();
+  }
+  assert!(!watch_fired(snap.entries.watch_all()));
+
+  // 4. Mutating `other` table fires `other` watches, NOT `entries` watches.
+  {
+    let mut tx = db.write();
+    tx.other.insert(entry("o-2", "co-2", "", &[])).unwrap();
+    tx.commit();
+  }
+  assert!(watch_fired(w_other_all));
+  assert!(!watch_fired(w_entries_all));
+  assert!(!watch_fired(w_entries_key));
+}
+
+#[test]
+fn watch_armed_after_mutation_published_resolves_immediately() {
+  let db = unsync::Radex::<WatchSchema>::default();
+  let snap0 = db.snapshot();
+
+  {
+    let mut tx = db.write();
+    tx.entries.insert(entry("k1", "c1", "g1", &["t1"])).unwrap();
+    tx.commit();
+  }
+
+  // Arming a watch on the superseded snapshot `snap0` AFTER publication must resolve immediately.
+  let late_watch = snap0.entries.watch("k1");
+  assert!(watch_fired(late_watch));
+
+  let late_idx_watch = snap0.entries.indexes().0.watch("c1");
+  assert!(watch_fired(late_idx_watch));
+}
+
+#[test]
+fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
+  #[derive(Clone, Default)]
+  struct MixedSchema {
+    entries: unsync::Table<EntryRow, EntryId, UniqueIndex<EntryRow, EntryCode>>,
+  }
+
+  struct MixedSchemaTxn {
+    entries: unsync::TableTxn<EntryRow, EntryId, UniqueIndex<EntryRow, EntryCode>>,
+  }
+
+  impl Schema for MixedSchema {
+    type Txn = MixedSchemaTxn;
+
+    fn begin(&self) -> Self::Txn {
+      MixedSchemaTxn {
+        entries: self.entries.begin_table(),
+      }
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      Self {
+        entries: unsync::Table::commit_table(txn.entries),
+      }
+    }
+
+    fn notify_changes_since(&self, old: &Self) {
+      self.entries.notify_table_changes_since(&old.entries);
+    }
+  }
+
+  let db = unsync::Radex::<MixedSchema>::default();
+  let snap0 = db.snapshot();
+  let w_code = snap0.entries.indexes().watch("c-1");
+  assert!(!watch_fired(snap0.entries.indexes().watch("c-1")));
+
+  {
+    let mut tx = db.write();
+    tx.entries.insert(entry("e-1", "c-1", "g1", &[])).unwrap();
+    tx.commit();
+  }
+
+  assert!(watch_fired(w_code));
+
+  // Overlapping unsync writers: w1 inserts a row and commits, a reader arms a watch on the new
+  // snapshot, then untouched w2 commits its stale empty snapshot. Notification must compare
+  // against the actually displaced snapshot (`prev`) so the watch fires.
+  let db2 = unsync::Radex::<MixedSchema>::default();
+  let mut w1 = db2.write();
+  let w2 = db2.write();
+  w1.entries.insert(entry("e-1", "c-1", "g1", &[])).unwrap();
+  w1.commit();
+
+  let snap1 = db2.snapshot();
+  let w_displaced = snap1.entries.indexes().watch("c-1");
+  assert!(!watch_fired(snap1.entries.indexes().watch("c-1")));
+
+  w2.commit();
+  assert!(
+    watch_fired(w_displaced),
+    "overlapping unsync commit must notify watches armed on the displaced snapshot"
+  );
+
+  // Reverse direction: w1 clears the entry, reader watches the empty snapshot, stale w2 restores.
+  let db3 = unsync::Radex::<MixedSchema>::default();
+  {
+    let mut tx = db3.write();
+    tx.entries.insert(entry("e-1", "c-1", "g1", &[])).unwrap();
+    tx.commit();
+  }
+  let mut w1 = db3.write();
+  let w2 = db3.write();
+  assert!(w1.entries.remove("e-1").is_some());
+  w1.commit();
+
+  let empty_snap = db3.snapshot();
+  let w_empty = empty_snap.entries.indexes().watch("c-1");
+  assert!(!watch_fired(empty_snap.entries.indexes().watch("c-1")));
+
+  w2.commit();
+  assert!(
+    watch_fired(w_empty),
+    "overlapping unsync commit restoring data must notify watches armed on the displaced empty snapshot"
+  );
+}
+
+#[test]
+fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
+  use alloc::sync::Weak;
+  use core::cell::RefCell;
+
+  #[derive(Clone)]
+  struct PanickingNotifySchema {
+    entries: Table<EntryRow, EntryId>,
+    generation: Arc<()>,
+  }
+
+  impl Default for PanickingNotifySchema {
+    fn default() -> Self {
+      Self {
+        entries: Table::new(),
+        generation: Arc::new(()),
+      }
+    }
+  }
+
+  struct PanickingNotifyTxn {
+    entries: TableTxn<EntryRow, EntryId>,
+  }
+
+  impl Schema for PanickingNotifySchema {
+    type Txn = PanickingNotifyTxn;
+
+    fn begin(&self) -> Self::Txn {
+      PanickingNotifyTxn {
+        entries: self.entries.begin_table(),
+      }
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      Self {
+        entries: Table::commit_table(txn.entries),
+        generation: Arc::new(()),
+      }
+    }
+
+    fn notify_changes_since(&self, _old: &Self) {
+      panic!("notify-boom");
+    }
+  }
+
+  let db = unsync::Radex::<PanickingNotifySchema>::default();
+  let old_gen: Weak<()> = Arc::downgrade(&db.snapshot().generation);
+  let log = RefCell::new(String::new());
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = db.write();
+    tx.entries.insert(entry("e1", "c1", "g1", &[])).unwrap();
+    tx.defer(|| {
+      assert_eq!(db.snapshot().entries.len(), 1);
+      assert!(
+        old_gen.upgrade().is_none(),
+        "old snapshot must be dropped before deferred callbacks run"
+      );
+      log.borrow_mut().push('b');
+    });
+    tx.defer(|| log.borrow_mut().push('a'));
+    tx.commit();
+  }));
+  let payload = res.unwrap_err();
+  assert_eq!(payload.downcast_ref::<&str>(), Some(&"notify-boom"));
+  assert_eq!(*log.borrow(), "ab");
+  assert_eq!(db.snapshot().entries.len(), 1);
+
+  #[cfg(feature = "std")]
+  {
+    use std::sync::Mutex;
+
+    let sdb = radex::sync::Radex::<PanickingNotifySchema>::default();
+    let sold_gen: Weak<()> = Arc::downgrade(&sdb.read().generation);
+    let slog = Mutex::new(String::new());
+    let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = sdb.write();
+      tx.entries.insert(entry("e1", "c1", "g1", &[])).unwrap();
+      tx.defer(|| {
+        assert_eq!(sdb.read().entries.len(), 1);
+        assert!(
+          sold_gen.upgrade().is_none(),
+          "old sync snapshot must be dropped before deferred callbacks run"
+        );
+        slog.lock().unwrap().push('b');
+      });
+      tx.defer(|| {
+        slog.lock().unwrap().push('a');
+        panic!("defer-secondary-boom");
+      });
+      tx.commit();
+    }));
+    let spayload = sres.unwrap_err();
+    assert_eq!(spayload.downcast_ref::<&str>(), Some(&"notify-boom"));
+    assert_eq!(*slog.lock().unwrap(), "ab");
+    assert_eq!(sdb.read().entries.len(), 1);
+    // Writer lock must remain usable without deadlock after panic.
+    let mut next_tx = sdb.write();
+    next_tx
+      .entries
+      .insert(entry("e2", "c2", "g1", &[]))
+      .unwrap();
+    next_tx.abort();
+  }
+}
+
+#[test]
+fn watch_set_fan_in_sweep_and_collections() {
+  // Mirrors go-memdb/watch_test.go TestWatch: sweep set sizes and firing slots.
+  let db = unsync::Radex::<WatchSchema>::default();
+  {
+    let mut tx = db.write();
+    for i in 0..16u32 {
+      let id = format!("k-{i:02}");
+      let code = format!("c-{i:02}");
+      tx.entries.insert(entry(&id, &code, "g", &[])).unwrap();
+    }
+    tx.commit();
+  }
+
+  // Empty WatchSet::changed() stays Pending.
+  let mut empty_fut = WatchSet::new().changed();
+  assert!(!is_ready(&mut empty_fut));
+
+  for size in [1usize, 2, 5, 16] {
+    // No-fire case: all watches remain pending.
+    let snap = db.snapshot();
+    let ws: WatchSet = (0..size)
+      .map(|i| snap.entries.watch(&format!("k-{i:02}")))
+      .collect();
+    assert_eq!(ws.len(), size);
+    let mut fut = ws.changed();
+    assert!(!is_ready(&mut fut));
+
+    // Fire each individual slot 0..size and verify WatchSet wakes.
+    for fire_slot in 0..size {
+      let snap = db.snapshot();
+      let mut ws = WatchSet::new();
+      ws.extend((0..size).map(|i| snap.entries.watch(&format!("k-{i:02}"))));
+      let mut fut = ws.changed();
+      assert!(!is_ready(&mut fut));
+
+      let target_id = format!("k-{fire_slot:02}");
+      let target_code = format!("c-{fire_slot:02}");
+      {
+        let mut tx = db.write();
+        tx.entries
+          .insert(entry(&target_id, &target_code, "updated", &[]))
+          .unwrap();
+        tx.commit();
+      }
+      assert!(
+        is_ready(&mut fut),
+        "WatchSet(size={size}) failed to wake when slot {fire_slot} fired"
+      );
+    }
+  }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_watch_set_block_wait_and_timeout() {
+  use core::time::Duration;
+  use std::thread;
+
+  // Empty set: block_wait returns immediately; block_wait_timeout returns false.
+  WatchSet::new().block_wait();
+  assert!(!WatchSet::new().block_wait_timeout(Duration::ZERO));
+
+  let db = Arc::new(radex::sync::Radex::<WatchSchema>::default());
+  {
+    let mut tx = db.write();
+    tx.entries.insert(entry("k1", "c1", "g1", &[])).unwrap();
+    tx.entries.insert(entry("k2", "c2", "g2", &[])).unwrap();
+    tx.commit();
+  }
+
+  // Single watch timeout = false before write; true after write.
+  let snap = db.read();
+  assert!(!WatchSet::from(snap.entries.watch("k1")).block_wait_timeout(Duration::ZERO));
+
+  // Multi-watch set timeout = false before write, then wakes via background writer thread.
+  let mut ws_timeout = WatchSet::new();
+  ws_timeout.push(snap.entries.watch("k1"));
+  ws_timeout.push(snap.entries.watch("k2"));
+  assert!(!ws_timeout.block_wait_timeout(Duration::ZERO));
+
+  let mut ws_block = WatchSet::new();
+  ws_block.push(snap.entries.watch("k1"));
+  ws_block.push(snap.entries.watch("k2"));
+  let mut ws_block_timeout = WatchSet::new();
+  ws_block_timeout.push(snap.entries.watch("k1"));
+  ws_block_timeout.push(snap.entries.watch("k2"));
+
+  let writer_db = Arc::clone(&db);
+  let handle = thread::spawn(move || {
+    let mut tx = writer_db.write();
+    tx.entries
+      .insert(entry("k2", "c2", "g2-updated", &[]))
+      .unwrap();
+    tx.commit();
+  });
+
+  ws_block.block_wait();
+  assert!(ws_block_timeout.block_wait_timeout(Duration::from_secs(5)));
+  handle.join().unwrap();
+}
+
+#[cfg(all(feature = "std", feature = "tokio"))]
+#[test]
+fn watch_set_tokio_changed_and_changed_timeout() {
+  use core::time::Duration;
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_time()
+    .build()
+    .unwrap();
+
+  rt.block_on(async {
+    let db = Arc::new(radex::sync::Radex::<WatchSchema>::default());
+    let snap = db.read();
+
+    // Timeout on quiet WatchSet returns Err(Elapsed).
+    let mut quiet = WatchSet::new();
+    quiet.push(snap.entries.watch("k1"));
+    quiet.push(snap.other.watch_all());
+    assert!(
+      quiet
+        .changed_timeout::<radex::TokioRuntime>(Duration::from_millis(10))
+        .await
+        .is_err()
+    );
+
+    // Timeout on empty WatchSet also returns Err(Elapsed).
+    assert!(
+      WatchSet::new()
+        .changed_timeout::<radex::TokioRuntime>(Duration::from_millis(5))
+        .await
+        .is_err()
+    );
+
+    // Wakes cleanly when background task commits.
+    let mut active = WatchSet::new();
+    active.push(snap.entries.watch("k1"));
+    active.push(snap.other.watch("o1"));
+
+    let writer_db = Arc::clone(&db);
+    let task = tokio::spawn(async move {
+      tokio::time::sleep(Duration::from_millis(10)).await;
+      let mut tx = writer_db.write();
+      tx.other.insert(entry("o1", "co1", "", &[])).unwrap();
+      tx.commit();
+    });
+
+    active
+      .changed_timeout::<radex::TokioRuntime>(Duration::from_secs(5))
+      .await
+      .expect("WatchSet should resolve before timeout");
+    task.await.unwrap();
+  });
+}
