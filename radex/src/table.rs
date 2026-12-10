@@ -471,16 +471,16 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       Some(indexes_txn) => self.promote_with_indexes(indexes_txn),
       None => self.ensure_dirty(),
     };
-    let old = {
+    let pk_owned: Vec<<Pk::Key as RadixKey>::Owned> = {
       let pk = Pk::extract(&row);
-      let prev = primary.insert(&*pk, row.cheap_clone());
-      match &prev {
-        Some(old) => Idx::apply_update(indexes, &*pk, old, &row),
-        None => Idx::apply_insert(indexes, &*pk, &row),
-      }
-      prev
+      pk.components().map(Pk::Key::to_owned).collect()
     };
-    Ok(old)
+    let prev = primary.insert(pk_owned.as_slice(), row.cheap_clone());
+    match &prev {
+      Some(old) => Idx::apply_update_owned(indexes, &pk_owned, old, &row),
+      None => Idx::apply_insert_owned(indexes, &pk_owned, &row),
+    }
+    Ok(prev)
   }
 
   /// Removes the row identified by `pk` from the primary and all secondary indexes.
@@ -497,10 +497,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     let (primary, indexes) = self.ensure_dirty();
     let old = primary.remove(pk)?;
-    {
-      let old_pk = Pk::extract(&old);
-      Idx::remove(indexes, &*old_pk, &old);
-    }
+    let old_pk: Vec<<Pk::Key as RadixKey>::Owned> = {
+      let extracted = Pk::extract(&old);
+      extracted.components().map(Pk::Key::to_owned).collect()
+    };
+    Idx::remove_owned(indexes, &old_pk, &old);
     Some(old)
   }
 
@@ -521,9 +522,14 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     let (primary, indexes) = self.ensure_dirty();
     let removed = primary.drain_prefix(q);
+    let mut pk_buf = Vec::new();
     for old in &removed {
-      let old_pk = Pk::extract(old);
-      Idx::remove(indexes, &*old_pk, old);
+      pk_buf.clear();
+      {
+        let extracted = Pk::extract(old);
+        pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+      }
+      Idx::remove_owned(indexes, &pk_buf, old);
     }
     removed.len()
   }
@@ -553,15 +559,21 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       return 0;
     }
     let (primary, indexes) = self.ensure_dirty();
+    let mut pk_buf = Vec::new();
     let mut removed = 0;
     for row in &to_remove {
-      let old = {
-        let pk = Pk::extract(row);
-        primary.remove(&*pk)
-      };
-      if let Some(old) = old {
-        let old_pk = Pk::extract(&old);
-        Idx::remove(indexes, &*old_pk, &old);
+      pk_buf.clear();
+      {
+        let extracted = Pk::extract(row);
+        pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+      }
+      if let Some(old) = primary.remove(pk_buf.as_slice()) {
+        pk_buf.clear();
+        {
+          let extracted = Pk::extract(&old);
+          pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+        }
+        Idx::remove_owned(indexes, &pk_buf, &old);
         removed += 1;
       }
     }
@@ -582,9 +594,14 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let (primary, indexes) = self.ensure_dirty();
     let empty: &[<Pk::Key as RadixKey>::Owned] = &[];
     let removed = primary.drain_prefix(empty);
+    let mut pk_buf = Vec::new();
     for old in &removed {
-      let old_pk = Pk::extract(old);
-      Idx::remove(indexes, &*old_pk, old);
+      pk_buf.clear();
+      {
+        let extracted = Pk::extract(old);
+        pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+      }
+      Idx::remove_owned(indexes, &pk_buf, old);
     }
     removed.len()
   }

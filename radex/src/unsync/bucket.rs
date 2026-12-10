@@ -2,10 +2,7 @@ use core::iter::FusedIterator;
 
 use cheap_clone::CheapClone;
 
-use crate::{
-  PrimaryKey, QueryKey,
-  bucket::{BucketCore, BucketIterCore, RcKind},
-};
+use crate::{PrimaryKey, QueryKey, bucket::unsync_core};
 
 /// Single-threaded (`Rc`-backed), zero-encoding, `O(1)`-clone container for rows sharing the same
 /// key in a non-unique [`unsync::SecondaryIndex`](super::SecondaryIndex) or
@@ -14,7 +11,7 @@ use crate::{
 /// Uses the same three-tier (`Single` / `Small` / `Tree`) layout as [`crate::Bucket`] with
 /// non-atomic `Rc` pointers instead of `Arc`.
 pub struct Bucket<Row> {
-  core: BucketCore<RcKind, Row>,
+  core: unsync_core::BucketCore<Row>,
 }
 
 impl<Row> Bucket<Row> {
@@ -22,7 +19,7 @@ impl<Row> Bucket<Row> {
   #[inline]
   pub const fn single(row: Row) -> Self {
     Self {
-      core: BucketCore::single(row),
+      core: unsync_core::BucketCore::single(row),
     }
   }
 
@@ -120,7 +117,7 @@ impl<'a, Row> IntoIterator for &'a Bucket<Row> {
 
 /// Iterator over rows stored in an [`unsync::Bucket`](Bucket).
 pub struct BucketIter<'a, Row> {
-  core: BucketIterCore<'a, RcKind, Row>,
+  core: unsync_core::BucketIterCore<'a, Row>,
 }
 
 impl<'a, Row> Iterator for BucketIter<'a, Row> {
@@ -158,6 +155,10 @@ impl<Row> Bucket<Row> {
     Pk: PrimaryKey<Row>,
   {
     self.core.assert_invariants::<Pk>();
+  }
+
+  pub(crate) fn tree_height(&self) -> Option<usize> {
+    self.core.tree_height()
   }
 
   pub(crate) fn shares_root_with(&self, other: &Self) -> bool {

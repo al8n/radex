@@ -61,6 +61,7 @@ pub use watch::{WatchSet, WatchSetChanged, Watched};
 pub mod __private {
   pub use cheap_clone::CheapClone;
   pub use core::{self, clone::Clone};
+  pub use iradix::RadixKey;
 
   pub use crate::{
     error::Error,
@@ -69,20 +70,35 @@ pub mod __private {
   };
 }
 
+#[cfg(feature = "std")]
+pub(crate) type PanicPayload = std::boxed::Box<dyn core::any::Any + Send>;
+
+/// Runs `f` inside `catch_unwind`, storing the first captured panic payload in `first_panic` and
+/// safely disposing of any later payload so a panicking payload destructor cannot abort the drain
+/// or overwrite `first_panic`.
+#[cfg(feature = "std")]
+pub(crate) fn catch_first_panic(first_panic: &mut Option<PanicPayload>, f: impl FnOnce()) {
+  if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+    if first_panic.is_none() {
+      *first_panic = Some(payload);
+    } else if let Err(drop_panic) =
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+    {
+      core::mem::forget(drop_panic);
+    }
+  }
+}
+
 /// Executes post-commit deferred callbacks in LIFO order, ensuring remaining callbacks still run
 /// even if a prior post-publication step or an earlier callback panicked.
 #[cfg(feature = "std")]
 pub(crate) fn run_deferred_lifo<F>(
   mut deferred: std::vec::Vec<F>,
   invoke: fn(F),
-  mut first_panic: Option<std::boxed::Box<dyn core::any::Any + Send>>,
+  mut first_panic: Option<PanicPayload>,
 ) {
   while let Some(f) = deferred.pop() {
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke(f)))
-      && first_panic.is_none()
-    {
-      first_panic = Some(payload);
-    }
+    catch_first_panic(&mut first_panic, || invoke(f));
   }
   if let Some(payload) = first_panic {
     std::panic::resume_unwind(payload);

@@ -66,7 +66,7 @@ impl<S: Schema> Radex<S> {
       _guard: guard,
       base,
       txn,
-      deferred: Mutex::new(Vec::new()),
+      deferred: Vec::new(),
     }
   }
 }
@@ -77,7 +77,7 @@ impl<S: Default> Default for Radex<S> {
   }
 }
 
-type DeferredCallback<'a> = Box<dyn FnOnce() + Send + 'a>;
+type DeferredCallback<'a> = Box<dyn FnOnce() + Send + Sync + 'a>;
 
 /// An active serialized write transaction on [`Radex`].
 ///
@@ -89,10 +89,7 @@ pub struct Txn<'a, S: Schema> {
   _guard: MutexGuard<'a, ()>,
   base: Arc<S>,
   txn: S::Txn,
-  // Wrapped in `Mutex` so `Txn<'a, S>` preserves its conditional `Sync` auto-trait in safe Rust;
-  // all access goes through exclusive `&mut self` (`get_mut`) or `self` (`into_inner`) with zero
-  // runtime locking.
-  deferred: Mutex<Vec<DeferredCallback<'a>>>,
+  deferred: Vec<DeferredCallback<'a>>,
 }
 
 impl<'a, S: Schema> Txn<'a, S> {
@@ -109,12 +106,8 @@ impl<'a, S: Schema> Txn<'a, S> {
   /// the first panic is propagated. If the transaction is aborted or dropped without committing,
   /// deferred callbacks are discarded without running.
   #[inline]
-  pub fn defer(&mut self, f: impl FnOnce() + Send + 'a) {
-    self
-      .deferred
-      .get_mut()
-      .unwrap_or_else(|e| e.into_inner())
-      .push(Box::new(f));
+  pub fn defer(&mut self, f: impl FnOnce() + Send + Sync + 'a) {
+    self.deferred.push(Box::new(f));
   }
 
   /// Commits and atomically publishes the transaction, returning the new snapshot.
@@ -132,29 +125,12 @@ impl<'a, S: Schema> Txn<'a, S> {
     } = self;
     let next = Arc::new(S::commit(txn));
     let prev = db.state.swap(Arc::clone(&next));
-    #[cfg(feature = "watch")]
-    let mut first_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      next.notify_changes_since(&base);
-    }))
-    .err();
-    #[cfg(not(feature = "watch"))]
     let mut first_panic = None;
+    #[cfg(feature = "watch")]
+    crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&base));
     drop(_guard);
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      drop(prev);
-    }))
-      && first_panic.is_none()
-    {
-      first_panic = Some(payload);
-    }
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      drop(base);
-    }))
-      && first_panic.is_none()
-    {
-      first_panic = Some(payload);
-    }
-    let deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
+    crate::catch_first_panic(&mut first_panic, || drop(prev));
+    crate::catch_first_panic(&mut first_panic, || drop(base));
     crate::run_deferred_lifo(deferred, |f| f(), first_panic);
     next
   }

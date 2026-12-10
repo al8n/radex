@@ -89,3 +89,35 @@ where
 {
   cmp_radix_keys(a, b) == Ordering::Equal
 }
+
+/// Internal zero-copy [`QueryKey`] adapter over an already-materialized slice of owned radix
+/// components (`&[K::Owned]`), allowing built-in buckets to compare against an owned primary-key
+/// path after releasing the `PrimaryKey::extract` guard.
+pub(crate) struct OwnedKeySlice<'a, K: RadixKey + ?Sized>(pub(crate) &'a [K::Owned]);
+
+impl<K: RadixKey + ?Sized> QueryKey<K> for OwnedKeySlice<'_, K> {
+  type Key = [K::Owned];
+
+  #[inline]
+  fn as_query_key(&self) -> &Self::Key {
+    self.0
+  }
+}
+
+/// Compares a materialized owned component slice against a walked [`RadixKey`] without allocating.
+#[inline]
+pub(crate) fn cmp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked: &K) -> Ordering {
+  let mut si = stored.iter();
+  let mut wi = walked.components();
+  loop {
+    match (si.next(), wi.next()) {
+      (Some(s), Some(w)) => match K::compare(s, w) {
+        Ordering::Equal => continue,
+        ord => return ord,
+      },
+      (None, None) => return Ordering::Equal,
+      (None, Some(_)) => return Ordering::Less,
+      (Some(_), None) => return Ordering::Greater,
+    }
+  }
+}

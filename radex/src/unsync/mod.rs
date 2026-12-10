@@ -122,36 +122,25 @@ impl<S: Schema + Clone> Txn<'_, S> {
     let prev = core::mem::replace(&mut *db.state.borrow_mut(), published);
     #[cfg(feature = "std")]
     {
-      #[cfg(feature = "watch")]
-      let mut first_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        next.notify_changes_since(&base);
-      }))
-      .err();
-      #[cfg(not(feature = "watch"))]
       let mut first_panic = None;
-      if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drop(prev);
-      }))
-        && first_panic.is_none()
-      {
-        first_panic = Some(payload);
-      }
-      if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drop(base);
-      }))
-        && first_panic.is_none()
-      {
-        first_panic = Some(payload);
-      }
+      #[cfg(feature = "watch")]
+      crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&base));
+      crate::catch_first_panic(&mut first_panic, || drop(prev));
+      crate::catch_first_panic(&mut first_panic, || drop(base));
       crate::run_deferred_lifo(deferred, |f| f(), first_panic);
     }
     #[cfg(not(feature = "std"))]
     {
+      // Construct the guard before moving `prev` and `base` into the inner block so both old
+      // snapshots finish dropping before deferred callbacks drain on unwind.
       let deferred_guard = crate::DeferredLifoGuard::new(deferred, |f| f());
-      #[cfg(feature = "watch")]
-      next.notify_changes_since(&base);
-      drop(prev);
-      drop(base);
+      {
+        let (old_state, old_base) = (prev, base);
+        #[cfg(feature = "watch")]
+        next.notify_changes_since(&old_base);
+        drop(old_state);
+        drop(old_base);
+      }
       deferred_guard.run();
     }
     next

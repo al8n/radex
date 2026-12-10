@@ -386,9 +386,13 @@ fn unsync_rc_tables_and_indexes_non_send_rows_end_to_end() {
 
 #[cfg(feature = "std")]
 #[test]
-fn sync_txn_preserves_conditional_sync() {
+fn sync_txn_preserves_conditional_sync_and_covariance() {
   fn assert_sync<T: Sync>() {}
+  fn assert_covariant<'a, S: Schema>(tx: radex::sync::Txn<'static, S>) -> radex::sync::Txn<'a, S> {
+    tx
+  }
   assert_sync::<radex::sync::Txn<'_, MultiTableSchema>>();
+  let _ = assert_covariant::<MultiTableSchema>;
 }
 
 #[cfg(feature = "std")]
@@ -414,6 +418,7 @@ fn sync_single_writer_multi_reader_and_defer() {
   // and Writer 2 blocks until Writer 1 commits.
   let defer_log = Mutex::new(String::new());
   let (defer_ch_tx, defer_ch_rx) = mpsc::channel();
+  let defer_ch_tx = Mutex::new(defer_ch_tx);
   let mut w1 = db.write();
   w1.primary_tbl.insert(obj("k1", "t", "v1")).unwrap();
   w1.primary_tbl.insert(obj("k2", "t", "v1")).unwrap();
@@ -459,15 +464,18 @@ fn sync_single_writer_multi_reader_and_defer() {
   thread::yield_now();
   assert!(!w2_acquired.load(Ordering::SeqCst));
 
-  // Verify sync::Txn::defer runs in LIFO order after publish and unlock, and accepts Send
-  // (non-Sync) captures like mpsc::Sender.
+  // Verify sync::Txn::defer runs in LIFO order after publish and unlock.
   let defer_log_ref = &defer_log;
   w1.defer(|| {
     assert_eq!(db.read().primary_tbl.get("k1").unwrap().note, "v1");
     defer_log_ref.lock().unwrap().push('c');
   });
   w1.defer(move || {
-    defer_ch_tx.send("sent-after-commit").unwrap();
+    defer_ch_tx
+      .lock()
+      .unwrap()
+      .send("sent-after-commit")
+      .unwrap();
     defer_log_ref.lock().unwrap().push('b');
   });
   w1.defer(|| defer_log_ref.lock().unwrap().push('a'));
@@ -518,6 +526,13 @@ fn defer_runs_remaining_callbacks_on_panic() {
   {
     use std::sync::Mutex;
 
+    struct DropPanics;
+    impl Drop for DropPanics {
+      fn drop(&mut self) {
+        panic!("suppressed-payload-drop-boom");
+      }
+    }
+
     let sdb = radex::sync::Radex::<MultiTableSchema>::default();
     let slog = Mutex::new(String::new());
     let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -526,7 +541,7 @@ fn defer_runs_remaining_callbacks_on_panic() {
       tx.defer(|| slog.lock().unwrap().push('c'));
       tx.defer(|| {
         slog.lock().unwrap().push('b');
-        panic!("second-boom");
+        std::panic::panic_any(DropPanics);
       });
       tx.defer(|| {
         slog.lock().unwrap().push('a');

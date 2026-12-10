@@ -412,11 +412,12 @@ fn unsync_bucket_three_tier_lifecycle_and_structural_sharing() {
   assert_eq!(b.first(), Some(&0));
   assert_eq!(b.last(), Some(&0));
 
-  for i in 1..150u64 {
+  for i in 1..260u64 {
     b = b.insert::<SelfId, _>(&i, i);
   }
   assert_eq!(b.tier(), BucketTier::Tree);
-  assert_eq!(b.len(), 150);
+  assert!(b.tree_height().unwrap() >= 2);
+  assert_eq!(b.len(), 260);
   b.assert_invariants::<SelfId>();
 
   // Absent remove does not copy root.
@@ -428,13 +429,13 @@ fn unsync_bucket_three_tier_lifecycle_and_structural_sharing() {
   let b = b.insert::<SelfId, _>(&500u64, 500);
   assert!(!b.shares_root_with(&snap));
   assert!(b.shared_root_child_count(&snap) >= 1);
-  assert_eq!(snap.len(), 150);
-  assert_eq!(b.len(), 151);
+  assert_eq!(snap.len(), 260);
+  assert_eq!(b.len(), 261);
 
   // Reverse iteration and demotion back to Small -> Single -> None.
-  assert_eq!(b.iter().rev().next(), Some(&500));
+  assert_eq!(b.iter().next_back(), Some(&500));
   let mut b = b.remove::<SelfId, _>(&500u64).unwrap();
-  for i in (TREE_DEMOTE_THRESHOLD as u64)..150u64 {
+  for i in (TREE_DEMOTE_THRESHOLD as u64)..260u64 {
     b = b.remove::<SelfId, _>(&i).unwrap();
   }
   assert_eq!(b.tier(), BucketTier::Small);
@@ -446,4 +447,27 @@ fn unsync_bucket_three_tier_lifecycle_and_structural_sharing() {
   }
   assert_eq!(b.tier(), BucketTier::Single);
   assert!(b.remove::<SelfId, _>(&0u64).is_none());
+}
+
+#[test]
+fn bucket_and_iter_are_covariant_in_row() {
+  fn shorten_sync<'a>(b: Bucket<&'static str>) -> Bucket<&'a str> {
+    b
+  }
+  fn shorten_unsync<'a>(b: crate::unsync::Bucket<&'static str>) -> crate::unsync::Bucket<&'a str> {
+    b
+  }
+  fn shorten_sync_iter<'i, 'a>(it: BucketIter<'i, &'static str>) -> BucketIter<'i, &'a str> {
+    it
+  }
+  fn shorten_unsync_iter<'i, 'a>(
+    it: crate::unsync::BucketIter<'i, &'static str>,
+  ) -> crate::unsync::BucketIter<'i, &'a str> {
+    it
+  }
+
+  let sb = shorten_sync(Bucket::single("ok"));
+  assert_eq!(shorten_sync_iter(sb.iter()).next(), Some(&"ok"));
+  let ub = shorten_unsync(crate::unsync::Bucket::single("ok"));
+  assert_eq!(shorten_unsync_iter(ub.iter()).next(), Some(&"ok"));
 }

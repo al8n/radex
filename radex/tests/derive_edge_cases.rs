@@ -374,6 +374,7 @@ fn derive_hygiene_under_shadowed_names() {
     trait SchemaTable {}
     trait TableIndex {}
     trait PrimaryKey {}
+    trait RadixKey {}
     trait CheapClone {}
     struct Error;
 
@@ -495,8 +496,8 @@ fn derive_table_index_propagates_supports_clean_validation() {
     custom: CountingCustomIdx,
   }
 
-  assert!(<AllBuiltinIdx as TableIndex<Row, RowId>>::SUPPORTS_CLEAN_VALIDATION);
-  assert!(!<MixedCustomIdx as TableIndex<Row, RowId>>::SUPPORTS_CLEAN_VALIDATION);
+  const { assert!(<AllBuiltinIdx as TableIndex<Row, RowId>>::SUPPORTS_CLEAN_VALIDATION) };
+  const { assert!(!<MixedCustomIdx as TableIndex<Row, RowId>>::SUPPORTS_CLEAN_VALIDATION) };
 
   let begins = Rc::new(Cell::new(0));
   let seen = Rc::new(Cell::new(0));
@@ -533,4 +534,104 @@ fn derive_table_index_propagates_supports_clean_validation() {
   let committed = tx.commit();
   assert_eq!(seen.get(), 1);
   assert_eq!(committed.indexes().code.get("ok").unwrap().id, 2);
+}
+
+#[test]
+fn derive_works_under_forbid_deprecated_and_forwards_owned_pk_bulk_delete() {
+  #[forbid(deprecated)]
+  mod forbid_deprecated_check {
+    use super::{Row, RowCode, RowGroup, RowId};
+    use radex::{Schema, SecondaryIndex, Table, TableIndex, UniqueIndex};
+
+    #[derive(Clone, Default, TableIndex)]
+    #[radex(row = Row, pk = RowId)]
+    pub struct CleanIdx {
+      pub code: UniqueIndex<Row, RowCode>,
+      pub group: SecondaryIndex<Row, RowGroup>,
+    }
+
+    #[derive(Clone, Default, Schema)]
+    pub struct CleanSchema {
+      pub rows: Table<Row, RowId, CleanIdx>,
+    }
+  }
+
+  let db = unsync::Radex::<forbid_deprecated_check::CleanSchema>::default();
+  {
+    let mut tx = db.write();
+    tx.rows
+      .insert(Row {
+        id: 1,
+        code: "c1",
+        group: "g1",
+      })
+      .unwrap();
+    tx.commit();
+  }
+  assert_eq!(db.snapshot().rows.indexes().code.get("c1").unwrap().id, 1);
+
+  // Verify derived TableIndex forwards remove_owned / apply_*_owned for RefMut PK extractors.
+  use core::{
+    cell::{RefCell, RefMut},
+    ops::Deref,
+  };
+
+  #[derive(Debug)]
+  struct GuardRow {
+    id: RefCell<u64>,
+    group: RefCell<&'static str>,
+  }
+  type GuardRowRc = Rc<GuardRow>;
+
+  struct GuardU64<'a>(RefMut<'a, u64>);
+  impl Deref for GuardU64<'_> {
+    type Target = u64;
+    fn deref(&self) -> &u64 {
+      &self.0
+    }
+  }
+  struct GuardStr<'a>(RefMut<'a, &'static str>);
+  impl Deref for GuardStr<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+      &self.0
+    }
+  }
+
+  struct GuardPk;
+  impl PrimaryKey<GuardRowRc> for GuardPk {
+    type Key = u64;
+    type Ref<'a> = GuardU64<'a>;
+    fn extract(row: &GuardRowRc) -> Self::Ref<'_> {
+      GuardU64(row.id.borrow_mut())
+    }
+  }
+  struct GuardGroup;
+  impl KeyExtractor<GuardRowRc> for GuardGroup {
+    const NAME: &'static str = "guard.group";
+    type Key = str;
+    type Ref<'a> = GuardStr<'a>;
+    fn extract(row: &GuardRowRc) -> Option<Self::Ref<'_>> {
+      Some(GuardStr(row.group.borrow_mut()))
+    }
+  }
+
+  #[derive(Clone, Default, TableIndex)]
+  #[radex(row = GuardRowRc, pk = GuardPk)]
+  struct DerivedGuardIdx {
+    group: SecondaryIndex<GuardRowRc, GuardGroup>,
+  }
+
+  let tbl = Table::<GuardRowRc, GuardPk, DerivedGuardIdx>::new();
+  let mut tx = tbl.txn();
+  let r1 = Rc::new(GuardRow {
+    id: RefCell::new(1),
+    group: RefCell::new("g"),
+  });
+  tx.insert(Rc::clone(&r1)).unwrap();
+  tx.insert(Rc::clone(&r1)).unwrap();
+  assert_eq!(tx.clear(), 1);
+  let snap = tx.commit();
+  assert!(snap.is_empty());
+  assert!(snap.indexes().group.is_empty());
 }

@@ -3,37 +3,37 @@ use std::{vec, vec::Vec};
 
 use cheap_clone::CheapClone;
 
-use super::PtrKind;
+use super::SharedPtr;
 use crate::{PrimaryKey, QueryKey, key::cmp_radix_keys};
 
 /// Minimum degree of the internal COW B-tree.
 ///
 /// Non-root nodes hold between `BTREE_MIN_KEYS` (7) and `BTREE_MAX_KEYS` (15) rows;
 /// internal nodes hold `rows.len() + 1` children (8..=16).
-pub(super) const BTREE_B: usize = 8;
-pub(super) const BTREE_MIN_KEYS: usize = BTREE_B - 1;
-pub(super) const BTREE_MAX_KEYS: usize = 2 * BTREE_B - 1;
+const BTREE_B: usize = 8;
+const BTREE_MIN_KEYS: usize = BTREE_B - 1;
+const BTREE_MAX_KEYS: usize = 2 * BTREE_B - 1;
 
-pub(super) struct BTreeNode<P: PtrKind, Row> {
+pub(super) struct BTreeNode<Row> {
   rows: Vec<Row>,
-  children: Vec<P::Ptr<Self>>,
+  children: Vec<SharedPtr<Self>>,
 }
 
-impl<P: PtrKind, Row: CheapClone> Clone for BTreeNode<P, Row> {
+impl<Row: CheapClone> Clone for BTreeNode<Row> {
   fn clone(&self) -> Self {
     Self {
       rows: self.rows.iter().map(CheapClone::cheap_clone).collect(),
-      children: self.children.iter().map(P::clone_ptr).collect(),
+      children: self.children.iter().map(SharedPtr::clone).collect(),
     }
   }
 }
 
-enum InsertOutcome<P: PtrKind, Row> {
+enum InsertOutcome<Row> {
   Replaced,
   Inserted,
   Split {
     median: Row,
-    right: P::Ptr<BTreeNode<P, Row>>,
+    right: SharedPtr<BTreeNode<Row>>,
   },
 }
 
@@ -41,22 +41,22 @@ enum InsertOutcome<P: PtrKind, Row> {
 ///
 /// Used as Tier 3 of [`BucketCore`](super::BucketCore) so low-cardinality secondary and multi
 /// indexes maintain `O(log N)` structural-sharing COW writes even under long-lived snapshots.
-pub(super) struct BTree<P: PtrKind, Row> {
-  root: P::Ptr<BTreeNode<P, Row>>,
+pub(super) struct BTree<Row> {
+  root: SharedPtr<BTreeNode<Row>>,
   len: usize,
 }
 
-impl<P: PtrKind, Row> Clone for BTree<P, Row> {
+impl<Row> Clone for BTree<Row> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
-      root: P::clone_ptr(&self.root),
+      root: SharedPtr::clone(&self.root),
       len: self.len,
     }
   }
 }
 
-impl<P: PtrKind, Row> BTree<P, Row> {
+impl<Row> BTree<Row> {
   #[inline]
   pub(super) const fn len(&self) -> usize {
     self.len
@@ -69,7 +69,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
     debug_assert!(total_len > 0);
     if total_len <= BTREE_MAX_KEYS {
       return Self {
-        root: P::new(BTreeNode {
+        root: SharedPtr::new(BTreeNode {
           rows,
           children: Vec::new(),
         }),
@@ -77,13 +77,13 @@ impl<P: PtrKind, Row> BTree<P, Row> {
       };
     }
 
-    let (mut separators, mut children) = build_leaf_level::<P, Row>(rows);
+    let (mut separators, mut children) = build_leaf_level::<Row>(rows);
     while separators.len() > BTREE_MAX_KEYS {
-      (separators, children) = build_internal_level::<P, Row>(separators, children);
+      (separators, children) = build_internal_level::<Row>(separators, children);
     }
 
     Self {
-      root: P::new(BTreeNode {
+      root: SharedPtr::new(BTreeNode {
         rows: separators,
         children,
       }),
@@ -102,11 +102,11 @@ impl<P: PtrKind, Row> BTree<P, Row> {
     out
   }
 
-  fn drain_node(node_ptr: P::Ptr<BTreeNode<P, Row>>, out: &mut Vec<Row>)
+  fn drain_node(node_ptr: SharedPtr<BTreeNode<Row>>, out: &mut Vec<Row>)
   where
     Row: CheapClone,
   {
-    match P::try_unwrap(node_ptr) {
+    match SharedPtr::try_unwrap(node_ptr) {
       Ok(node) => {
         if node.children.is_empty() {
           out.extend(node.rows);
@@ -127,7 +127,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
     }
   }
 
-  fn collect_node_ref(node: &BTreeNode<P, Row>, out: &mut Vec<Row>)
+  fn collect_node_ref(node: &BTreeNode<Row>, out: &mut Vec<Row>)
   where
     Row: CheapClone,
   {
@@ -146,7 +146,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
 
   #[inline]
   pub(super) fn first(&self) -> Option<&Row> {
-    let mut node: &BTreeNode<P, Row> = &self.root;
+    let mut node: &BTreeNode<Row> = &self.root;
     while let Some(child) = node.children.first() {
       node = child;
     }
@@ -155,7 +155,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
 
   #[inline]
   pub(super) fn last(&self) -> Option<&Row> {
-    let mut node: &BTreeNode<P, Row> = &self.root;
+    let mut node: &BTreeNode<Row> = &self.root;
     while let Some(child) = node.children.last() {
       node = child;
     }
@@ -167,7 +167,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
     Pk: PrimaryKey<Row>,
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    let mut node: &BTreeNode<P, Row> = &self.root;
+    let mut node: &BTreeNode<Row> = &self.root;
     loop {
       match node.rows.binary_search_by(|r| {
         let r_pk = Pk::extract(r);
@@ -197,7 +197,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
         self
       }
       InsertOutcome::Split { median, right } => Self {
-        root: P::new(BTreeNode {
+        root: SharedPtr::new(BTreeNode {
           rows: vec![median],
           children: vec![self.root, right],
         }),
@@ -207,16 +207,16 @@ impl<P: PtrKind, Row> BTree<P, Row> {
   }
 
   fn insert_rec<Pk, Q>(
-    node_ptr: &mut P::Ptr<BTreeNode<P, Row>>,
+    node_ptr: &mut SharedPtr<BTreeNode<Row>>,
     pk: &Q,
     row: Row,
-  ) -> InsertOutcome<P, Row>
+  ) -> InsertOutcome<Row>
   where
     Pk: PrimaryKey<Row>,
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    let node = P::make_mut(node_ptr);
+    let node = SharedPtr::make_mut(node_ptr);
     match node.rows.binary_search_by(|r| {
       let r_pk = Pk::extract(r);
       cmp_radix_keys(&*r_pk, pk)
@@ -235,7 +235,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
           let median = node.rows.pop().expect("split node has left half");
           return InsertOutcome::Split {
             median,
-            right: P::new(BTreeNode {
+            right: SharedPtr::new(BTreeNode {
               rows: right_rows,
               children: Vec::new(),
             }),
@@ -256,7 +256,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
             let right_children = node.children.split_off(BTREE_B);
             InsertOutcome::Split {
               median: promoted,
-              right: P::new(BTreeNode {
+              right: SharedPtr::new(BTreeNode {
                 rows: right_rows,
                 children: right_children,
               }),
@@ -284,22 +284,22 @@ impl<P: PtrKind, Row> BTree<P, Row> {
         return None;
       }
       if self.root.rows.is_empty() && !self.root.children.is_empty() {
-        self.root = match P::try_unwrap(self.root) {
+        self.root = match SharedPtr::try_unwrap(self.root) {
           Ok(mut root) => root.children.pop().expect("collapsed root has one child"),
-          Err(shared) => P::clone_ptr(&shared.children[0]),
+          Err(shared) => SharedPtr::clone(&shared.children[0]),
         };
       }
     }
     Some(self)
   }
 
-  fn remove_rec<Pk, Q>(node_ptr: &mut P::Ptr<BTreeNode<P, Row>>, pk: &Q) -> bool
+  fn remove_rec<Pk, Q>(node_ptr: &mut SharedPtr<BTreeNode<Row>>, pk: &Q) -> bool
   where
     Pk: PrimaryKey<Row>,
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    let node = P::make_mut(node_ptr);
+    let node = SharedPtr::make_mut(node_ptr);
     match node.rows.binary_search_by(|r| {
       let r_pk = Pk::extract(r);
       cmp_radix_keys(&*r_pk, pk)
@@ -329,11 +329,11 @@ impl<P: PtrKind, Row> BTree<P, Row> {
     }
   }
 
-  fn remove_max(node_ptr: &mut P::Ptr<BTreeNode<P, Row>>) -> Row
+  fn remove_max(node_ptr: &mut SharedPtr<BTreeNode<Row>>) -> Row
   where
     Row: CheapClone,
   {
-    let node = P::make_mut(node_ptr);
+    let node = SharedPtr::make_mut(node_ptr);
     if node.children.is_empty() {
       return node.rows.pop().expect("non-empty leaf");
     }
@@ -347,20 +347,20 @@ impl<P: PtrKind, Row> BTree<P, Row> {
 
   /// Repairs an underfull child (`rows.len() == BTREE_MIN_KEYS - 1`) by borrowing from an
   /// immediate sibling with surplus rows, or merging two adjacent siblings with their separator.
-  fn rebalance_child(parent: &mut BTreeNode<P, Row>, child_idx: usize)
+  fn rebalance_child(parent: &mut BTreeNode<Row>, child_idx: usize)
   where
     Row: CheapClone,
   {
     // Case 1: borrow from left sibling.
     if child_idx > 0 && parent.children[child_idx - 1].rows.len() > BTREE_MIN_KEYS {
       let (borrowed_row, borrowed_child) = {
-        let left = P::make_mut(&mut parent.children[child_idx - 1]);
+        let left = SharedPtr::make_mut(&mut parent.children[child_idx - 1]);
         let row = left.rows.pop().expect("left sibling has surplus rows");
         let child = left.children.pop();
         (row, child)
       };
       let sep = mem::replace(&mut parent.rows[child_idx - 1], borrowed_row);
-      let child = P::make_mut(&mut parent.children[child_idx]);
+      let child = SharedPtr::make_mut(&mut parent.children[child_idx]);
       child.rows.insert(0, sep);
       if let Some(c) = borrowed_child {
         child.children.insert(0, c);
@@ -373,7 +373,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
       && parent.children[child_idx + 1].rows.len() > BTREE_MIN_KEYS
     {
       let (borrowed_row, borrowed_child) = {
-        let right = P::make_mut(&mut parent.children[child_idx + 1]);
+        let right = SharedPtr::make_mut(&mut parent.children[child_idx + 1]);
         let row = right.rows.remove(0);
         let child = if right.children.is_empty() {
           None
@@ -383,7 +383,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
         (row, child)
       };
       let sep = mem::replace(&mut parent.rows[child_idx], borrowed_row);
-      let child = P::make_mut(&mut parent.children[child_idx]);
+      let child = SharedPtr::make_mut(&mut parent.children[child_idx]);
       child.rows.push(sep);
       if let Some(c) = borrowed_child {
         child.children.push(c);
@@ -399,9 +399,9 @@ impl<P: PtrKind, Row> BTree<P, Row> {
     };
     let sep = parent.rows.remove(left_idx);
     let right_ptr = parent.children.remove(right_idx);
-    let left = P::make_mut(&mut parent.children[left_idx]);
+    let left = SharedPtr::make_mut(&mut parent.children[left_idx]);
     left.rows.push(sep);
-    match P::try_unwrap(right_ptr) {
+    match SharedPtr::try_unwrap(right_ptr) {
       Ok(right) => {
         left.rows.extend(right.rows);
         left.children.extend(right.children);
@@ -412,13 +412,13 @@ impl<P: PtrKind, Row> BTree<P, Row> {
           .extend(shared.rows.iter().map(CheapClone::cheap_clone));
         left
           .children
-          .extend(shared.children.iter().map(P::clone_ptr));
+          .extend(shared.children.iter().map(SharedPtr::clone));
       }
     }
   }
 
   #[inline]
-  pub(super) fn iter(&self) -> TreeIter<'_, P, Row> {
+  pub(super) fn iter(&self) -> TreeIter<'_, Row> {
     TreeIter {
       root: &self.root,
       remaining: self.len,
@@ -440,9 +440,9 @@ fn choose_chunk_count(n: usize) -> usize {
   (m / (BTREE_MIN_KEYS + 4)).clamp(min_k, max_k)
 }
 
-type LevelOutput<P, Row> = (Vec<Row>, Vec<<P as PtrKind>::Ptr<BTreeNode<P, Row>>>);
+type LevelOutput<Row> = (Vec<Row>, Vec<SharedPtr<BTreeNode<Row>>>);
 
-fn build_leaf_level<P: PtrKind, Row>(rows: Vec<Row>) -> LevelOutput<P, Row> {
+fn build_leaf_level<Row>(rows: Vec<Row>) -> LevelOutput<Row> {
   let n = rows.len();
   let k = choose_chunk_count(n);
   let leaf_total = n - (k - 1);
@@ -457,7 +457,7 @@ fn build_leaf_level<P: PtrKind, Row>(rows: Vec<Row>) -> LevelOutput<P, Row> {
     let sz = base + usize::from(i < rem);
     let mut leaf_rows = Vec::with_capacity(sz);
     leaf_rows.extend(iter.by_ref().take(sz));
-    nodes.push(P::new(BTreeNode {
+    nodes.push(SharedPtr::new(BTreeNode {
       rows: leaf_rows,
       children: Vec::new(),
     }));
@@ -469,10 +469,10 @@ fn build_leaf_level<P: PtrKind, Row>(rows: Vec<Row>) -> LevelOutput<P, Row> {
   (separators, nodes)
 }
 
-fn build_internal_level<P: PtrKind, Row>(
+fn build_internal_level<Row>(
   rows: Vec<Row>,
-  children: Vec<P::Ptr<BTreeNode<P, Row>>>,
-) -> LevelOutput<P, Row> {
+  children: Vec<SharedPtr<BTreeNode<Row>>>,
+) -> LevelOutput<Row> {
   let n = rows.len();
   debug_assert_eq!(children.len(), n + 1);
   let k = choose_chunk_count(n);
@@ -491,7 +491,7 @@ fn build_internal_level<P: PtrKind, Row>(
     node_rows.extend(row_iter.by_ref().take(sz));
     let mut node_children = Vec::with_capacity(sz + 1);
     node_children.extend(child_iter.by_ref().take(sz + 1));
-    next_nodes.push(P::new(BTreeNode {
+    next_nodes.push(SharedPtr::new(BTreeNode {
       rows: node_rows,
       children: node_children,
     }));
@@ -504,20 +504,17 @@ fn build_internal_level<P: PtrKind, Row>(
   (next_separators, next_nodes)
 }
 
-pub(super) struct TreeIter<'a, P: PtrKind, Row> {
-  root: &'a BTreeNode<P, Row>,
+pub(super) struct TreeIter<'a, Row> {
+  root: &'a BTreeNode<Row>,
   remaining: usize,
-  front: Vec<(&'a BTreeNode<P, Row>, usize)>,
+  front: Vec<(&'a BTreeNode<Row>, usize)>,
   front_init: bool,
-  back: Vec<(&'a BTreeNode<P, Row>, usize)>,
+  back: Vec<(&'a BTreeNode<Row>, usize)>,
   back_init: bool,
 }
 
-impl<'a, P: PtrKind, Row> TreeIter<'a, P, Row> {
-  fn push_left_edge(
-    stack: &mut Vec<(&'a BTreeNode<P, Row>, usize)>,
-    mut node: &'a BTreeNode<P, Row>,
-  ) {
+impl<'a, Row> TreeIter<'a, Row> {
+  fn push_left_edge(stack: &mut Vec<(&'a BTreeNode<Row>, usize)>, mut node: &'a BTreeNode<Row>) {
     loop {
       stack.push((node, 0));
       match node.children.first() {
@@ -527,10 +524,7 @@ impl<'a, P: PtrKind, Row> TreeIter<'a, P, Row> {
     }
   }
 
-  fn push_right_edge(
-    stack: &mut Vec<(&'a BTreeNode<P, Row>, usize)>,
-    mut node: &'a BTreeNode<P, Row>,
-  ) {
+  fn push_right_edge(stack: &mut Vec<(&'a BTreeNode<Row>, usize)>, mut node: &'a BTreeNode<Row>) {
     loop {
       stack.push((node, node.rows.len()));
       match node.children.last() {
@@ -541,7 +535,7 @@ impl<'a, P: PtrKind, Row> TreeIter<'a, P, Row> {
   }
 }
 
-impl<'a, P: PtrKind, Row> Iterator for TreeIter<'a, P, Row> {
+impl<'a, Row> Iterator for TreeIter<'a, Row> {
   type Item = &'a Row;
 
   fn next(&mut self) -> Option<Self::Item> {
@@ -580,7 +574,7 @@ impl<'a, P: PtrKind, Row> Iterator for TreeIter<'a, P, Row> {
   }
 }
 
-impl<P: PtrKind, Row> DoubleEndedIterator for TreeIter<'_, P, Row> {
+impl<Row> DoubleEndedIterator for TreeIter<'_, Row> {
   fn next_back(&mut self) -> Option<Self::Item> {
     if self.remaining == 0 {
       return None;
@@ -611,22 +605,22 @@ impl<P: PtrKind, Row> DoubleEndedIterator for TreeIter<'_, P, Row> {
   }
 }
 
-impl<P: PtrKind, Row> ExactSizeIterator for TreeIter<'_, P, Row> {}
-impl<P: PtrKind, Row> FusedIterator for TreeIter<'_, P, Row> {}
+impl<Row> ExactSizeIterator for TreeIter<'_, Row> {}
+impl<Row> FusedIterator for TreeIter<'_, Row> {}
 
 #[cfg(test)]
-impl<P: PtrKind, Row> BTree<P, Row> {
-  pub(super) fn root_ptr(&self) -> &P::Ptr<BTreeNode<P, Row>> {
+impl<Row> BTree<Row> {
+  pub(super) fn root_ptr(&self) -> &SharedPtr<BTreeNode<Row>> {
     &self.root
   }
 
-  pub(super) fn root_children(&self) -> &[P::Ptr<BTreeNode<P, Row>>] {
+  pub(super) fn root_children(&self) -> &[SharedPtr<BTreeNode<Row>>] {
     &self.root.children
   }
 
   pub(super) fn height(&self) -> usize {
     let mut h = 1;
-    let mut node: &BTreeNode<P, Row> = &self.root;
+    let mut node: &BTreeNode<Row> = &self.root;
     while let Some(child) = node.children.first() {
       h += 1;
       node = child;
@@ -638,8 +632,8 @@ impl<P: PtrKind, Row> BTree<P, Row> {
   where
     Pk: PrimaryKey<Row>,
   {
-    fn check<P: PtrKind, Row, Pk: PrimaryKey<Row>>(
-      node: &BTreeNode<P, Row>,
+    fn check<Row, Pk: PrimaryKey<Row>>(
+      node: &BTreeNode<Row>,
       is_root: bool,
       depth: usize,
       leaf_depth: &mut Option<usize>,
@@ -682,9 +676,9 @@ impl<P: PtrKind, Row> BTree<P, Row> {
           "internal node must have rows.len() + 1 children"
         );
         for (idx, child) in node.children.iter().enumerate() {
-          check::<P, Row, Pk>(child, false, depth + 1, leaf_depth, count);
+          check::<Row, Pk>(child, false, depth + 1, leaf_depth, count);
           if idx < node.rows.len() {
-            let mut right_most: &BTreeNode<P, Row> = child;
+            let mut right_most: &BTreeNode<Row> = child;
             while let Some(c) = right_most.children.last() {
               right_most = c;
             }
@@ -697,7 +691,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
             );
           }
           if idx > 0 {
-            let mut left_most: &BTreeNode<P, Row> = child;
+            let mut left_most: &BTreeNode<Row> = child;
             while let Some(c) = left_most.children.first() {
               left_most = c;
             }
@@ -715,7 +709,7 @@ impl<P: PtrKind, Row> BTree<P, Row> {
 
     let mut leaf_depth = None;
     let mut count = 0;
-    check::<P, Row, Pk>(&self.root, true, 0, &mut leaf_depth, &mut count);
+    check::<Row, Pk>(&self.root, true, 0, &mut leaf_depth, &mut count);
     assert_eq!(count, self.len, "cached len must match node count");
   }
 }

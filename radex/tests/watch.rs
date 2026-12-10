@@ -423,11 +423,22 @@ fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
 
 #[test]
 fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
+  use alloc::sync::Weak;
   use core::cell::RefCell;
 
-  #[derive(Clone, Default)]
+  #[derive(Clone)]
   struct PanickingNotifySchema {
     entries: Table<EntryRow, EntryId>,
+    generation: Arc<()>,
+  }
+
+  impl Default for PanickingNotifySchema {
+    fn default() -> Self {
+      Self {
+        entries: Table::new(),
+        generation: Arc::new(()),
+      }
+    }
   }
 
   struct PanickingNotifyTxn {
@@ -446,6 +457,7 @@ fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
     fn commit(txn: Self::Txn) -> Self {
       Self {
         entries: Table::commit_table(txn.entries),
+        generation: Arc::new(()),
       }
     }
 
@@ -455,12 +467,17 @@ fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
   }
 
   let db = unsync::Radex::<PanickingNotifySchema>::default();
+  let old_gen: Weak<()> = Arc::downgrade(&db.snapshot().generation);
   let log = RefCell::new(String::new());
   let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let mut tx = db.write();
     tx.entries.insert(entry("e1", "c1", "g1", &[])).unwrap();
     tx.defer(|| {
       assert_eq!(db.snapshot().entries.len(), 1);
+      assert!(
+        old_gen.upgrade().is_none(),
+        "old snapshot must be dropped before deferred callbacks run"
+      );
       log.borrow_mut().push('b');
     });
     tx.defer(|| log.borrow_mut().push('a'));
@@ -476,12 +493,17 @@ fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
     use std::sync::Mutex;
 
     let sdb = radex::sync::Radex::<PanickingNotifySchema>::default();
+    let sold_gen: Weak<()> = Arc::downgrade(&sdb.read().generation);
     let slog = Mutex::new(String::new());
     let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let mut tx = sdb.write();
       tx.entries.insert(entry("e1", "c1", "g1", &[])).unwrap();
       tx.defer(|| {
         assert_eq!(sdb.read().entries.len(), 1);
+        assert!(
+          sold_gen.upgrade().is_none(),
+          "old sync snapshot must be dropped before deferred callbacks run"
+        );
         slog.lock().unwrap().push('b');
       });
       tx.defer(|| {

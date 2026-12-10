@@ -138,6 +138,81 @@ fn cfg_attrs(attrs: &[Attribute]) -> Vec<&Attribute> {
     .collect()
 }
 
+fn list_mentions_deprecated(list: &syn::MetaList) -> bool {
+  let mut found = false;
+  let _ = list.parse_nested_meta(|nested| {
+    if nested.path.is_ident("deprecated") {
+      found = true;
+    }
+    if nested.input.peek(Token![=]) {
+      let _ = nested.value()?.parse::<syn::Expr>();
+    } else if nested.input.peek(syn::token::Paren) {
+      let _content;
+      syn::parenthesized!(_content in nested.input);
+      let _ = _content.parse::<proc_macro2::TokenStream>();
+    }
+    Ok(())
+  });
+  found
+}
+
+fn collect_deprecated_allows(
+  attrs: &[Attribute],
+  always: &mut bool,
+  cfg_preds: &mut Vec<syn::Meta>,
+) {
+  for attr in attrs {
+    if attr.path().is_ident("deprecated") {
+      *always = true;
+      continue;
+    }
+    if (attr.path().is_ident("allow") || attr.path().is_ident("expect"))
+      && let syn::Meta::List(list) = &attr.meta
+      && list_mentions_deprecated(list)
+    {
+      *always = true;
+      continue;
+    }
+    if attr.path().is_ident("cfg_attr")
+      && let syn::Meta::List(list) = &attr.meta
+    {
+      let parsed = list.parse_args_with(|input: ParseStream<'_>| {
+        let pred: syn::Meta = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let metas: Punctuated<syn::Meta, Token![,]> = Punctuated::parse_terminated(input)?;
+        Ok((pred, metas))
+      });
+      if let Ok((pred, metas)) = parsed {
+        let mentions = metas.iter().any(|m| {
+          m.path().is_ident("deprecated")
+            || ((m.path().is_ident("allow") || m.path().is_ident("expect"))
+              && matches!(m, syn::Meta::List(inner) if list_mentions_deprecated(inner)))
+        });
+        if mentions {
+          cfg_preds.push(pred);
+        }
+      }
+    }
+  }
+}
+
+fn allow_deprecated_attr<'a>(
+  input_attrs: &[Attribute],
+  fields: impl IntoIterator<Item = &'a Field>,
+) -> proc_macro2::TokenStream {
+  let mut always = false;
+  let mut cfg_preds = Vec::new();
+  collect_deprecated_allows(input_attrs, &mut always, &mut cfg_preds);
+  for f in fields {
+    collect_deprecated_allows(&f.attrs, &mut always, &mut cfg_preds);
+  }
+  if always {
+    quote!(#[allow(deprecated)])
+  } else {
+    quote!(#(#[cfg_attr(#cfg_preds, allow(deprecated))])*)
+  }
+}
+
 /// Derives `radex::Schema` (and `radex::SchemaTable` for composable nested schemas) and generates
 /// a companion transaction struct (defaulting to `<Name>Txn`) for a named struct of `radex::Table`
 /// or `radex::SchemaTable` fields.
@@ -299,13 +374,16 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   #[cfg(not(feature = "watch"))]
   let schema_table_watch_impl = quote! {};
 
+  let allow_deprecated = allow_deprecated_attr(&input.attrs, fields);
+
   Ok(quote! {
-    #[allow(missing_docs, deprecated)]
+    #[allow(missing_docs)]
+    #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
       #(#txn_fields,)*
     }
 
-    #[allow(deprecated)]
+    #allow_deprecated
     impl #impl_generics #priv_mod::Schema for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
@@ -327,7 +405,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       #watch_impl
     }
 
-    #[allow(deprecated)]
+    #allow_deprecated
     impl #impl_generics #priv_mod::SchemaTable for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
@@ -464,8 +542,11 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   let mut validate_insert_stmts = Vec::with_capacity(fields.len());
   let mut validate_update_stmts = Vec::with_capacity(fields.len());
   let mut apply_insert_stmts = Vec::with_capacity(fields.len());
+  let mut apply_insert_owned_stmts = Vec::with_capacity(fields.len());
   let mut apply_update_stmts = Vec::with_capacity(fields.len());
+  let mut apply_update_owned_stmts = Vec::with_capacity(fields.len());
   let mut remove_stmts = Vec::with_capacity(fields.len());
+  let mut remove_owned_stmts = Vec::with_capacity(fields.len());
   let mut commit_fields = Vec::with_capacity(fields.len());
   #[cfg(feature = "watch")]
   let mut notify_stmts = Vec::with_capacity(fields.len());
@@ -527,13 +608,25 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_insert(&mut txn.#fident, pk, row);
       });
+      apply_insert_owned_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_insert_owned(&mut txn.#fident, pk, row);
+      });
       apply_update_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_update(&mut txn.#fident, pk, old, new);
       });
+      apply_update_owned_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_update_owned(&mut txn.#fident, pk, old, new);
+      });
       remove_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::remove(&mut txn.#fident, pk, old);
+      });
+      remove_owned_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::remove_owned(&mut txn.#fident, pk, old);
       });
       commit_fields.push(quote! {
         #(#cfgs)*
@@ -581,13 +674,16 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
+  let allow_deprecated = allow_deprecated_attr(&input.attrs, fields);
+
   Ok(quote! {
-    #[allow(missing_docs, deprecated)]
+    #[allow(missing_docs)]
+    #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
       #(#txn_fields,)*
     }
 
-    #[allow(deprecated)]
+    #allow_deprecated
     impl #impl_generics #priv_mod::TableIndex<#row_ty, #pk_ty> for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
@@ -661,6 +757,19 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
+      fn apply_insert_owned(
+        txn: &mut Self::Txn,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
+        row: &#row_ty,
+      )
+      where
+        #row_ty: #priv_mod::CheapClone,
+      {
+        #(#apply_insert_owned_stmts)*
+      }
+
+      #[inline]
+      #[allow(unused_variables)]
       fn apply_update(
         txn: &mut Self::Txn,
         pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
@@ -675,6 +784,20 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
+      fn apply_update_owned(
+        txn: &mut Self::Txn,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
+        old: &#row_ty,
+        new: &#row_ty,
+      )
+      where
+        #row_ty: #priv_mod::CheapClone,
+      {
+        #(#apply_update_owned_stmts)*
+      }
+
+      #[inline]
+      #[allow(unused_variables)]
       fn remove(
         txn: &mut Self::Txn,
         pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
@@ -684,6 +807,19 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #row_ty: #priv_mod::CheapClone,
       {
         #(#remove_stmts)*
+      }
+
+      #[inline]
+      #[allow(unused_variables)]
+      fn remove_owned(
+        txn: &mut Self::Txn,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
+        old: &#row_ty,
+      )
+      where
+        #row_ty: #priv_mod::CheapClone,
+      {
+        #(#remove_owned_stmts)*
       }
 
       #[inline]
