@@ -89,8 +89,10 @@ impl<'a, S: Schema> Txn<'a, S> {
   /// Registers a callback to run in LIFO order strictly after this transaction commits and
   /// publishes its new snapshot.
   ///
-  /// If the transaction is aborted or dropped without committing, deferred callbacks are discarded
-  /// without running.
+  /// If a callback panics, remaining deferred callbacks still execute in LIFO order before
+  /// unwinding continues (with `std`, all panics are caught and the first panic is resumed;
+  /// on `no_std + alloc`, remaining callbacks drain via a drop guard). If the transaction is
+  /// aborted or dropped without committing, deferred callbacks are discarded without running.
   #[inline]
   pub fn defer(&mut self, f: impl FnOnce() + 'a) {
     self.deferred.push(Box::new(f));
@@ -113,7 +115,7 @@ impl<S: Schema + Clone> Txn<'_, S> {
       db,
       base,
       txn,
-      mut deferred,
+      deferred,
     } = self;
     let next = S::commit(txn);
     *db.state.borrow_mut() = next.clone();
@@ -121,9 +123,7 @@ impl<S: Schema + Clone> Txn<'_, S> {
     next.notify_changes_since(&base);
     #[cfg(not(feature = "watch"))]
     let _ = base;
-    while let Some(f) = deferred.pop() {
-      f();
-    }
+    crate::run_deferred_lifo(deferred, |f| f());
     next
   }
 }

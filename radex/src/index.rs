@@ -46,6 +46,7 @@ pub(crate) fn diff_multi_keys<Row, E>(
 {
   let mut old_iter = E::extract(old).peekable();
   if old_iter.peek().is_none() {
+    drop(old_iter);
     for nk in E::extract(new) {
       on_op(MultiKeyOp::Insert(&*nk));
     }
@@ -63,13 +64,16 @@ pub(crate) fn diff_multi_keys<Row, E>(
     .is_some_and(|u| u <= MULTI_DIFF_LINEAR_THRESHOLD);
 
   if old_small && new_small {
+    // Drop `new_probe` before scanning so two `E::extract(new)` iterators are never alive
+    // simultaneously (important for extractors borrowing interior-mutable per-row scratch state).
+    drop(new_probe);
     for ok in old_iter {
       let retained = E::extract(new).any(|nk| eq_radix_keys(&*ok, &*nk));
       if !retained {
         on_op(MultiKeyOp::Remove(&*ok));
       }
     }
-    for nk in new_probe {
+    for nk in E::extract(new) {
       on_op(MultiKeyOp::Insert(&*nk));
     }
     return;
@@ -186,15 +190,24 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   /// Per-transaction staged mutation state for this index or set of indexes.
   type Txn;
 
+  /// Whether [`validate_insert_clean`](Self::validate_insert_clean) and
+  /// [`validate_update_clean`](Self::validate_update_clean) validate directly against `&self`
+  /// without opening a write transaction.
+  ///
+  /// Defaults to `false` so custom implementations that capture per-transaction state inside
+  /// [`begin`](Self::begin) validate and apply against the exact same `Txn` instance. Built-in
+  /// indexes, tuples, and `#[derive(TableIndex)]` set this to `true` whenever every constituent
+  /// index supports direct snapshot validation.
+  const SUPPORTS_CLEAN_VALIDATION: bool = false;
+
   /// Opens a write transaction against this index set.
   fn begin(&self) -> Self::Txn;
 
   /// Phase 1 (read-only) on an immutable index snapshot: validates inserting a brand-new row
   /// without opening a write transaction.
   ///
-  /// The default implementation falls back to [`begin`](Self::begin) +
-  /// [`validate_insert`](Self::validate_insert); built-in indexes and `#[derive(TableIndex)]`
-  /// override this to validate directly against the snapshot with zero allocation.
+  /// Called by [`TableTxn::insert`](crate::TableTxn::insert) only when
+  /// [`SUPPORTS_CLEAN_VALIDATION`](Self::SUPPORTS_CLEAN_VALIDATION) is `true`.
   #[inline]
   fn validate_insert_clean(&self, pk: &Pk::Key, row: &Row) -> Result<(), Error> {
     let txn = self.begin();
@@ -204,9 +217,8 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   /// Phase 1 (read-only) on an immutable index snapshot: validates updating `old` to `new`
   /// without opening a write transaction.
   ///
-  /// The default implementation falls back to [`begin`](Self::begin) +
-  /// [`validate_update`](Self::validate_update); built-in indexes and `#[derive(TableIndex)]`
-  /// override this to validate directly against the snapshot with zero allocation.
+  /// Called by [`TableTxn::insert`](crate::TableTxn::insert) only when
+  /// [`SUPPORTS_CLEAN_VALIDATION`](Self::SUPPORTS_CLEAN_VALIDATION) is `true`.
   #[inline]
   fn validate_update_clean(&self, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
     let txn = self.begin();
@@ -246,6 +258,7 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
 
 impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   type Txn = ();
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
 
   #[inline]
   fn begin(&self) -> Self::Txn {}
@@ -303,6 +316,7 @@ macro_rules! impl_table_index_tuple {
   ($(($idx:tt, $T:ident)),+ $(,)?) => {
     impl<Row, Pk: PrimaryKey<Row>, $($T: TableIndex<Row, Pk>),+> TableIndex<Row, Pk> for ($($T,)+) {
       type Txn = ($($T::Txn,)+);
+      const SUPPORTS_CLEAN_VALIDATION: bool = true $(&& $T::SUPPORTS_CLEAN_VALIDATION)+;
 
       #[inline]
       fn begin(&self) -> Self::Txn {
@@ -448,13 +462,13 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   /// Returns the row with the smallest indexed key, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.trie.values().next()
+    self.trie.minimum().map(|(_, row)| row)
   }
 
   /// Returns the row with the largest indexed key, or `None` if empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.trie.values_rev().next()
+    self.trie.maximum().map(|(_, row)| row)
   }
 
   /// Iterates over every indexed row in ascending key order.
@@ -492,10 +506,8 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self
-      .trie
-      .walk_prefix_rev(prefix.as_query_key())
-      .map(|(_, row)| row)
+    let q = prefix.as_query_key();
+    self.trie.descendants_rev(q).chain(self.trie.get(q))
   }
 
   /// Iterates over all rows whose key is `>= lower`, in ascending key order.
@@ -633,6 +645,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
 
 impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for UniqueIndex<Row, E> {
   type Txn = UniqueIndexTxn<Row, E>;
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
@@ -845,13 +858,13 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.trie.values().next().and_then(Bucket::first)
+    self.trie.minimum().and_then(|(_, b)| b.first())
   }
 
   /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.trie.values_rev().next().and_then(Bucket::last)
+    self.trie.maximum().and_then(|(_, b)| b.last())
   }
 
   /// Returns the first row (lowest primary key) matching exact `key`.
@@ -939,10 +952,12 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
+    let q = prefix.as_query_key();
     self
       .trie
-      .walk_prefix_rev(prefix.as_query_key())
-      .flat_map(|(_, b)| b.iter().rev())
+      .descendants_rev(q)
+      .chain(self.trie.get(q))
+      .flat_map(|b| b.iter().rev())
   }
 
   /// Iterates over all rows whose key is `>= lower`, in ascending `(key, pk)` order.
@@ -1093,6 +1108,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   for SecondaryIndex<Row, E>
 {
   type Txn = SecondaryIndexTxn<Row, E>;
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
@@ -1241,13 +1257,13 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.trie.values().next().and_then(Bucket::first)
+    self.trie.minimum().and_then(|(_, b)| b.first())
   }
 
   /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.trie.values_rev().next().and_then(Bucket::last)
+    self.trie.maximum().and_then(|(_, b)| b.last())
   }
 
   /// Returns the first row (lowest primary key) indexed under exact `key`.
@@ -1335,10 +1351,12 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
+    let q = prefix.as_query_key();
     self
       .trie
-      .walk_prefix_rev(prefix.as_query_key())
-      .flat_map(|(_, b)| b.iter().rev())
+      .descendants_rev(q)
+      .chain(self.trie.get(q))
+      .flat_map(|b| b.iter().rev())
   }
 
   /// Iterates over all rows having a key `>= lower`, in ascending `(key, pk)` order.
@@ -1489,6 +1507,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   for MultiIndex<Row, E>
 {
   type Txn = MultiIndexTxn<Row, E>;
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
 
   #[inline]
   fn begin(&self) -> Self::Txn {

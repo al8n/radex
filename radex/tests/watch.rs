@@ -377,6 +377,51 @@ fn watch_armed_after_mutation_published_resolves_immediately() {
 }
 
 #[test]
+fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
+  #[derive(Clone, Default)]
+  struct MixedSchema {
+    entries: unsync::Table<EntryRow, EntryId, UniqueIndex<EntryRow, EntryCode>>,
+  }
+
+  struct MixedSchemaTxn {
+    entries: unsync::TableTxn<EntryRow, EntryId, UniqueIndex<EntryRow, EntryCode>>,
+  }
+
+  impl Schema for MixedSchema {
+    type Txn = MixedSchemaTxn;
+
+    fn begin(&self) -> Self::Txn {
+      MixedSchemaTxn {
+        entries: self.entries.begin_table(),
+      }
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      Self {
+        entries: unsync::Table::commit_table(txn.entries),
+      }
+    }
+
+    fn notify_changes_since(&self, old: &Self) {
+      self.entries.notify_table_changes_since(&old.entries);
+    }
+  }
+
+  let db = unsync::Radex::<MixedSchema>::default();
+  let snap0 = db.snapshot();
+  let w_code = snap0.entries.indexes().watch("c-1");
+  assert!(!watch_fired(snap0.entries.indexes().watch("c-1")));
+
+  {
+    let mut tx = db.write();
+    tx.entries.insert(entry("e-1", "c-1", "g1", &[])).unwrap();
+    tx.commit();
+  }
+
+  assert!(watch_fired(w_code));
+}
+
+#[test]
 fn watch_set_fan_in_sweep_and_collections() {
   // Mirrors go-memdb/watch_test.go TestWatch: sweep set sizes and firing slots.
   let db = unsync::Radex::<WatchSchema>::default();

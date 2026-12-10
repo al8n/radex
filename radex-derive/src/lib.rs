@@ -458,6 +458,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
   let mut txn_fields = Vec::with_capacity(fields.len());
   let mut begin_fields = Vec::with_capacity(fields.len());
+  let mut clean_support_flags = Vec::with_capacity(fields.len());
   let mut validate_insert_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_update_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_insert_stmts = Vec::with_capacity(fields.len());
@@ -501,6 +502,10 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       begin_fields.push(quote! {
         #(#cfgs)*
         #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::begin(&self.#fident)
+      });
+      clean_support_flags.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::SUPPORTS_CLEAN_VALIDATION
       });
       validate_insert_clean_stmts.push(quote! {
         #(#cfgs)*
@@ -556,6 +561,26 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   #[cfg(not(feature = "watch"))]
   let watch_impl = quote! {};
 
+  let supports_clean_validation_expr = if clean_support_flags.is_empty() {
+    quote!(true)
+  } else {
+    quote! {
+      {
+        let __radex_flags: &[#priv_mod::core::primitive::bool] = &[
+          #(#clean_support_flags,)*
+        ];
+        let mut __radex_i = 0;
+        while __radex_i < __radex_flags.len() {
+          if !__radex_flags[__radex_i] {
+            break;
+          }
+          __radex_i += 1;
+        }
+        __radex_i == __radex_flags.len()
+      }
+    }
+  };
+
   Ok(quote! {
     #[allow(missing_docs, deprecated)]
     #txn_vis struct #txn_ident #impl_generics #where_clause {
@@ -565,6 +590,8 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     #[allow(deprecated)]
     impl #impl_generics #priv_mod::TableIndex<#row_ty, #pk_ty> for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
+
+      const SUPPORTS_CLEAN_VALIDATION: #priv_mod::core::primitive::bool = #supports_clean_validation_expr;
 
       #[inline]
       fn begin(&self) -> Self::Txn {

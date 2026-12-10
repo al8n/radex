@@ -386,10 +386,17 @@ fn unsync_rc_tables_and_indexes_non_send_rows_end_to_end() {
 
 #[cfg(feature = "std")]
 #[test]
+fn sync_txn_preserves_conditional_sync() {
+  fn assert_sync<T: Sync>() {}
+  assert_sync::<radex::sync::Txn<'_, MultiTableSchema>>();
+}
+
+#[cfg(feature = "std")]
+#[test]
 fn sync_single_writer_multi_reader_and_defer() {
   use std::{
     sync::{
-      Barrier,
+      Barrier, Mutex,
       atomic::{AtomicBool, Ordering},
       mpsc,
     },
@@ -405,7 +412,8 @@ fn sync_single_writer_multi_reader_and_defer() {
 
   // Writer 1 holds the write lock while multiple concurrent readers read without blocking,
   // and Writer 2 blocks until Writer 1 commits.
-  let defer_log = RefCell::new(String::new());
+  let defer_log = Mutex::new(String::new());
+  let (defer_ch_tx, defer_ch_rx) = mpsc::channel();
   let mut w1 = db.write();
   w1.primary_tbl.insert(obj("k1", "t", "v1")).unwrap();
   w1.primary_tbl.insert(obj("k2", "t", "v1")).unwrap();
@@ -451,15 +459,20 @@ fn sync_single_writer_multi_reader_and_defer() {
   thread::yield_now();
   assert!(!w2_acquired.load(Ordering::SeqCst));
 
-  // Verify sync::Txn::defer runs in LIFO order after publish and unlock.
+  // Verify sync::Txn::defer runs in LIFO order after publish and unlock, and accepts Send
+  // (non-Sync) captures like mpsc::Sender.
   w1.defer(|| {
     assert_eq!(db.read().primary_tbl.get("k1").unwrap().note, "v1");
-    defer_log.borrow_mut().push('c');
+    defer_log.lock().unwrap().push('c');
   });
-  w1.defer(|| defer_log.borrow_mut().push('b'));
-  w1.defer(|| defer_log.borrow_mut().push('a'));
+  w1.defer(move || {
+    defer_ch_tx.send("sent-after-commit").unwrap();
+    defer_log.lock().unwrap().push('b');
+  });
+  w1.defer(|| defer_log.lock().unwrap().push('a'));
   w1.commit();
-  assert_eq!(*defer_log.borrow(), "abc");
+  assert_eq!(*defer_log.lock().unwrap(), "abc");
+  assert_eq!(defer_ch_rx.recv().unwrap(), "sent-after-commit");
 
   w2_done_rx.recv().unwrap();
   w2_handle.join().unwrap();
@@ -467,18 +480,64 @@ fn sync_single_writer_multi_reader_and_defer() {
   assert_eq!(db.snapshot().primary_tbl.len(), 3);
 
   // Sync abort & drop must NOT run deferred callbacks.
-  let ran = RefCell::new(false);
+  let ran = AtomicBool::new(false);
   {
     let mut tx = db.write();
-    tx.defer(|| *ran.borrow_mut() = true);
+    tx.defer(|| ran.store(true, Ordering::SeqCst));
     tx.abort();
   }
-  assert!(!*ran.borrow());
+  assert!(!ran.load(Ordering::SeqCst));
   {
     let mut tx = db.write();
-    tx.defer(|| *ran.borrow_mut() = true);
+    tx.defer(|| ran.store(true, Ordering::SeqCst));
   }
-  assert!(!*ran.borrow());
+  assert!(!ran.load(Ordering::SeqCst));
+}
+
+#[test]
+fn defer_runs_remaining_callbacks_on_panic() {
+  let db = unsync::Radex::<MultiTableSchema>::default();
+  let log = RefCell::new(String::new());
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = db.write();
+    tx.primary_tbl.insert(obj("p1", "t", "committed")).unwrap();
+    tx.defer(|| log.borrow_mut().push('c'));
+    tx.defer(|| {
+      log.borrow_mut().push('b');
+      panic!("defer-boom");
+    });
+    tx.defer(|| log.borrow_mut().push('a'));
+    tx.commit();
+  }));
+  assert!(res.is_err());
+  assert_eq!(*log.borrow(), "abc");
+  assert_eq!(db.snapshot().primary_tbl.len(), 1);
+
+  #[cfg(feature = "std")]
+  {
+    use std::sync::Mutex;
+
+    let sdb = radex::sync::Radex::<MultiTableSchema>::default();
+    let slog = Mutex::new(String::new());
+    let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = sdb.write();
+      tx.primary_tbl.insert(obj("s1", "t", "committed")).unwrap();
+      tx.defer(|| slog.lock().unwrap().push('c'));
+      tx.defer(|| {
+        slog.lock().unwrap().push('b');
+        panic!("second-boom");
+      });
+      tx.defer(|| {
+        slog.lock().unwrap().push('a');
+        panic!("first-boom");
+      });
+      tx.commit();
+    }));
+    let payload = sres.unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"first-boom"));
+    assert_eq!(*slog.lock().unwrap(), "abc");
+    assert_eq!(sdb.read().primary_tbl.len(), 1);
+  }
 }
 
 #[test]

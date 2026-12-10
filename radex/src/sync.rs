@@ -66,7 +66,7 @@ impl<S: Schema> Radex<S> {
       _guard: guard,
       base,
       txn,
-      deferred: Vec::new(),
+      deferred: Mutex::new(Vec::new()),
     }
   }
 }
@@ -76,6 +76,8 @@ impl<S: Default> Default for Radex<S> {
     Self::new(S::default())
   }
 }
+
+type DeferredCallback<'a> = Box<dyn FnOnce() + Send + 'a>;
 
 /// An active serialized write transaction on [`Radex`].
 ///
@@ -87,7 +89,10 @@ pub struct Txn<'a, S: Schema> {
   _guard: MutexGuard<'a, ()>,
   base: Arc<S>,
   txn: S::Txn,
-  deferred: Vec<Box<dyn FnOnce() + 'a>>,
+  // Wrapped in `Mutex` so `Txn<'a, S>` preserves its conditional `Sync` auto-trait in safe Rust;
+  // all access goes through exclusive `&mut self` (`get_mut`) or `self` (`into_inner`) with zero
+  // runtime locking.
+  deferred: Mutex<Vec<DeferredCallback<'a>>>,
 }
 
 impl<'a, S: Schema> Txn<'a, S> {
@@ -100,11 +105,16 @@ impl<'a, S: Schema> Txn<'a, S> {
   /// Registers a callback to run in LIFO order strictly after this transaction commits, publishes
   /// its new snapshot, fires watches, and releases the writer lock.
   ///
-  /// If the transaction is aborted or dropped without committing, deferred callbacks are discarded
-  /// without running.
+  /// If a callback panics, all remaining deferred callbacks still execute in LIFO order before
+  /// the first panic is propagated. If the transaction is aborted or dropped without committing,
+  /// deferred callbacks are discarded without running.
   #[inline]
-  pub fn defer(&mut self, f: impl FnOnce() + 'a) {
-    self.deferred.push(Box::new(f));
+  pub fn defer(&mut self, f: impl FnOnce() + Send + 'a) {
+    self
+      .deferred
+      .get_mut()
+      .unwrap_or_else(|e| e.into_inner())
+      .push(Box::new(f));
   }
 
   /// Commits and atomically publishes the transaction, returning the new snapshot.
@@ -118,7 +128,7 @@ impl<'a, S: Schema> Txn<'a, S> {
       _guard,
       base,
       txn,
-      mut deferred,
+      deferred,
     } = self;
     let next = Arc::new(S::commit(txn));
     db.state.store(Arc::clone(&next));
@@ -127,9 +137,8 @@ impl<'a, S: Schema> Txn<'a, S> {
     #[cfg(not(feature = "watch"))]
     let _ = base;
     drop(_guard);
-    while let Some(f) = deferred.pop() {
-      f();
-    }
+    let deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
+    crate::run_deferred_lifo(deferred, |f| f());
     next
   }
 

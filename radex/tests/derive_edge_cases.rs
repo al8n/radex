@@ -415,3 +415,122 @@ fn derive_hygiene_under_shadowed_names() {
   assert_eq!(snap.rows.indexes().code.get("hyg").unwrap().id, 1);
   assert_eq!(snap.rows.indexes().group.count_exact("ok"), 1);
 }
+
+#[test]
+fn derive_table_index_propagates_supports_clean_validation() {
+  use core::cell::Cell;
+
+  // Custom index opting out of direct clean validation (default `SUPPORTS_CLEAN_VALIDATION = false`).
+  #[derive(Clone, Default)]
+  struct CountingCustomIdx {
+    begins: Rc<Cell<usize>>,
+    seen_inserts: Rc<Cell<usize>>,
+  }
+
+  struct CountingCustomIdxTxn {
+    begins: Rc<Cell<usize>>,
+    seen_inserts: Rc<Cell<usize>>,
+    staged: usize,
+  }
+
+  impl TableIndex<Row, RowId> for CountingCustomIdx {
+    type Txn = CountingCustomIdxTxn;
+
+    fn begin(&self) -> Self::Txn {
+      self.begins.set(self.begins.get() + 1);
+      CountingCustomIdxTxn {
+        begins: Rc::clone(&self.begins),
+        seen_inserts: Rc::clone(&self.seen_inserts),
+        staged: 0,
+      }
+    }
+
+    fn validate_insert(_txn: &Self::Txn, _pk: &u64, row: &Row) -> Result<(), Error> {
+      if row.code == "bad" {
+        return Err(Error::missing_key("custom.code"));
+      }
+      Ok(())
+    }
+
+    fn validate_update(_txn: &Self::Txn, _pk: &u64, _old: &Row, row: &Row) -> Result<(), Error> {
+      if row.code == "bad" {
+        return Err(Error::missing_key("custom.code"));
+      }
+      Ok(())
+    }
+
+    fn apply_insert(txn: &mut Self::Txn, _pk: &u64, _row: &Row) {
+      txn.staged += 1;
+    }
+
+    fn apply_update(txn: &mut Self::Txn, _pk: &u64, _old: &Row, _new: &Row) {
+      txn.staged += 1;
+    }
+
+    fn remove(_txn: &mut Self::Txn, _pk: &u64, _old: &Row) {}
+
+    fn commit(txn: Self::Txn) -> Self {
+      txn.seen_inserts.set(txn.seen_inserts.get() + txn.staged);
+      Self {
+        begins: txn.begins,
+        seen_inserts: txn.seen_inserts,
+      }
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  #[derive(Clone, Default, TableIndex)]
+  #[radex(row = Row, pk = RowId)]
+  struct AllBuiltinIdx {
+    code: UniqueIndex<Row, RowCode>,
+    group: SecondaryIndex<Row, RowGroup>,
+  }
+
+  #[derive(Clone, Default, TableIndex)]
+  #[radex(row = Row, pk = RowId)]
+  struct MixedCustomIdx {
+    code: UniqueIndex<Row, RowCode>,
+    custom: CountingCustomIdx,
+  }
+
+  assert!(<AllBuiltinIdx as TableIndex<Row, RowId>>::SUPPORTS_CLEAN_VALIDATION);
+  assert!(!<MixedCustomIdx as TableIndex<Row, RowId>>::SUPPORTS_CLEAN_VALIDATION);
+
+  let begins = Rc::new(Cell::new(0));
+  let seen = Rc::new(Cell::new(0));
+  let table = Table::<Row, RowId, MixedCustomIdx>::with_indexes(MixedCustomIdx {
+    code: UniqueIndex::new(),
+    custom: CountingCustomIdx {
+      begins: Rc::clone(&begins),
+      seen_inserts: Rc::clone(&seen),
+    },
+  });
+
+  // Failed insert on clean table opens candidate txn once and drops it keeping table clean.
+  let mut tx = table.txn();
+  let err = tx
+    .insert(Row {
+      id: 1,
+      code: "bad",
+      group: "g",
+    })
+    .unwrap_err();
+  assert_eq!(err.kind(), Error::missing_key("custom.code"));
+  assert!(!tx.is_dirty());
+  assert_eq!(begins.get(), 1);
+
+  // Successful insert on clean table opens candidate txn ONCE and promotes that same txn.
+  tx.insert(Row {
+    id: 2,
+    code: "ok",
+    group: "g",
+  })
+  .unwrap();
+  assert!(tx.is_dirty());
+  assert_eq!(begins.get(), 2);
+  let committed = tx.commit();
+  assert_eq!(seen.get(), 1);
+  assert_eq!(committed.indexes().code.get("ok").unwrap().id, 2);
+}

@@ -66,13 +66,13 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   /// Returns the row with the smallest primary key, or `None` if the table is empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.primary.values().next()
+    self.primary.minimum().map(|(_, row)| row)
   }
 
   /// Returns the row with the largest primary key, or `None` if the table is empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.primary.values_rev().next()
+    self.primary.maximum().map(|(_, row)| row)
   }
 
   /// Iterates over every row in the table in ascending primary-key order.
@@ -110,10 +110,8 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    self
-      .primary
-      .walk_prefix_rev(prefix.as_query_key())
-      .map(|(_, row)| row)
+    let q = prefix.as_query_key();
+    self.primary.descendants_rev(q).chain(self.primary.get(q))
   }
 
   /// Iterates over all rows whose primary key is `>= lower`, in ascending primary-key order.
@@ -307,7 +305,7 @@ enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
 ///
 /// Untouched tables remain clean and return the original `O(1)`-cloned [`Table`] untouched on
 /// [`commit`](Self::commit). Reads through [`get`](Self::get) observe staged uncommitted writes.
-pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
+pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> = ()> {
   inner: TxnInner<Row, Pk, Idx>,
 }
 
@@ -412,6 +410,23 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
   }
 
+  fn promote_with_indexes(
+    &mut self,
+    indexes: Idx::Txn,
+  ) -> (
+    &mut RadixTxn<<Pk::Key as RadixKey>::Owned, Row>,
+    &mut Idx::Txn,
+  ) {
+    if let TxnInner::Clean(table) = &self.inner {
+      let primary = table.primary.txn();
+      self.inner = TxnInner::Dirty { primary, indexes };
+    }
+    match &mut self.inner {
+      TxnInner::Dirty { primary, indexes } => (primary, indexes),
+      TxnInner::Clean(_) => unreachable!(),
+    }
+  }
+
   /// Atomically inserts or replaces a row, keeping primary and all secondary indexes consistent.
   ///
   /// Runs read-only Phase 1 validation across every index before promoting a clean table or
@@ -421,24 +436,41 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   where
     Row: CheapClone,
   {
-    let validation = {
+    let pending_indexes = {
       let pk = Pk::extract(&row);
       match &self.inner {
-        TxnInner::Clean(table) => match table.primary.get(&*pk) {
-          Some(old) => table.indexes.validate_update_clean(&*pk, old, &row),
-          None => table.indexes.validate_insert_clean(&*pk, &row),
-        },
+        TxnInner::Clean(table) => {
+          if Idx::SUPPORTS_CLEAN_VALIDATION {
+            match table.primary.get(&*pk) {
+              Some(old) => table.indexes.validate_update_clean(&*pk, old, &row),
+              None => table.indexes.validate_insert_clean(&*pk, &row),
+            }
+            .map(|()| None)
+          } else {
+            let candidate = table.indexes.begin();
+            match table.primary.get(&*pk) {
+              Some(old) => Idx::validate_update(&candidate, &*pk, old, &row),
+              None => Idx::validate_insert(&candidate, &*pk, &row),
+            }
+            .map(|()| Some(candidate))
+          }
+        }
         TxnInner::Dirty { primary, indexes } => match primary.get(&*pk) {
           Some(old) => Idx::validate_update(indexes, &*pk, old, &row),
           None => Idx::validate_insert(indexes, &*pk, &row),
-        },
+        }
+        .map(|()| None),
       }
     };
-    if let Err(kind) = validation {
-      return Err(InsertError::new(row, kind));
-    }
+    let pending_indexes = match pending_indexes {
+      Ok(pending) => pending,
+      Err(kind) => return Err(InsertError::new(row, kind)),
+    };
 
-    let (primary, indexes) = self.ensure_dirty();
+    let (primary, indexes) = match pending_indexes {
+      Some(indexes_txn) => self.promote_with_indexes(indexes_txn),
+      None => self.ensure_dirty(),
+    };
     let old = {
       let pk = Pk::extract(&row);
       let prev = primary.insert(&*pk, row.cheap_clone());

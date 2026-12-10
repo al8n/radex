@@ -102,7 +102,7 @@ fn bucket_single_promote_replace_demote_prune() {
     snap_two.iter().copied().collect::<Vec<_>>(),
     std::vec![10, 20]
   );
-  assert!(b.remove::<SelfId, _>(&999u64).is_some());
+  let b = b.remove::<SelfId, _>(&999u64).unwrap();
   assert!(b.remove::<SelfId, _>(&20u64).is_none());
 }
 

@@ -338,6 +338,60 @@ fn first_last_reverse_prefix_and_filter_matching_go_memdb() {
     .map(|r| r.id.as_str())
     .collect();
   assert_eq!(short_ids, alloc::vec!["my-cool-thing", "my-object"]);
+
+  // Reverse prefix scan with exact prefix match + strict descendants (including empty prefix "").
+  let ptbl = Table::<ItemRow, ItemId, ItemIndexes>::new();
+  let mut ptx = ptbl.txn();
+  ptx.insert(item("", "p", "p", &["p"])).unwrap();
+  ptx.insert(item("foo", "foo", "foo", &["foo"])).unwrap();
+  ptx
+    .insert(item("foobar", "foobar", "foobar", &["foobar"]))
+    .unwrap();
+  ptx
+    .insert(item("foozip", "foozip", "foozip", &["foozip"]))
+    .unwrap();
+  let psnap = ptx.commit();
+  assert_eq!(
+    psnap
+      .iter_prefix_rev("foo")
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["foozip", "foobar", "foo"]
+  );
+  assert_eq!(
+    psnap
+      .iter_prefix_rev("")
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["foozip", "foobar", "foo", ""]
+  );
+  assert_eq!(
+    psnap
+      .indexes()
+      .0
+      .iter_prefix_rev("foo")
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["foozip", "foobar", "foo"]
+  );
+  assert_eq!(
+    psnap
+      .indexes()
+      .1
+      .iter_prefix_rev("foo")
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["foozip", "foobar", "foo"]
+  );
+  assert_eq!(
+    psnap
+      .indexes()
+      .2
+      .iter_prefix_rev("foo")
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["foozip", "foobar", "foo"]
+  );
 }
 
 #[test]

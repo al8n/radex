@@ -56,13 +56,13 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   /// Returns the row with the smallest indexed key, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.trie.values().next()
+    self.trie.minimum().map(|(_, row)| row)
   }
 
   /// Returns the row with the largest indexed key, or `None` if empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.trie.values_rev().next()
+    self.trie.maximum().map(|(_, row)| row)
   }
 
   /// Iterates over every indexed row in ascending key order.
@@ -100,10 +100,8 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self
-      .trie
-      .walk_prefix_rev(prefix.as_query_key())
-      .map(|(_, row)| row)
+    let q = prefix.as_query_key();
+    self.trie.descendants_rev(q).chain(self.trie.get(q))
   }
 
   /// Iterates over all rows whose key is `>= lower`, in ascending key order.
@@ -181,6 +179,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
 
 impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for UniqueIndex<Row, E> {
   type Txn = UniqueIndexTxn<Row, E>;
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
@@ -389,13 +388,13 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.trie.values().next().and_then(Bucket::first)
+    self.trie.minimum().and_then(|(_, b)| b.first())
   }
 
   /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.trie.values_rev().next().and_then(Bucket::last)
+    self.trie.maximum().and_then(|(_, b)| b.last())
   }
 
   /// Returns the first row (lowest primary key) matching exact `key`.
@@ -483,10 +482,12 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
+    let q = prefix.as_query_key();
     self
       .trie
-      .walk_prefix_rev(prefix.as_query_key())
-      .flat_map(|(_, b)| b.iter().rev())
+      .descendants_rev(q)
+      .chain(self.trie.get(q))
+      .flat_map(|b| b.iter().rev())
   }
 
   /// Iterates over all rows whose key is `>= lower`, in ascending `(key, pk)` order.
@@ -557,6 +558,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   for SecondaryIndex<Row, E>
 {
   type Txn = SecondaryIndexTxn<Row, E>;
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
@@ -703,13 +705,13 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.trie.values().next().and_then(Bucket::first)
+    self.trie.minimum().and_then(|(_, b)| b.first())
   }
 
   /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.trie.values_rev().next().and_then(Bucket::last)
+    self.trie.maximum().and_then(|(_, b)| b.last())
   }
 
   /// Returns the first row (lowest primary key) indexed under exact `key`.
@@ -797,10 +799,12 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
+    let q = prefix.as_query_key();
     self
       .trie
-      .walk_prefix_rev(prefix.as_query_key())
-      .flat_map(|(_, b)| b.iter().rev())
+      .descendants_rev(q)
+      .chain(self.trie.get(q))
+      .flat_map(|b| b.iter().rev())
   }
 
   /// Iterates over all rows having a key `>= lower`, in ascending `(key, pk)` order.
@@ -871,6 +875,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   for MultiIndex<Row, E>
 {
   type Txn = MultiIndexTxn<Row, E>;
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
 
   #[inline]
   fn begin(&self) -> Self::Txn {

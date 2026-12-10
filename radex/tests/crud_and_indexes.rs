@@ -976,3 +976,241 @@ fn error_types_display_source_and_conversions() {
   assert!(ins_err.source().is_some());
   assert_eq!(ins_err.into_parts(), (99, e1));
 }
+
+#[test]
+fn multi_index_small_update_never_opens_two_iterators_over_same_row() {
+  use core::cell::{RefCell, RefMut};
+
+  struct ScratchRow {
+    id: u64,
+    keys: Vec<u64>,
+    scratch: RefCell<Vec<u64>>,
+  }
+  type ScratchArc = Arc<ScratchRow>;
+
+  struct ScratchId;
+  impl PrimaryKey<ScratchArc> for ScratchId {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &ScratchArc) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  // Holds a RefMut borrow on the row's RefCell for the iterator's lifetime; opening two
+  // simultaneous iterators on the same row would panic with BorrowMutError.
+  struct ScratchIter<'a> {
+    guard: RefMut<'a, Vec<u64>>,
+    idx: usize,
+  }
+
+  impl Iterator for ScratchIter<'_> {
+    type Item = OwnedKey<u64>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+      let val = *self.guard.get(self.idx)?;
+      self.idx += 1;
+      Some(OwnedKey(val))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+      let rem = self.guard.len().saturating_sub(self.idx);
+      (rem, Some(rem))
+    }
+  }
+
+  struct ScratchExtractor;
+  impl MultiKeyExtractor<ScratchArc> for ScratchExtractor {
+    const NAME: &'static str = "scratch.keys";
+    type Key = u64;
+    type Ref<'a> = OwnedKey<u64>;
+    type Iter<'a> = ScratchIter<'a>;
+
+    fn extract(row: &ScratchArc) -> Self::Iter<'_> {
+      let mut guard = row.scratch.borrow_mut();
+      guard.clear();
+      guard.extend_from_slice(&row.keys);
+      ScratchIter { guard, idx: 0 }
+    }
+  }
+
+  let table = Table::<ScratchArc, ScratchId, MultiIndex<ScratchArc, ScratchExtractor>>::new();
+  let mut tx = table.txn();
+  tx.insert(Arc::new(ScratchRow {
+    id: 1,
+    keys: alloc::vec![1, 2],
+    scratch: RefCell::new(Vec::new()),
+  }))
+  .unwrap();
+  tx.insert(Arc::new(ScratchRow {
+    id: 1,
+    keys: alloc::vec![2, 3],
+    scratch: RefCell::new(Vec::new()),
+  }))
+  .unwrap();
+  let snap = tx.commit();
+  assert_eq!(snap.indexes().count_exact(&1u64), 0);
+  assert_eq!(snap.indexes().count_exact(&2u64), 1);
+  assert_eq!(snap.indexes().count_exact(&3u64), 1);
+}
+
+#[test]
+fn custom_index_without_clean_validation_reuses_same_txn_across_validate_and_apply() {
+  use core::cell::Cell;
+  use radex::TableIndex;
+
+  #[derive(Clone, Copy, Debug)]
+  struct SimpleRow {
+    id: u64,
+    reject: bool,
+  }
+  impl CheapClone for SimpleRow {}
+
+  struct SimpleId;
+  impl PrimaryKey<SimpleRow> for SimpleId {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &SimpleRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  #[derive(Clone)]
+  struct PinnedTxnIndex {
+    next_txn_id: Rc<Cell<u64>>,
+    last_validated: Rc<Cell<Option<u64>>>,
+    last_applied: Rc<Cell<Option<u64>>>,
+  }
+
+  impl PinnedTxnIndex {
+    fn new() -> Self {
+      Self {
+        next_txn_id: Rc::new(Cell::new(0)),
+        last_validated: Rc::new(Cell::new(None)),
+        last_applied: Rc::new(Cell::new(None)),
+      }
+    }
+  }
+
+  struct PinnedTxn {
+    txn_id: u64,
+    owner: PinnedTxnIndex,
+  }
+
+  // Intentionally leaves `SUPPORTS_CLEAN_VALIDATION` at its default (`false`).
+  impl TableIndex<SimpleRow, SimpleId> for PinnedTxnIndex {
+    type Txn = PinnedTxn;
+
+    fn begin(&self) -> Self::Txn {
+      let id = self.next_txn_id.get() + 1;
+      self.next_txn_id.set(id);
+      PinnedTxn {
+        txn_id: id,
+        owner: self.clone(),
+      }
+    }
+
+    fn validate_insert(txn: &Self::Txn, _pk: &u64, row: &SimpleRow) -> Result<(), Error> {
+      txn.owner.last_validated.set(Some(txn.txn_id));
+      if row.reject {
+        Err(Error::missing_key("pinned"))
+      } else {
+        Ok(())
+      }
+    }
+
+    fn validate_update(
+      txn: &Self::Txn,
+      _pk: &u64,
+      _old: &SimpleRow,
+      new: &SimpleRow,
+    ) -> Result<(), Error> {
+      txn.owner.last_validated.set(Some(txn.txn_id));
+      if new.reject {
+        Err(Error::missing_key("pinned"))
+      } else {
+        Ok(())
+      }
+    }
+
+    fn apply_insert(txn: &mut Self::Txn, _pk: &u64, _row: &SimpleRow) {
+      assert_eq!(
+        txn.owner.last_validated.get(),
+        Some(txn.txn_id),
+        "apply_insert must run on the exact Txn approved by validate_insert"
+      );
+      txn.owner.last_applied.set(Some(txn.txn_id));
+    }
+
+    fn apply_update(txn: &mut Self::Txn, _pk: &u64, _old: &SimpleRow, _new: &SimpleRow) {
+      assert_eq!(
+        txn.owner.last_validated.get(),
+        Some(txn.txn_id),
+        "apply_update must run on the exact Txn approved by validate_update"
+      );
+      txn.owner.last_applied.set(Some(txn.txn_id));
+    }
+
+    fn remove(_txn: &mut Self::Txn, _pk: &u64, _old: &SimpleRow) {}
+
+    fn commit(txn: Self::Txn) -> Self {
+      txn.owner
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  // Verify tuple propagation disables clean validation shortcut when any member opts out,
+  // drops the failed candidate txn (keeping table clean), and promotes the validated txn on success.
+  let pinned = PinnedTxnIndex::new();
+  let table =
+    Table::<SimpleRow, SimpleId, (PinnedTxnIndex, ())>::with_indexes((pinned.clone(), ()));
+  let mut tx = table.txn();
+  assert!(!tx.is_dirty());
+  assert!(
+    tx.insert(SimpleRow {
+      id: 1,
+      reject: true
+    })
+    .is_err()
+  );
+  assert!(!tx.is_dirty());
+  assert_eq!(pinned.next_txn_id.get(), 1);
+  assert_eq!(pinned.last_applied.get(), None);
+
+  tx.insert(SimpleRow {
+    id: 1,
+    reject: false,
+  })
+  .unwrap();
+  assert!(tx.is_dirty());
+  // Exactly one begin() call for the successful insert (txn_id == 2), reused for both validate & apply.
+  assert_eq!(pinned.next_txn_id.get(), 2);
+  assert_eq!(pinned.last_validated.get(), Some(2));
+  assert_eq!(pinned.last_applied.get(), Some(2));
+
+  // Same check on unsync::Table.
+  let upinned = PinnedTxnIndex::new();
+  let utable =
+    unsync::Table::<SimpleRow, SimpleId, (PinnedTxnIndex,)>::with_indexes((upinned.clone(),));
+  let mut utx = utable.txn();
+  assert!(
+    utx
+      .insert(SimpleRow {
+        id: 1,
+        reject: true
+      })
+      .is_err()
+  );
+  assert!(!utx.is_dirty());
+  utx
+    .insert(SimpleRow {
+      id: 1,
+      reject: false,
+    })
+    .unwrap();
+  assert_eq!(upinned.next_txn_id.get(), 2);
+  assert_eq!(upinned.last_validated.get(), Some(2));
+  assert_eq!(upinned.last_applied.get(), Some(2));
+}
