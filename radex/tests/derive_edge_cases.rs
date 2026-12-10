@@ -1,0 +1,417 @@
+#![cfg(feature = "derive")]
+
+extern crate alloc;
+
+use alloc::{rc::Rc, string::String};
+use core::marker::PhantomData;
+
+use radex::{
+  CheapClone, Error, KeyExtractor, PrimaryKey, Schema, SecondaryIndex, Table, TableIndex,
+  UniqueIndex, unsync,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Row {
+  id: u64,
+  code: &'static str,
+  group: &'static str,
+}
+impl CheapClone for Row {}
+
+struct RowId;
+impl PrimaryKey<Row> for RowId {
+  type Key = u64;
+  type Ref<'a> = &'a u64;
+  fn extract(row: &Row) -> Self::Ref<'_> {
+    &row.id
+  }
+}
+
+struct RowCode;
+impl KeyExtractor<Row> for RowCode {
+  const NAME: &'static str = "rows.code";
+  type Key = str;
+  type Ref<'a> = &'a str;
+  fn extract(row: &Row) -> Option<Self::Ref<'_>> {
+    (!row.code.is_empty()).then_some(row.code)
+  }
+}
+
+struct RowGroup;
+impl KeyExtractor<Row> for RowGroup {
+  const NAME: &'static str = "rows.group";
+  type Key = str;
+  type Ref<'a> = &'a str;
+  fn extract(row: &Row) -> Option<Self::Ref<'_>> {
+    (!row.group.is_empty()).then_some(row.group)
+  }
+}
+
+#[test]
+fn derive_custom_crate_unquoted_and_quoted_and_txn_rename() {
+  use radex as aliased;
+
+  #[derive(Clone, Default, aliased::TableIndex)]
+  #[radex(crate = aliased, row = Row, pk = RowId, txn(name = "UnquotedCrateIdxTxn"))]
+  struct UnquotedCrateIdx {
+    code: aliased::UniqueIndex<Row, RowCode>,
+  }
+
+  #[derive(Clone, Default, aliased::Schema)]
+  #[radex(crate = "aliased", txn(name = UnquotedCrateSchemaTxn))]
+  struct UnquotedCrateSchema {
+    rows: aliased::Table<Row, RowId, UnquotedCrateIdx>,
+  }
+
+  let _i: UnquotedCrateIdxTxn =
+    <UnquotedCrateIdx as aliased::TableIndex<Row, RowId>>::begin(&UnquotedCrateIdx::default());
+  let _s: UnquotedCrateSchemaTxn =
+    <UnquotedCrateSchema as aliased::Schema>::begin(&UnquotedCrateSchema::default());
+
+  let db = aliased::unsync::Radex::<UnquotedCrateSchema>::default();
+  let mut tx = db.write();
+  tx.rows
+    .insert(Row {
+      id: 1,
+      code: "c1",
+      group: "g1",
+    })
+    .unwrap();
+  let snap = tx.commit();
+  assert_eq!(snap.rows.indexes().code.get("c1").unwrap().id, 1);
+
+  // Verify clean-table pre-validation runs through derived TableIndex without dirtying the table!
+  let mut tx2 = db.write();
+  assert!(!tx2.rows.is_dirty());
+  let err = tx2
+    .rows
+    .insert(Row {
+      id: 2,
+      code: "c1",
+      group: "g1",
+    })
+    .unwrap_err();
+  assert_eq!(err.kind(), Error::unique_violation("rows.code"));
+  assert!(!tx2.rows.is_dirty());
+}
+
+#[test]
+fn derive_visibility_forms_empty_cfg_disabled_deprecated_and_raw_or_colliding_fields() {
+  mod inner {
+    use super::{Row, RowCode, RowGroup, RowId};
+    use radex::{Schema, SecondaryIndex, Table, TableIndex, UniqueIndex};
+
+    // Unquoted visibility forms: pub(super), private, empty string "".
+    #[derive(Clone, Default, TableIndex)]
+    #[radex(row = Row, pk = RowId, txn(name = VisIdxTxn, vis = pub(super), fields = private))]
+    pub(super) struct VisIdx {
+      #[radex(vis = pub(super))]
+      pub(super) code: UniqueIndex<Row, RowCode>,
+      pub(super) group: SecondaryIndex<Row, RowGroup>,
+    }
+
+    #[derive(Clone, Default, Schema)]
+    #[radex(txn(name = VisSchemaTxn, vis = "pub(super)", fields = ""))]
+    pub(super) struct VisSchema {
+      #[radex(vis = "pub(super)")]
+      pub(super) rows: Table<Row, RowId, VisIdx>,
+    }
+
+    // Empty schema & empty TableIndex structs (and all-cfg-disabled structs).
+    #[derive(Clone, Default, TableIndex)]
+    #[radex(row = Row, pk = RowId)]
+    pub(super) struct EmptyIdx {}
+
+    #[derive(Clone, Default, Schema)]
+    pub(super) struct EmptySchema {}
+
+    #[derive(Clone, Default, TableIndex)]
+    #[radex(row = Row, pk = RowId)]
+    pub(super) struct DisabledIdx {
+      #[cfg(any())]
+      pub(super) off: UniqueIndex<Row, RowCode>,
+    }
+
+    #[derive(Clone, Default, Schema)]
+    pub(super) struct DisabledSchema {
+      #[cfg(any())]
+      pub(super) off: Table<Row, RowId, DisabledIdx>,
+    }
+
+    // Raw identifier & method-parameter-colliding field names (txn, old, pk, row, new, r#type).
+    #[derive(Clone, Default, TableIndex)]
+    #[radex(row = Row, pk = RowId)]
+    pub(super) struct CollidingIdx {
+      pub(super) txn: UniqueIndex<Row, RowCode>,
+      pub(super) old: SecondaryIndex<Row, RowGroup>,
+      #[radex(skip)]
+      pub(super) pk: u8,
+      #[radex(skip)]
+      pub(super) row: u8,
+      #[radex(skip)]
+      pub(super) new: u8,
+      #[radex(skip)]
+      pub(super) r#type: u8,
+    }
+
+    #[derive(Clone, Default, Schema)]
+    pub(super) struct CollidingSchema {
+      pub(super) txn: Table<Row, RowId, CollidingIdx>,
+      #[radex(skip)]
+      pub(super) old: u32,
+      #[radex(skip)]
+      pub(super) r#type: u32,
+    }
+
+    // Deprecated schema & index structs under deny(deprecated).
+    #[deny(deprecated)]
+    pub(super) mod deprecated_check {
+      use super::{Row, RowCode, RowId};
+      use radex::{Schema, Table, TableIndex, UniqueIndex};
+
+      #[deprecated(note = "legacy index")]
+      #[derive(Clone, Default, TableIndex)]
+      #[radex(row = Row, pk = RowId)]
+      pub struct LegacyIdx {
+        pub code: UniqueIndex<Row, RowCode>,
+      }
+
+      #[deprecated(note = "legacy schema")]
+      #[derive(Clone, Default, Schema)]
+      pub struct LegacySchema {
+        #[allow(deprecated)]
+        pub rows: Table<Row, RowId, LegacyIdx>,
+      }
+    }
+  }
+
+  let db = unsync::Radex::<inner::VisSchema>::default();
+  let mut tx = db.write();
+  tx.rows
+    .insert(Row {
+      id: 1,
+      code: "c1",
+      group: "g1",
+    })
+    .unwrap();
+  let snap = tx.commit();
+  assert_eq!(snap.rows.indexes().code.get("c1").unwrap().id, 1);
+  assert_eq!(snap.rows.indexes().group.count_exact("g1"), 1);
+
+  let _empty_db = unsync::Radex::<inner::EmptySchema>::default()
+    .write()
+    .commit();
+  let _disabled_db = unsync::Radex::<inner::DisabledSchema>::default()
+    .write()
+    .commit();
+  let _empty_tbl = Table::<Row, RowId, inner::EmptyIdx>::new();
+  let _disabled_tbl = Table::<Row, RowId, inner::DisabledIdx>::new();
+  #[allow(deprecated)]
+  let _legacy_db = unsync::Radex::<inner::deprecated_check::LegacySchema>::default()
+    .write()
+    .commit();
+
+  let cdb = unsync::Radex::<inner::CollidingSchema>::default();
+  let mut ctx = cdb.write();
+  ctx
+    .txn
+    .insert(Row {
+      id: 7,
+      code: "col",
+      group: "grp",
+    })
+    .unwrap();
+  ctx.old = 11;
+  ctx.r#type = 22;
+  let csnap = ctx.commit();
+  assert_eq!(csnap.txn.indexes().txn.get("col").unwrap().id, 7);
+  assert_eq!(csnap.txn.indexes().old.count_exact("grp"), 1);
+  assert_eq!(csnap.txn.indexes().pk, 0);
+  assert_eq!(csnap.txn.indexes().row, 0);
+  assert_eq!(csnap.txn.indexes().new, 0);
+  assert_eq!(csnap.txn.indexes().r#type, 0);
+  assert_eq!(csnap.old, 11);
+  assert_eq!(csnap.r#type, 22);
+}
+
+#[test]
+fn derive_generics_lifetimes_default_params_and_repeatable_bounds() {
+  #[derive(Clone, Default, TableIndex)]
+  #[radex(
+    row = Row,
+    pk = RowId,
+    bound = "I: radex::TableIndex<Row, RowId>",
+    bound = "T: Clone"
+  )]
+  struct GenericWithLifetime<'a, T, I = UniqueIndex<Row, RowCode>> {
+    idx: I,
+    #[radex(skip)]
+    tag: T,
+    #[radex(skip)]
+    _lt: PhantomData<&'a ()>,
+  }
+
+  #[derive(Clone, Default, Schema)]
+  #[radex(bound = "I: radex::TableIndex<Row, RowId> + Clone", bound = "T: Clone")]
+  struct GenericSchema<'a, T, I = UniqueIndex<Row, RowCode>> {
+    rows: Table<Row, RowId, GenericWithLifetime<'a, T, I>>,
+    #[radex(skip)]
+    meta: T,
+  }
+
+  let db = unsync::Radex::<GenericSchema<'_, u32>>::default();
+  let mut tx = db.write();
+  tx.rows
+    .insert(Row {
+      id: 5,
+      code: "gen",
+      group: "g",
+    })
+    .unwrap();
+  tx.meta = 99;
+  let snap = tx.commit();
+  assert_eq!(snap.meta, 99);
+  assert_eq!(snap.rows.indexes().tag, 0);
+  assert_eq!(snap.rows.indexes().idx.get("gen").unwrap().id, 5);
+}
+
+#[test]
+fn derive_with_unsync_rc_tables_and_indexes() {
+  #[derive(Debug)]
+  struct Note {
+    id: u64,
+    slug: String,
+    topic: String,
+  }
+  type NoteRow = Rc<Note>;
+
+  struct NoteId;
+  impl PrimaryKey<NoteRow> for NoteId {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &NoteRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct NoteSlug;
+  impl KeyExtractor<NoteRow> for NoteSlug {
+    const NAME: &'static str = "notes.slug";
+    type Key = str;
+    type Ref<'a> = &'a str;
+    fn extract(row: &NoteRow) -> Option<Self::Ref<'_>> {
+      (!row.slug.is_empty()).then_some(row.slug.as_str())
+    }
+  }
+
+  struct NoteTopic;
+  impl KeyExtractor<NoteRow> for NoteTopic {
+    const NAME: &'static str = "notes.topic";
+    type Key = str;
+    type Ref<'a> = &'a str;
+    fn extract(row: &NoteRow) -> Option<Self::Ref<'_>> {
+      (!row.topic.is_empty()).then_some(row.topic.as_str())
+    }
+  }
+
+  #[derive(Clone, Default, TableIndex)]
+  #[radex(row = NoteRow, pk = NoteId)]
+  struct UnsyncNoteIndexes {
+    slug: unsync::UniqueIndex<NoteRow, NoteSlug>,
+    topic: unsync::SecondaryIndex<NoteRow, NoteTopic>,
+  }
+
+  #[derive(Clone, Default, Schema)]
+  struct UnsyncNoteSchema {
+    notes: unsync::Table<NoteRow, NoteId, UnsyncNoteIndexes>,
+  }
+
+  let db = unsync::Radex::<UnsyncNoteSchema>::default();
+  {
+    let mut tx = db.write();
+    tx.notes
+      .insert(Rc::new(Note {
+        id: 1,
+        slug: "hello".into(),
+        topic: "rust".into(),
+      }))
+      .unwrap();
+    tx.commit();
+  }
+  let snap = db.snapshot();
+  assert_eq!(snap.notes.indexes().slug.get("hello").unwrap().id, 1);
+  assert_eq!(snap.notes.indexes().topic.count_exact("rust"), 1);
+
+  // Clean-table pre-validation via derived TableIndex on unsync::Table.
+  let mut tx = db.write();
+  assert!(!tx.notes.is_dirty());
+  let err = tx
+    .notes
+    .insert(Rc::new(Note {
+      id: 2,
+      slug: "hello".into(),
+      topic: "rust".into(),
+    }))
+    .unwrap_err();
+  assert_eq!(err.kind(), Error::unique_violation("notes.slug"));
+  assert!(!tx.notes.is_dirty());
+}
+
+#[test]
+fn derive_hygiene_under_shadowed_names() {
+  mod shadowed_scope {
+    #![allow(dead_code, non_camel_case_types, unused_imports)]
+
+    // Shadow every prelude, std, core, and radex name in the local module scope.
+    mod core {}
+    mod radex {}
+    type Result<T> = T;
+    struct Ok;
+    struct Err;
+    struct Option;
+    trait Clone {}
+    trait Schema {}
+    trait SchemaTable {}
+    trait TableIndex {}
+    trait PrimaryKey {}
+    trait CheapClone {}
+    struct Error;
+
+    use super::{Row, RowCode, RowGroup, RowId};
+
+    #[derive(::core::clone::Clone, ::core::default::Default, ::radex::TableIndex)]
+    #[radex(row = Row, pk = RowId)]
+    pub struct HygienicIndexes {
+      pub code: ::radex::UniqueIndex<Row, RowCode>,
+      pub group: ::radex::SecondaryIndex<Row, RowGroup>,
+      #[radex(skip)]
+      pub rev: u64,
+    }
+
+    #[derive(::core::clone::Clone, ::core::default::Default, ::radex::Schema)]
+    pub struct HygienicSchema {
+      pub rows: ::radex::Table<Row, RowId, HygienicIndexes>,
+      #[radex(skip)]
+      pub version: u64,
+    }
+  }
+
+  let db = unsync::Radex::<shadowed_scope::HygienicSchema>::default();
+  {
+    let mut tx = db.write();
+    tx.rows
+      .insert(Row {
+        id: 1,
+        code: "hyg",
+        group: "ok",
+      })
+      .unwrap();
+    tx.version = 3;
+    tx.commit();
+  }
+  let snap = db.snapshot();
+  assert_eq!(snap.version, 3);
+  assert_eq!(snap.rows.indexes().rev, 0);
+  assert_eq!(snap.rows.indexes().code.get("hyg").unwrap().id, 1);
+  assert_eq!(snap.rows.indexes().group.count_exact("ok"), 1);
+}
