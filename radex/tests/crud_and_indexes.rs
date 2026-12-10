@@ -979,12 +979,17 @@ fn error_types_display_source_and_conversions() {
 
 #[test]
 fn multi_index_small_update_never_opens_two_iterators_over_same_row() {
-  use core::cell::{RefCell, RefMut};
+  use core::{
+    cell::{RefCell, RefMut},
+    ops::Deref,
+  };
 
+  #[derive(Debug)]
   struct ScratchRow {
     id: u64,
     keys: Vec<u64>,
     scratch: RefCell<Vec<u64>>,
+    item_guard: RefCell<u64>,
   }
   type ScratchArc = Arc<ScratchRow>;
 
@@ -1034,24 +1039,139 @@ fn multi_index_small_update_never_opens_two_iterators_over_same_row() {
     }
   }
 
-  let table = Table::<ScratchArc, ScratchId, MultiIndex<ScratchArc, ScratchExtractor>>::new();
+  // Also test a MultiKeyExtractor whose yielded `Ref<'a>` itself holds an exclusive `RefMut`
+  // guard and whose iterator has an unbounded `size_hint().1 == None` with > 16 keys.
+  struct GuardedKey<'a>(RefMut<'a, u64>);
+  impl Deref for GuardedKey<'_> {
+    type Target = u64;
+    fn deref(&self) -> &u64 {
+      &self.0
+    }
+  }
+
+  struct GuardedIter<'a> {
+    row: &'a ScratchRow,
+    idx: usize,
+  }
+
+  impl<'a> Iterator for GuardedIter<'a> {
+    type Item = GuardedKey<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+      let val = *self.row.keys.get(self.idx)?;
+      self.idx += 1;
+      let mut guard = self.row.item_guard.borrow_mut();
+      *guard = val;
+      Some(GuardedKey(guard))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+      (0, None)
+    }
+  }
+
+  struct GuardedExtractor;
+  impl MultiKeyExtractor<ScratchArc> for GuardedExtractor {
+    const NAME: &'static str = "scratch.guarded";
+    type Key = u64;
+    type Ref<'a> = GuardedKey<'a>;
+    type Iter<'a> = GuardedIter<'a>;
+
+    fn extract(row: &ScratchArc) -> Self::Iter<'_> {
+      GuardedIter { row, idx: 0 }
+    }
+  }
+
+  let table = Table::<
+    ScratchArc,
+    ScratchId,
+    (
+      MultiIndex<ScratchArc, ScratchExtractor>,
+      MultiIndex<ScratchArc, GuardedExtractor>,
+    ),
+  >::new();
   let mut tx = table.txn();
-  tx.insert(Arc::new(ScratchRow {
+  let r1 = Arc::new(ScratchRow {
     id: 1,
     keys: alloc::vec![1, 2],
     scratch: RefCell::new(Vec::new()),
-  }))
-  .unwrap();
+    item_guard: RefCell::new(0),
+  });
+  tx.insert(Arc::clone(&r1)).unwrap();
+  // Re-inserting an aliased Arc::clone of the exact same row must not overlap old/new extractors.
+  tx.insert(Arc::clone(&r1)).unwrap();
+  // Updating across the > 16 large-set threshold must not overlap yielded RefMut items.
+  let large_keys: Vec<u64> = (2..26).collect();
   tx.insert(Arc::new(ScratchRow {
     id: 1,
-    keys: alloc::vec![2, 3],
+    keys: large_keys,
     scratch: RefCell::new(Vec::new()),
+    item_guard: RefCell::new(0),
   }))
   .unwrap();
   let snap = tx.commit();
-  assert_eq!(snap.indexes().count_exact(&1u64), 0);
-  assert_eq!(snap.indexes().count_exact(&2u64), 1);
-  assert_eq!(snap.indexes().count_exact(&3u64), 1);
+  assert_eq!(snap.indexes().0.count_exact(&1u64), 0);
+  assert_eq!(snap.indexes().0.count_exact(&2u64), 1);
+  assert_eq!(snap.indexes().0.count_exact(&25u64), 1);
+  assert_eq!(snap.indexes().1.count_exact(&1u64), 0);
+  assert_eq!(snap.indexes().1.count_exact(&25u64), 1);
+
+  // Also verify remove_where drops its lookup pk borrow before calling Pk::extract(&old).
+  #[derive(Debug)]
+  struct GuardedPkRow {
+    id: RefCell<u64>,
+    drop_me: bool,
+  }
+  struct GuardedPkRef<'a>(RefMut<'a, u64>);
+  impl Deref for GuardedPkRef<'_> {
+    type Target = u64;
+    fn deref(&self) -> &u64 {
+      &self.0
+    }
+  }
+  struct GuardedPk;
+  impl PrimaryKey<Arc<GuardedPkRow>> for GuardedPk {
+    type Key = u64;
+    type Ref<'a> = GuardedPkRef<'a>;
+    fn extract(row: &Arc<GuardedPkRow>) -> Self::Ref<'_> {
+      GuardedPkRef(row.id.borrow_mut())
+    }
+  }
+  impl PrimaryKey<Rc<GuardedPkRow>> for GuardedPk {
+    type Key = u64;
+    type Ref<'a> = GuardedPkRef<'a>;
+    fn extract(row: &Rc<GuardedPkRow>) -> Self::Ref<'_> {
+      GuardedPkRef(row.id.borrow_mut())
+    }
+  }
+
+  let ptbl = Table::<Arc<GuardedPkRow>, GuardedPk>::new();
+  let mut ptx = ptbl.txn();
+  ptx
+    .insert(Arc::new(GuardedPkRow {
+      id: RefCell::new(1),
+      drop_me: true,
+    }))
+    .unwrap();
+  ptx
+    .insert(Arc::new(GuardedPkRow {
+      id: RefCell::new(2),
+      drop_me: false,
+    }))
+    .unwrap();
+  assert_eq!(ptx.remove_where(|r| r.drop_me), 1);
+  assert_eq!(ptx.commit().len(), 1);
+
+  let utbl = unsync::Table::<Rc<GuardedPkRow>, GuardedPk>::new();
+  let mut utx = utbl.txn();
+  utx
+    .insert(Rc::new(GuardedPkRow {
+      id: RefCell::new(1),
+      drop_me: true,
+    }))
+    .unwrap();
+  assert_eq!(utx.remove_where(|r| r.drop_me), 1);
+  assert!(utx.commit().is_empty());
 }
 
 #[test]

@@ -131,14 +131,31 @@ impl<'a, S: Schema> Txn<'a, S> {
       deferred,
     } = self;
     let next = Arc::new(S::commit(txn));
-    db.state.store(Arc::clone(&next));
+    let prev = db.state.swap(Arc::clone(&next));
     #[cfg(feature = "watch")]
-    next.notify_changes_since(&base);
+    let mut first_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      next.notify_changes_since(&base);
+    }))
+    .err();
     #[cfg(not(feature = "watch"))]
-    let _ = base;
+    let mut first_panic = None;
     drop(_guard);
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      drop(prev);
+    }))
+      && first_panic.is_none()
+    {
+      first_panic = Some(payload);
+    }
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      drop(base);
+    }))
+      && first_panic.is_none()
+    {
+      first_panic = Some(payload);
+    }
     let deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
-    crate::run_deferred_lifo(deferred, |f| f());
+    crate::run_deferred_lifo(deferred, |f| f(), first_panic);
     next
   }
 

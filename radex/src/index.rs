@@ -1,4 +1,4 @@
-use core::{marker::PhantomData, ops::Deref};
+use core::{cmp::Ordering, marker::PhantomData, ops::Deref};
 use std::vec::Vec;
 
 use cheap_clone::CheapClone;
@@ -11,101 +11,125 @@ use iradix::{
 
 #[cfg(feature = "watch")]
 use crate::Watched;
-use crate::{
-  Bucket, Error, QueryKey,
-  key::{cmp_radix_keys, eq_radix_keys},
-};
+use crate::{Bucket, Error, QueryKey, key::eq_radix_keys};
 
-/// Key-count threshold below which [`MultiIndex`] update diffing uses a zero-allocation linear
-/// scan; above this threshold, new keys are sorted and deduplicated for `O((M + N) log N)`
-/// diffing.
+/// Key-count threshold below which [`MultiIndex`] update diffing uses a linear scan over the
+/// collected key buffer; above this threshold, keys are sorted and deduplicated for
+/// `O((M + N) log N)` diffing.
 pub(crate) const MULTI_DIFF_LINEAR_THRESHOLD: usize = 16;
 
-#[inline]
-fn deref_key<K: ?Sized, R: Deref<Target = K>>(r: &R) -> &K {
-  r
+pub(crate) enum MultiKeyOp<'a, C> {
+  Remove(&'a [C]),
+  Insert(&'a [C]),
 }
 
-pub(crate) enum MultiKeyOp<'a, K: ?Sized> {
-  Remove(&'a K),
-  Insert(&'a K),
+/// Flat owned key buffer used during [`MultiIndex`] updates so no two extractor iterators or
+/// `Ref<'_>` handles are ever alive simultaneously.
+struct OwnedKeySet<C> {
+  data: Vec<C>,
+  ranges: Vec<(usize, usize)>,
+}
+
+impl<C> OwnedKeySet<C> {
+  #[inline]
+  const fn new() -> Self {
+    Self {
+      data: Vec::new(),
+      ranges: Vec::new(),
+    }
+  }
+
+  #[inline]
+  fn push<K: RadixKey<Owned = C> + ?Sized>(&mut self, key: &K) {
+    let start = self.data.len();
+    self.data.extend(key.components().map(K::to_owned));
+    let end = self.data.len();
+    self.ranges.push((start, end));
+  }
+
+  fn sort_and_dedup(&mut self)
+  where
+    C: Ord,
+  {
+    let data = &self.data;
+    self
+      .ranges
+      .sort_unstable_by(|&(a0, a1), &(b0, b1)| data[a0..a1].cmp(&data[b0..b1]));
+    self
+      .ranges
+      .dedup_by(|&mut (a0, a1), &mut (b0, b1)| data[a0..a1] == data[b0..b1]);
+  }
+}
+
+#[inline]
+fn cmp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked: &K) -> Ordering {
+  let mut si = stored.iter();
+  let mut wi = walked.components();
+  loop {
+    match (si.next(), wi.next()) {
+      (Some(s), Some(w)) => match K::compare(s, w) {
+        Ordering::Equal => continue,
+        ord => return ord,
+      },
+      (None, None) => return Ordering::Equal,
+      (None, Some(_)) => return Ordering::Less,
+      (Some(_), None) => return Ordering::Greater,
+    }
+  }
 }
 
 /// Diffs old vs. new multi-key sets, invoking `on_op` with [`MultiKeyOp::Remove`] for keys
 /// removed from `old` and [`MultiKeyOp::Insert`] for every key in `new` (updating retained rows
 /// without unlinking them first).
 ///
-/// Uses a zero-allocation linear scan when both sides are small (`<= 16`), and falls back to
-/// sorting and deduplicating `new` keys (`O((M + N) log N)`) for large or unbounded key sets.
+/// Materializes keys into compact owned component buffers one iterator at a time, dropping each
+/// yielded `E::Ref<'_>` before advancing and dropping each extractor iterator before calling the
+/// next extractor or `on_op`. Uses a linear scan for `<= 16` new keys and sort+dedup+binary-search
+/// (`O((M + N) log N)`) above the threshold.
 pub(crate) fn diff_multi_keys<Row, E>(
   old: &Row,
   new: &Row,
-  mut on_op: impl FnMut(MultiKeyOp<'_, E::Key>),
+  mut on_op: impl FnMut(MultiKeyOp<'_, <E::Key as RadixKey>::Owned>),
 ) where
   E: MultiKeyExtractor<Row>,
 {
-  let mut old_iter = E::extract(old).peekable();
-  if old_iter.peek().is_none() {
-    drop(old_iter);
-    for nk in E::extract(new) {
-      on_op(MultiKeyOp::Insert(&*nk));
-    }
-    return;
+  let mut new_set = OwnedKeySet::new();
+  for nk in E::extract(new) {
+    new_set.push(&*nk);
   }
 
-  let old_small = old_iter
-    .size_hint()
-    .1
-    .is_some_and(|u| u <= MULTI_DIFF_LINEAR_THRESHOLD);
-  let new_probe = E::extract(new);
-  let new_small = new_probe
-    .size_hint()
-    .1
-    .is_some_and(|u| u <= MULTI_DIFF_LINEAR_THRESHOLD);
-
-  if old_small && new_small {
-    // Drop `new_probe` before scanning so two `E::extract(new)` iterators are never alive
-    // simultaneously (important for extractors borrowing interior-mutable per-row scratch state).
-    drop(new_probe);
-    for ok in old_iter {
-      let retained = E::extract(new).any(|nk| eq_radix_keys(&*ok, &*nk));
-      if !retained {
-        on_op(MultiKeyOp::Remove(&*ok));
-      }
-    }
-    for nk in E::extract(new) {
-      on_op(MultiKeyOp::Insert(&*nk));
-    }
-    return;
+  let use_binary_search = new_set.ranges.len() > MULTI_DIFF_LINEAR_THRESHOLD;
+  if use_binary_search {
+    new_set.sort_and_dedup();
   }
 
-  let mut new_keys: Vec<E::Ref<'_>> = new_probe.collect();
-  if new_keys.len() <= MULTI_DIFF_LINEAR_THRESHOLD {
-    for ok in old_iter {
-      let retained = new_keys
+  let mut removed_set = OwnedKeySet::new();
+  for ok in E::extract(old) {
+    let retained = if use_binary_search {
+      new_set
+        .ranges
+        .binary_search_by(|&(s, e)| cmp_owned_to_key(&new_set.data[s..e], &*ok))
+        .is_ok()
+    } else {
+      new_set
+        .ranges
         .iter()
-        .any(|nk| eq_radix_keys(&*ok, deref_key::<E::Key, _>(nk)));
-      if !retained {
-        on_op(MultiKeyOp::Remove(&*ok));
-      }
+        .any(|&(s, e)| cmp_owned_to_key(&new_set.data[s..e], &*ok) == Ordering::Equal)
+    };
+    if !retained {
+      removed_set.push(&*ok);
     }
-    for nk in &new_keys {
-      on_op(MultiKeyOp::Insert(deref_key::<E::Key, _>(nk)));
-    }
-  } else {
-    new_keys.sort_by(|a, b| cmp_radix_keys(deref_key::<E::Key, _>(a), deref_key::<E::Key, _>(b)));
-    new_keys.dedup_by(|a, b| eq_radix_keys(deref_key::<E::Key, _>(a), deref_key::<E::Key, _>(b)));
-    for ok in old_iter {
-      let retained = new_keys
-        .binary_search_by(|nk| cmp_radix_keys(deref_key::<E::Key, _>(nk), &*ok))
-        .is_ok();
-      if !retained {
-        on_op(MultiKeyOp::Remove(&*ok));
-      }
-    }
-    for nk in &new_keys {
-      on_op(MultiKeyOp::Insert(deref_key::<E::Key, _>(nk)));
-    }
+  }
+
+  if removed_set.ranges.len() > MULTI_DIFF_LINEAR_THRESHOLD {
+    removed_set.sort_and_dedup();
+  }
+
+  for &(s, e) in &removed_set.ranges {
+    on_op(MultiKeyOp::Remove(&removed_set.data[s..e]));
+  }
+  for &(s, e) in &new_set.ranges {
+    on_op(MultiKeyOp::Insert(&new_set.data[s..e]));
   }
 }
 
@@ -1563,9 +1587,9 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     Row: CheapClone,
   {
     diff_multi_keys::<Row, E>(old, new, |op| match op {
-      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, ok, pk),
+      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk),
       MultiKeyOp::Insert(nk) => {
-        bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, nk, pk, new.cheap_clone())
+        bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, nk, pk, new.cheap_clone())
       }
     });
   }

@@ -422,6 +422,89 @@ fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
 }
 
 #[test]
+fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
+  use core::cell::RefCell;
+
+  #[derive(Clone, Default)]
+  struct PanickingNotifySchema {
+    entries: Table<EntryRow, EntryId>,
+  }
+
+  struct PanickingNotifyTxn {
+    entries: TableTxn<EntryRow, EntryId>,
+  }
+
+  impl Schema for PanickingNotifySchema {
+    type Txn = PanickingNotifyTxn;
+
+    fn begin(&self) -> Self::Txn {
+      PanickingNotifyTxn {
+        entries: self.entries.begin_table(),
+      }
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      Self {
+        entries: Table::commit_table(txn.entries),
+      }
+    }
+
+    fn notify_changes_since(&self, _old: &Self) {
+      panic!("notify-boom");
+    }
+  }
+
+  let db = unsync::Radex::<PanickingNotifySchema>::default();
+  let log = RefCell::new(String::new());
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = db.write();
+    tx.entries.insert(entry("e1", "c1", "g1", &[])).unwrap();
+    tx.defer(|| {
+      assert_eq!(db.snapshot().entries.len(), 1);
+      log.borrow_mut().push('b');
+    });
+    tx.defer(|| log.borrow_mut().push('a'));
+    tx.commit();
+  }));
+  let payload = res.unwrap_err();
+  assert_eq!(payload.downcast_ref::<&str>(), Some(&"notify-boom"));
+  assert_eq!(*log.borrow(), "ab");
+  assert_eq!(db.snapshot().entries.len(), 1);
+
+  #[cfg(feature = "std")]
+  {
+    use std::sync::Mutex;
+
+    let sdb = radex::sync::Radex::<PanickingNotifySchema>::default();
+    let slog = Mutex::new(String::new());
+    let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = sdb.write();
+      tx.entries.insert(entry("e1", "c1", "g1", &[])).unwrap();
+      tx.defer(|| {
+        assert_eq!(sdb.read().entries.len(), 1);
+        slog.lock().unwrap().push('b');
+      });
+      tx.defer(|| {
+        slog.lock().unwrap().push('a');
+        panic!("defer-secondary-boom");
+      });
+      tx.commit();
+    }));
+    let spayload = sres.unwrap_err();
+    assert_eq!(spayload.downcast_ref::<&str>(), Some(&"notify-boom"));
+    assert_eq!(*slog.lock().unwrap(), "ab");
+    assert_eq!(sdb.read().entries.len(), 1);
+    // Writer lock must remain usable without deadlock after panic.
+    let mut next_tx = sdb.write();
+    next_tx
+      .entries
+      .insert(entry("e2", "c2", "g1", &[]))
+      .unwrap();
+    next_tx.abort();
+  }
+}
+
+#[test]
 fn watch_set_fan_in_sweep_and_collections() {
   // Mirrors go-memdb/watch_test.go TestWatch: sweep set sizes and firing slots.
   let db = unsync::Radex::<WatchSchema>::default();

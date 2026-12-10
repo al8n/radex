@@ -931,9 +931,9 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     Row: CheapClone,
   {
     diff_multi_keys::<Row, E>(old, new, |op| match op {
-      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, ok, pk),
+      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk),
       MultiKeyOp::Insert(nk) => {
-        bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, nk, pk, new.cheap_clone())
+        bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, nk, pk, new.cheap_clone())
       }
     });
   }

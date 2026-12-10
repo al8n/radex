@@ -70,10 +70,13 @@ pub mod __private {
 }
 
 /// Executes post-commit deferred callbacks in LIFO order, ensuring remaining callbacks still run
-/// even if an earlier callback unwinds.
+/// even if a prior post-publication step or an earlier callback panicked.
 #[cfg(feature = "std")]
-pub(crate) fn run_deferred_lifo<F>(mut deferred: std::vec::Vec<F>, invoke: fn(F)) {
-  let mut first_panic = None;
+pub(crate) fn run_deferred_lifo<F>(
+  mut deferred: std::vec::Vec<F>,
+  invoke: fn(F),
+  mut first_panic: Option<std::boxed::Box<dyn core::any::Any + Send>>,
+) {
   while let Some(f) = deferred.pop() {
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke(f)))
       && first_panic.is_none()
@@ -86,25 +89,35 @@ pub(crate) fn run_deferred_lifo<F>(mut deferred: std::vec::Vec<F>, invoke: fn(F)
   }
 }
 
-/// Executes post-commit deferred callbacks in LIFO order on `no_std + alloc`, draining remaining
-/// callbacks via a drop guard if a callback unwinds.
+/// Drop guard that drains post-commit deferred callbacks in LIFO order on `no_std + alloc`,
+/// ensuring remaining callbacks still execute if post-publication cleanup or an earlier callback
+/// unwinds.
 #[cfg(not(feature = "std"))]
-pub(crate) fn run_deferred_lifo<F>(deferred: std::vec::Vec<F>, invoke: fn(F)) {
-  struct Guard<F> {
-    deferred: std::vec::Vec<F>,
-    invoke: fn(F),
+pub(crate) struct DeferredLifoGuard<F> {
+  deferred: std::vec::Vec<F>,
+  invoke: fn(F),
+}
+
+#[cfg(not(feature = "std"))]
+impl<F> DeferredLifoGuard<F> {
+  #[inline]
+  pub(crate) const fn new(deferred: std::vec::Vec<F>, invoke: fn(F)) -> Self {
+    Self { deferred, invoke }
   }
 
-  impl<F> Drop for Guard<F> {
-    fn drop(&mut self) {
-      while let Some(f) = self.deferred.pop() {
-        (self.invoke)(f);
-      }
+  #[inline]
+  pub(crate) fn run(mut self) {
+    while let Some(f) = self.deferred.pop() {
+      (self.invoke)(f);
     }
   }
+}
 
-  let mut guard = Guard { deferred, invoke };
-  while let Some(f) = guard.deferred.pop() {
-    (guard.invoke)(f);
+#[cfg(not(feature = "std"))]
+impl<F> Drop for DeferredLifoGuard<F> {
+  fn drop(&mut self) {
+    while let Some(f) = self.deferred.pop() {
+      (self.invoke)(f);
+    }
   }
 }

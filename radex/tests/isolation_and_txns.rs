@@ -461,15 +461,16 @@ fn sync_single_writer_multi_reader_and_defer() {
 
   // Verify sync::Txn::defer runs in LIFO order after publish and unlock, and accepts Send
   // (non-Sync) captures like mpsc::Sender.
+  let defer_log_ref = &defer_log;
   w1.defer(|| {
     assert_eq!(db.read().primary_tbl.get("k1").unwrap().note, "v1");
-    defer_log.lock().unwrap().push('c');
+    defer_log_ref.lock().unwrap().push('c');
   });
   w1.defer(move || {
     defer_ch_tx.send("sent-after-commit").unwrap();
-    defer_log.lock().unwrap().push('b');
+    defer_log_ref.lock().unwrap().push('b');
   });
-  w1.defer(|| defer_log.lock().unwrap().push('a'));
+  w1.defer(|| defer_log_ref.lock().unwrap().push('a'));
   w1.commit();
   assert_eq!(*defer_log.lock().unwrap(), "abc");
   assert_eq!(defer_ch_rx.recv().unwrap(), "sent-after-commit");

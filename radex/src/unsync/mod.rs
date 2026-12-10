@@ -118,12 +118,42 @@ impl<S: Schema + Clone> Txn<'_, S> {
       deferred,
     } = self;
     let next = S::commit(txn);
-    *db.state.borrow_mut() = next.clone();
-    #[cfg(feature = "watch")]
-    next.notify_changes_since(&base);
-    #[cfg(not(feature = "watch"))]
-    let _ = base;
-    crate::run_deferred_lifo(deferred, |f| f());
+    let published = next.clone();
+    let prev = core::mem::replace(&mut *db.state.borrow_mut(), published);
+    #[cfg(feature = "std")]
+    {
+      #[cfg(feature = "watch")]
+      let mut first_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        next.notify_changes_since(&base);
+      }))
+      .err();
+      #[cfg(not(feature = "watch"))]
+      let mut first_panic = None;
+      if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(prev);
+      }))
+        && first_panic.is_none()
+      {
+        first_panic = Some(payload);
+      }
+      if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(base);
+      }))
+        && first_panic.is_none()
+      {
+        first_panic = Some(payload);
+      }
+      crate::run_deferred_lifo(deferred, |f| f(), first_panic);
+    }
+    #[cfg(not(feature = "std"))]
+    {
+      let deferred_guard = crate::DeferredLifoGuard::new(deferred, |f| f());
+      #[cfg(feature = "watch")]
+      next.notify_changes_since(&base);
+      drop(prev);
+      drop(base);
+      deferred_guard.run();
+    }
     next
   }
 }

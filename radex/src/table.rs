@@ -555,8 +555,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let (primary, indexes) = self.ensure_dirty();
     let mut removed = 0;
     for row in &to_remove {
-      let pk = Pk::extract(row);
-      if let Some(old) = primary.remove(&*pk) {
+      let old = {
+        let pk = Pk::extract(row);
+        primary.remove(&*pk)
+      };
+      if let Some(old) = old {
         let old_pk = Pk::extract(&old);
         Idx::remove(indexes, &*old_pk, &old);
         removed += 1;
