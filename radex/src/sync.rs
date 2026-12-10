@@ -1,11 +1,19 @@
 //! Thread-safe (`Send + Sync` when `S: Send + Sync`) lock-free MVCC database wrapper.
 
 use core::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+  boxed::Box,
+  sync::{Arc, Mutex, MutexGuard},
+  vec::Vec,
+};
 
 use arc_swap::ArcSwap;
 
 use crate::Schema;
+pub use crate::{
+  Bucket, BucketIter, MultiIndex, MultiIndexTxn, SecondaryIndex, SecondaryIndexTxn, Table,
+  TableTxn, UniqueIndex, UniqueIndexTxn,
+};
 
 /// A lock-free MVCC in-memory database parameterized over a typed database state `S`.
 ///
@@ -58,6 +66,7 @@ impl<S: Schema> Radex<S> {
       _guard: guard,
       base,
       txn,
+      deferred: Vec::new(),
     }
   }
 }
@@ -78,25 +87,38 @@ pub struct Txn<'a, S: Schema> {
   _guard: MutexGuard<'a, ()>,
   base: Arc<S>,
   txn: S::Txn,
+  deferred: Vec<Box<dyn FnOnce() + 'a>>,
 }
 
-impl<S: Schema> Txn<'_, S> {
+impl<'a, S: Schema> Txn<'a, S> {
   /// Returns the immutable base snapshot this write transaction was opened against.
   #[inline]
   pub fn base(&self) -> &S {
     &self.base
   }
 
+  /// Registers a callback to run in LIFO order strictly after this transaction commits, publishes
+  /// its new snapshot, fires watches, and releases the writer lock.
+  ///
+  /// If the transaction is aborted or dropped without committing, deferred callbacks are discarded
+  /// without running.
+  #[inline]
+  pub fn defer(&mut self, f: impl FnOnce() + 'a) {
+    self.deferred.push(Box::new(f));
+  }
+
   /// Commits and atomically publishes the transaction, returning the new snapshot.
   ///
-  /// Follows **commit -> publish -> notify**: watchers wake only after readers can observe
-  /// the new snapshot.
+  /// Follows **commit -> publish -> notify -> unlock -> defer**: watchers wake only after readers
+  /// can observe the new snapshot, and deferred callbacks run in LIFO order after the writer lock
+  /// has been released.
   pub fn commit(self) -> Arc<S> {
     let Self {
       db,
       _guard,
       base,
       txn,
+      mut deferred,
     } = self;
     let next = Arc::new(S::commit(txn));
     db.state.store(Arc::clone(&next));
@@ -105,10 +127,13 @@ impl<S: Schema> Txn<'_, S> {
     #[cfg(not(feature = "watch"))]
     let _ = base;
     drop(_guard);
+    while let Some(f) = deferred.pop() {
+      f();
+    }
     next
   }
 
-  /// Explicitly aborts the transaction, discarding all staged mutations.
+  /// Explicitly aborts the transaction, discarding all staged mutations and deferred callbacks.
   #[inline]
   pub fn abort(self) {
     drop(self);

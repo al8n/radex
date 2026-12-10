@@ -402,3 +402,48 @@ fn bucket_query_key_flexibility_across_all_tiers() {
     b.assert_invariants::<StrId>();
   }
 }
+
+#[test]
+fn unsync_bucket_three_tier_lifecycle_and_structural_sharing() {
+  use crate::unsync::Bucket as UnsyncBucket;
+
+  let mut b = UnsyncBucket::single(0u64);
+  assert_eq!(b.tier(), BucketTier::Single);
+  assert_eq!(b.first(), Some(&0));
+  assert_eq!(b.last(), Some(&0));
+
+  for i in 1..150u64 {
+    b = b.insert::<SelfId, _>(&i, i);
+  }
+  assert_eq!(b.tier(), BucketTier::Tree);
+  assert_eq!(b.len(), 150);
+  b.assert_invariants::<SelfId>();
+
+  // Absent remove does not copy root.
+  let snap = b.cheap_clone();
+  let b = b.remove::<SelfId, _>(&999u64).unwrap();
+  assert!(b.shares_root_with(&snap));
+
+  // Mutating shares untouched subtrees via Rc::ptr_eq.
+  let b = b.insert::<SelfId, _>(&500u64, 500);
+  assert!(!b.shares_root_with(&snap));
+  assert!(b.shared_root_child_count(&snap) >= 1);
+  assert_eq!(snap.len(), 150);
+  assert_eq!(b.len(), 151);
+
+  // Reverse iteration and demotion back to Small -> Single -> None.
+  assert_eq!(b.iter().rev().next(), Some(&500));
+  let mut b = b.remove::<SelfId, _>(&500u64).unwrap();
+  for i in (TREE_DEMOTE_THRESHOLD as u64)..150u64 {
+    b = b.remove::<SelfId, _>(&i).unwrap();
+  }
+  assert_eq!(b.tier(), BucketTier::Small);
+  assert_eq!(b.len(), TREE_DEMOTE_THRESHOLD);
+  b.assert_invariants::<SelfId>();
+
+  for i in 1..(TREE_DEMOTE_THRESHOLD as u64) {
+    b = b.remove::<SelfId, _>(&i).unwrap();
+  }
+  assert_eq!(b.tier(), BucketTier::Single);
+  assert!(b.remove::<SelfId, _>(&0u64).is_none());
+}

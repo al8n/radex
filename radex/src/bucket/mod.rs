@@ -1,7 +1,7 @@
 mod btree;
 
 use core::{cmp::Ordering, iter::FusedIterator, ops::Deref, slice};
-use std::{sync::Arc, vec, vec::Vec};
+use std::{rc::Rc, sync::Arc, vec, vec::Vec};
 
 use btree::{BTree, TreeIter};
 use cheap_clone::CheapClone;
@@ -63,6 +63,39 @@ impl PtrKind for ArcKind {
   #[inline]
   fn ptr_eq<T>(a: &Self::Ptr<T>, b: &Self::Ptr<T>) -> bool {
     Arc::ptr_eq(a, b)
+  }
+}
+
+/// Single-threaded (`Rc`) pointer strategy with zero atomic refcount overhead.
+pub(crate) struct RcKind;
+
+impl PtrKind for RcKind {
+  type Ptr<T> = Rc<T>;
+
+  #[inline]
+  fn new<T>(val: T) -> Self::Ptr<T> {
+    Rc::new(val)
+  }
+
+  #[inline]
+  fn clone_ptr<T>(ptr: &Self::Ptr<T>) -> Self::Ptr<T> {
+    Rc::clone(ptr)
+  }
+
+  #[inline]
+  fn make_mut<T: Clone>(ptr: &mut Self::Ptr<T>) -> &mut T {
+    Rc::make_mut(ptr)
+  }
+
+  #[inline]
+  fn try_unwrap<T>(ptr: Self::Ptr<T>) -> Result<T, Self::Ptr<T>> {
+    Rc::try_unwrap(ptr)
+  }
+
+  #[cfg(test)]
+  #[inline]
+  fn ptr_eq<T>(a: &Self::Ptr<T>, b: &Self::Ptr<T>) -> bool {
+    Rc::ptr_eq(a, b)
   }
 }
 

@@ -1,9 +1,24 @@
-//! Single-threaded (`!Sync`) `no_std + alloc` MVCC database wrapper.
+//! Single-threaded (`!Send`, `!Sync`) `no_std + alloc` MVCC database, tables, and indexes.
+//!
+//! Every persistent structure in this module (`Table`, `UniqueIndex`, `SecondaryIndex`,
+//! `MultiIndex`, and `Bucket`) is backed by `Rc` and `iradix::unsync::Radix`, eliminating all
+//! atomic reference-count traffic for thread-per-core and WebAssembly deployments.
+
+mod bucket;
+mod index;
+mod table;
 
 use core::{
   cell::RefCell,
   ops::{Deref, DerefMut},
 };
+use std::{boxed::Box, vec::Vec};
+
+pub use bucket::{Bucket, BucketIter};
+pub use index::{
+  MultiIndex, MultiIndexTxn, SecondaryIndex, SecondaryIndexTxn, UniqueIndex, UniqueIndexTxn,
+};
+pub use table::{Table, TableTxn};
 
 use crate::Schema;
 
@@ -37,7 +52,7 @@ impl<S: Schema + Clone> Radex<S> {
   /// Begins a write transaction against the current snapshot.
   ///
   /// Dropping the returned [`Txn`] without calling [`commit`](Txn::commit) aborts
-  /// all staged mutations.
+  /// all staged mutations and discards deferred callbacks.
   pub fn write(&self) -> Txn<'_, S> {
     let base = self.snapshot();
     let txn = base.begin();
@@ -45,6 +60,7 @@ impl<S: Schema + Clone> Radex<S> {
       db: self,
       base,
       txn,
+      deferred: Vec::new(),
     }
   }
 }
@@ -60,16 +76,27 @@ pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
   base: S,
   txn: S::Txn,
+  deferred: Vec<Box<dyn FnOnce() + 'a>>,
 }
 
-impl<S: Schema> Txn<'_, S> {
+impl<'a, S: Schema> Txn<'a, S> {
   /// Returns the immutable base snapshot this write transaction was opened against.
   #[inline]
   pub fn base(&self) -> &S {
     &self.base
   }
 
-  /// Explicitly aborts the transaction, discarding all staged mutations.
+  /// Registers a callback to run in LIFO order strictly after this transaction commits and
+  /// publishes its new snapshot.
+  ///
+  /// If the transaction is aborted or dropped without committing, deferred callbacks are discarded
+  /// without running.
+  #[inline]
+  pub fn defer(&mut self, f: impl FnOnce() + 'a) {
+    self.deferred.push(Box::new(f));
+  }
+
+  /// Explicitly aborts the transaction, discarding all staged mutations and deferred callbacks.
   #[inline]
   pub fn abort(self) {
     drop(self);
@@ -78,14 +105,25 @@ impl<S: Schema> Txn<'_, S> {
 
 impl<S: Schema + Clone> Txn<'_, S> {
   /// Commits and publishes the transaction, returning the new snapshot.
+  ///
+  /// Follows **commit -> publish -> notify -> defer**: deferred callbacks run in LIFO order after
+  /// the new snapshot is published and the internal `RefCell` borrow is released.
   pub fn commit(self) -> S {
-    let Self { db, base, txn } = self;
+    let Self {
+      db,
+      base,
+      txn,
+      mut deferred,
+    } = self;
     let next = S::commit(txn);
     *db.state.borrow_mut() = next.clone();
     #[cfg(feature = "watch")]
     next.notify_changes_since(&base);
     #[cfg(not(feature = "watch"))]
     let _ = base;
+    while let Some(f) = deferred.pop() {
+      f();
+    }
     next
   }
 }
