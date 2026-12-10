@@ -1,6 +1,7 @@
 use core::iter::FusedIterator;
 
 use cheap_clone::CheapClone;
+use iradix::RadixKey;
 
 use crate::{PrimaryKey, QueryKey, bucket::unsync_core};
 
@@ -62,7 +63,7 @@ impl<Row> Bucket<Row> {
     Pk: PrimaryKey<Row>,
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    self.core.get::<Pk, Q>(pk)
+    self.core.get::<Pk, _>(pk.as_query_key())
   }
 
   /// Inserts or replaces `row` inside this bucket, maintaining primary-key order.
@@ -76,8 +77,18 @@ impl<Row> Bucket<Row> {
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
+    self.insert_key::<Pk, _>(pk.as_query_key(), row)
+  }
+
+  #[inline]
+  pub(crate) fn insert_key<Pk, K>(self, pk: &K, row: Row) -> Self
+  where
+    Pk: PrimaryKey<Row>,
+    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+    Row: CheapClone,
+  {
     Self {
-      core: self.core.insert::<Pk, Q>(pk, row),
+      core: self.core.insert::<Pk, K>(pk, row),
     }
   }
 
@@ -90,7 +101,17 @@ impl<Row> Bucket<Row> {
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    self.core.remove::<Pk, Q>(pk).map(|core| Self { core })
+    self.remove_key::<Pk, _>(pk.as_query_key())
+  }
+
+  #[inline]
+  pub(crate) fn remove_key<Pk, K>(self, pk: &K) -> Option<Self>
+  where
+    Pk: PrimaryKey<Row>,
+    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+    Row: CheapClone,
+  {
+    self.core.remove::<Pk, K>(pk).map(|core| Self { core })
   }
 }
 

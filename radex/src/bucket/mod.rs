@@ -1,6 +1,7 @@
 use core::iter::FusedIterator;
 
 use cheap_clone::CheapClone;
+use iradix::RadixKey;
 
 use crate::{PrimaryKey, QueryKey};
 
@@ -13,28 +14,27 @@ pub(crate) const SMALL_PROMOTE_THRESHOLD: usize = 64;
 /// The hysteresis gap (`17..=64`) prevents promotion/demotion thrashing around the boundary.
 pub(crate) const TREE_DEMOTE_THRESHOLD: usize = 16;
 
-#[path = "."]
+#[macro_use]
+mod btree;
+#[macro_use]
+mod storage;
+
 pub(crate) mod sync_core {
-  pub(super) use std::sync::Arc as SharedPtr;
-
-  #[path = "btree.rs"]
-  mod btree;
-  #[path = "core.rs"]
-  mod inner;
-
-  pub(crate) use inner::{BucketCore, BucketIterCore};
+  mod btree {
+    use std::sync::Arc;
+    define_btree!(Arc);
+  }
+  use std::sync::Arc;
+  define_bucket_core!(Arc);
 }
 
-#[path = "."]
 pub(crate) mod unsync_core {
-  pub(super) use std::rc::Rc as SharedPtr;
-
-  #[path = "btree.rs"]
-  mod btree;
-  #[path = "core.rs"]
-  mod inner;
-
-  pub(crate) use inner::{BucketCore, BucketIterCore};
+  mod btree {
+    use std::rc::Rc;
+    define_btree!(Rc);
+  }
+  use std::rc::Rc;
+  define_bucket_core!(Rc);
 }
 
 /// Zero-encoding, `O(1)`-clone container for rows sharing the same key in a non-unique
@@ -98,7 +98,7 @@ impl<Row> Bucket<Row> {
     Pk: PrimaryKey<Row>,
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    self.core.get::<Pk, Q>(pk)
+    self.core.get::<Pk, _>(pk.as_query_key())
   }
 
   /// Inserts or replaces `row` inside this bucket, maintaining primary-key order.
@@ -112,8 +112,18 @@ impl<Row> Bucket<Row> {
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
+    self.insert_key::<Pk, _>(pk.as_query_key(), row)
+  }
+
+  #[inline]
+  pub(crate) fn insert_key<Pk, K>(self, pk: &K, row: Row) -> Self
+  where
+    Pk: PrimaryKey<Row>,
+    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+    Row: CheapClone,
+  {
     Self {
-      core: self.core.insert::<Pk, Q>(pk, row),
+      core: self.core.insert::<Pk, K>(pk, row),
     }
   }
 
@@ -126,7 +136,17 @@ impl<Row> Bucket<Row> {
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    self.core.remove::<Pk, Q>(pk).map(|core| Self { core })
+    self.remove_key::<Pk, _>(pk.as_query_key())
+  }
+
+  #[inline]
+  pub(crate) fn remove_key<Pk, K>(self, pk: &K) -> Option<Self>
+  where
+    Pk: PrimaryKey<Row>,
+    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+    Row: CheapClone,
+  {
+    self.core.remove::<Pk, K>(pk).map(|core| Self { core })
   }
 }
 

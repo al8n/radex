@@ -1422,3 +1422,256 @@ fn custom_index_without_clean_validation_reuses_same_txn_across_validate_and_app
   assert_eq!(upinned.last_validated.get(), Some(2));
   assert_eq!(upinned.last_applied.get(), Some(2));
 }
+
+#[test]
+fn shared_refcell_pk_unique_and_clone_never_overlap_on_both_backends() {
+  use core::{
+    cell::{RefCell, RefMut},
+    ops::Deref,
+  };
+
+  struct RefMutU64<'a>(RefMut<'a, u64>);
+  impl Deref for RefMutU64<'_> {
+    type Target = u64;
+    fn deref(&self) -> &u64 {
+      &self.0
+    }
+  }
+
+  // Case 1: PK and UniqueIndex both mutably borrow fields of the SAME RefCell.
+  #[derive(Debug)]
+  struct SharedTupleRow(Rc<RefCell<(u64, u64)>>);
+  impl Clone for SharedTupleRow {
+    fn clone(&self) -> Self {
+      Self(Rc::clone(&self.0))
+    }
+  }
+  impl CheapClone for SharedTupleRow {}
+
+  struct SharedTuplePk;
+  impl PrimaryKey<SharedTupleRow> for SharedTuplePk {
+    type Key = u64;
+    type Ref<'a> = RefMutU64<'a>;
+    fn extract(row: &SharedTupleRow) -> Self::Ref<'_> {
+      RefMutU64(RefMut::map(row.0.borrow_mut(), |t| &mut t.0))
+    }
+  }
+
+  struct SharedTupleUnique;
+  impl KeyExtractor<SharedTupleRow> for SharedTupleUnique {
+    const NAME: &'static str = "shared_tuple.unique";
+    type Key = u64;
+    type Ref<'a> = RefMutU64<'a>;
+    fn extract(row: &SharedTupleRow) -> Option<Self::Ref<'_>> {
+      Some(RefMutU64(RefMut::map(row.0.borrow_mut(), |t| &mut t.1)))
+    }
+  }
+
+  // Sync Table + UniqueIndex: first insert on clean table, second on dirty, update, remove.
+  let table =
+    Table::<SharedTupleRow, SharedTuplePk, UniqueIndex<SharedTupleRow, SharedTupleUnique>>::new();
+  let mut tx = table.txn();
+  tx.insert(SharedTupleRow(Rc::new(RefCell::new((1, 100)))))
+    .unwrap();
+  tx.insert(SharedTupleRow(Rc::new(RefCell::new((2, 200)))))
+    .unwrap();
+  tx.insert(SharedTupleRow(Rc::new(RefCell::new((1, 101)))))
+    .unwrap();
+  assert!(tx.remove(&2u64).is_some());
+  let snap = tx.commit();
+  assert_eq!(snap.len(), 1);
+  assert_eq!(snap.indexes().get(&101u64).unwrap().0.borrow().0, 1);
+
+  // Unsync Table + unsync::UniqueIndex.
+  let utable = unsync::Table::<
+    SharedTupleRow,
+    SharedTuplePk,
+    unsync::UniqueIndex<SharedTupleRow, SharedTupleUnique>,
+  >::new();
+  let mut utx = utable.txn();
+  utx
+    .insert(SharedTupleRow(Rc::new(RefCell::new((1, 100)))))
+    .unwrap();
+  utx
+    .insert(SharedTupleRow(Rc::new(RefCell::new((1, 101)))))
+    .unwrap();
+  assert_eq!(utx.clear(), 1);
+  let usnap = utx.commit();
+  assert!(usnap.is_empty());
+  assert!(usnap.indexes().is_empty());
+
+  // Case 2: UniqueIndex returns RefMut while derived Clone borrows that same RefCell.
+  #[derive(Debug, Clone)]
+  struct InlineCellRow {
+    id: u64,
+    unique_key: RefCell<u64>,
+  }
+  impl CheapClone for InlineCellRow {}
+
+  struct InlineCellPk;
+  impl PrimaryKey<InlineCellRow> for InlineCellPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &InlineCellRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct InlineCellUnique;
+  impl KeyExtractor<InlineCellRow> for InlineCellUnique {
+    const NAME: &'static str = "inline_cell.unique";
+    type Key = u64;
+    type Ref<'a> = RefMutU64<'a>;
+    fn extract(row: &InlineCellRow) -> Option<Self::Ref<'_>> {
+      Some(RefMutU64(row.unique_key.borrow_mut()))
+    }
+  }
+
+  let table =
+    Table::<InlineCellRow, InlineCellPk, UniqueIndex<InlineCellRow, InlineCellUnique>>::new();
+  let mut tx = table.txn();
+  tx.insert(InlineCellRow {
+    id: 1,
+    unique_key: RefCell::new(50),
+  })
+  .unwrap();
+  tx.insert(InlineCellRow {
+    id: 1,
+    unique_key: RefCell::new(51),
+  })
+  .unwrap();
+  let snap = tx.commit();
+  assert_eq!(snap.indexes().get(&51u64).unwrap().id, 1);
+
+  let utable = unsync::Table::<
+    InlineCellRow,
+    InlineCellPk,
+    unsync::UniqueIndex<InlineCellRow, InlineCellUnique>,
+  >::new();
+  let mut utx = utable.txn();
+  utx
+    .insert(InlineCellRow {
+      id: 1,
+      unique_key: RefCell::new(60),
+    })
+    .unwrap();
+  utx
+    .insert(InlineCellRow {
+      id: 1,
+      unique_key: RefCell::new(61),
+    })
+    .unwrap();
+  let usnap = utx.commit();
+  assert_eq!(usnap.indexes().get(&61u64).unwrap().id, 1);
+}
+
+#[test]
+fn interrupted_bulk_delete_poisons_table_txn_on_both_backends() {
+  use core::{
+    cell::{RefCell, RefMut},
+    ops::Deref,
+  };
+
+  #[derive(Debug)]
+  struct GuardRow {
+    id: &'static str,
+    sec: Rc<RefCell<u64>>,
+  }
+  impl Clone for GuardRow {
+    fn clone(&self) -> Self {
+      Self {
+        id: self.id,
+        sec: Rc::clone(&self.sec),
+      }
+    }
+  }
+  impl CheapClone for GuardRow {}
+
+  struct GuardPk;
+  impl PrimaryKey<GuardRow> for GuardPk {
+    type Key = str;
+    type Ref<'a> = &'a str;
+    fn extract(row: &GuardRow) -> Self::Ref<'_> {
+      row.id
+    }
+  }
+
+  struct RefMutU64<'a>(RefMut<'a, u64>);
+  impl Deref for RefMutU64<'_> {
+    type Target = u64;
+    fn deref(&self) -> &u64 {
+      &self.0
+    }
+  }
+
+  struct GuardSec;
+  impl KeyExtractor<GuardRow> for GuardSec {
+    const NAME: &'static str = "guard.sec";
+    type Key = u64;
+    type Ref<'a> = RefMutU64<'a>;
+    fn extract(row: &GuardRow) -> Option<Self::Ref<'_>> {
+      Some(RefMutU64(row.sec.borrow_mut()))
+    }
+  }
+
+  // Sync Table: hold a mutable borrow on `sec` so `clear()` panics mid-removal;
+  // catching the panic must leave the transaction poisoned and uncommittable.
+  let sec = Rc::new(RefCell::new(77));
+  let table = Table::<GuardRow, GuardPk, SecondaryIndex<GuardRow, GuardSec>>::new();
+  let mut tx = table.txn();
+  tx.insert(GuardRow {
+    id: "a-1",
+    sec: Rc::clone(&sec),
+  })
+  .unwrap();
+  let snap = tx.commit();
+
+  let mut tx = snap.txn();
+  let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _held = sec.borrow_mut();
+    tx.clear();
+  }));
+  assert!(panic_res.is_err());
+  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.len())).is_err());
+  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.is_dirty())).is_err());
+  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.get("a-1"))).is_err());
+  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.commit())).is_err());
+
+  // Dropping a poisoned transaction without committing must abort cleanly (no double panic).
+  let mut tx_drop = snap.txn();
+  let drop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _held = sec.borrow_mut();
+    tx_drop.remove_prefix("a-");
+  }));
+  assert!(drop_res.is_err());
+  drop(tx_drop);
+
+  // Unsync Table: same guarantee for `remove_prefix()` and `clear()`.
+  let utable =
+    unsync::Table::<GuardRow, GuardPk, unsync::SecondaryIndex<GuardRow, GuardSec>>::new();
+  let mut utx = utable.txn();
+  utx
+    .insert(GuardRow {
+      id: "a-1",
+      sec: Rc::clone(&sec),
+    })
+    .unwrap();
+  let usnap = utx.commit();
+
+  let mut utx = usnap.txn();
+  let upanic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _held = sec.borrow_mut();
+    utx.remove_prefix("a-");
+  }));
+  assert!(upanic_res.is_err());
+  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| utx.len())).is_err());
+  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| utx.commit())).is_err());
+
+  let mut utx_drop = usnap.txn();
+  let udrop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _held = sec.borrow_mut();
+    utx_drop.clear();
+  }));
+  assert!(udrop_res.is_err());
+  drop(utx_drop);
+}

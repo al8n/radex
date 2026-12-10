@@ -6,6 +6,7 @@
 
 mod bucket;
 mod index;
+mod iter;
 mod table;
 
 use core::{
@@ -18,6 +19,7 @@ pub use bucket::{Bucket, BucketIter};
 pub use index::{
   MultiIndex, MultiIndexTxn, SecondaryIndex, SecondaryIndexTxn, UniqueIndex, UniqueIndexTxn,
 };
+pub use iter::{BucketedIter, RowIter};
 pub use table::{Table, TableTxn};
 
 use crate::Schema;
@@ -124,10 +126,14 @@ impl<S: Schema + Clone> Txn<'_, S> {
     {
       let mut first_panic = None;
       #[cfg(feature = "watch")]
-      crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&base));
+      crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));
       crate::catch_first_panic(&mut first_panic, || drop(prev));
       crate::catch_first_panic(&mut first_panic, || drop(base));
-      crate::run_deferred_lifo(deferred, |f| f(), first_panic);
+      if let Some(payload) = crate::run_deferred_lifo(deferred, |f| f(), first_panic) {
+        let mut resume = Some(payload);
+        crate::catch_first_panic(&mut resume, || drop(next));
+        std::panic::resume_unwind(resume.expect("first panic payload preserved"));
+      }
     }
     #[cfg(not(feature = "std"))]
     {
@@ -137,7 +143,7 @@ impl<S: Schema + Clone> Txn<'_, S> {
       {
         let (old_state, old_base) = (prev, base);
         #[cfg(feature = "watch")]
-        next.notify_changes_since(&old_base);
+        next.notify_changes_since(&old_state);
         drop(old_state);
         drop(old_base);
       }

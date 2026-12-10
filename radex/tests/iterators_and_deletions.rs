@@ -653,3 +653,274 @@ fn query_key_borrowed_types_across_query_and_delete_methods() {
   assert!(stx.remove(&LowerStr("BETA-1")).is_some());
   assert!(stx.is_empty());
 }
+
+#[test]
+fn query_iterators_do_not_capture_local_query_lifetimes() {
+  use radex::{BucketedIter, RowIter, TableTxn};
+
+  // Each helper constructs a local `String` + `Cow<'local, str>` query wrapper and returns the
+  // cursor tied ONLY to `&'a`, verifying zero capture of `Q`'s embedded lifetime.
+  fn table_prefix<'a>(
+    t: &'a Table<ItemRow, ItemId, ItemIndexes>,
+    raw: &str,
+  ) -> RowIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    t.iter_prefix(&q)
+  }
+
+  fn table_prefix_rev<'a>(
+    t: &'a Table<ItemRow, ItemId, ItemIndexes>,
+    raw: &str,
+  ) -> RowIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    t.iter_prefix_rev(&q)
+  }
+
+  fn table_lower<'a>(
+    t: &'a Table<ItemRow, ItemId, ItemIndexes>,
+    raw: &str,
+  ) -> RowIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    t.iter_lower_bound(&q)
+  }
+
+  fn table_rev_lower<'a>(
+    t: &'a Table<ItemRow, ItemId, ItemIndexes>,
+    raw: &str,
+  ) -> RowIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    t.iter_reverse_lower_bound(&q)
+  }
+
+  fn txn_prefix<'a>(
+    tx: &'a TableTxn<ItemRow, ItemId, ItemIndexes>,
+    raw: &str,
+  ) -> RowIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    tx.iter_prefix(&q)
+  }
+
+  fn unique_prefix<'a>(
+    idx: &'a UniqueIndex<ItemRow, ByCode>,
+    raw: &str,
+  ) -> RowIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    idx.iter_prefix(&q)
+  }
+
+  fn secondary_exact<'a>(
+    idx: &'a SecondaryIndex<ItemRow, ByGroup>,
+    raw: &str,
+  ) -> BucketedIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    idx.iter_exact(&q)
+  }
+
+  fn multi_prefix_rev<'a>(
+    idx: &'a MultiIndex<ItemRow, ByTags>,
+    raw: &str,
+  ) -> BucketedIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    idx.iter_prefix_rev(&q)
+  }
+
+  type UnsyncItemIndexes = (
+    unsync::UniqueIndex<ItemRow, ByCode>,
+    unsync::SecondaryIndex<ItemRow, ByGroup>,
+    unsync::MultiIndex<ItemRow, ByTags>,
+  );
+
+  fn unsync_table_prefix<'a>(
+    t: &'a unsync::Table<ItemRow, ItemId, UnsyncItemIndexes>,
+    raw: &str,
+  ) -> unsync::RowIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    t.iter_prefix(&q)
+  }
+
+  fn unsync_secondary_exact<'a>(
+    idx: &'a unsync::SecondaryIndex<ItemRow, ByGroup>,
+    raw: &str,
+  ) -> unsync::BucketedIter<'a, char, ItemRow> {
+    let local = raw.to_ascii_lowercase();
+    let q = Cow::Borrowed(local.as_str());
+    idx.iter_exact(&q)
+  }
+
+  let table = Table::<ItemRow, ItemId, ItemIndexes>::new();
+  let mut tx = table.txn();
+  tx.insert(item("alpha-1", "c-a1", "eng", &["t-a", "t-b"]))
+    .unwrap();
+  tx.insert(item("alpha-2", "c-a2", "eng", &["t-b"])).unwrap();
+  tx.insert(item("beta-1", "c-b1", "ops", &["t-c"])).unwrap();
+  assert_eq!(txn_prefix(&tx, "ALPHA-").count(), 2);
+  let snap = tx.commit();
+
+  assert_eq!(
+    table_prefix(&snap, "ALPHA-")
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["alpha-1", "alpha-2"]
+  );
+  assert_eq!(
+    table_prefix_rev(&snap, "ALPHA-")
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["alpha-2", "alpha-1"]
+  );
+  assert_eq!(
+    table_lower(&snap, "ALPHA-2")
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["alpha-2", "beta-1"]
+  );
+  assert_eq!(
+    table_rev_lower(&snap, "ALPHA-2")
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["alpha-2", "alpha-1"]
+  );
+  assert_eq!(unique_prefix(&snap.indexes().0, "C-A").count(), 2);
+  assert_eq!(secondary_exact(&snap.indexes().1, "ENG").count(), 2);
+  assert_eq!(multi_prefix_rev(&snap.indexes().2, "T-").count(), 4);
+
+  #[cfg(feature = "watch")]
+  {
+    use radex::Watched;
+
+    fn table_prefix_watch<'a>(
+      t: &'a Table<ItemRow, ItemId, ItemIndexes>,
+      raw: &str,
+    ) -> Watched<RowIter<'a, char, ItemRow>> {
+      let local = raw.to_ascii_lowercase();
+      let q = Cow::Borrowed(local.as_str());
+      t.iter_prefix_watch(&q)
+    }
+
+    fn secondary_exact_watch<'a>(
+      idx: &'a SecondaryIndex<ItemRow, ByGroup>,
+      raw: &str,
+    ) -> Watched<BucketedIter<'a, char, ItemRow>> {
+      let local = raw.to_ascii_lowercase();
+      let q = Cow::Borrowed(local.as_str());
+      idx.iter_exact_watch(&q)
+    }
+
+    assert_eq!(table_prefix_watch(&snap, "ALPHA-").into_value().count(), 2);
+    assert_eq!(
+      secondary_exact_watch(&snap.indexes().1, "ENG")
+        .into_value()
+        .count(),
+      2
+    );
+  }
+
+  let utable = unsync::Table::<ItemRow, ItemId, UnsyncItemIndexes>::new();
+  let mut utx = utable.txn();
+  utx
+    .insert(item("alpha-1", "c-a1", "eng", &["t-a"]))
+    .unwrap();
+  let usnap = utx.commit();
+  assert_eq!(unsync_table_prefix(&usnap, "ALPHA-").count(), 1);
+  assert_eq!(unsync_secondary_exact(&usnap.indexes().1, "ENG").count(), 1);
+}
+
+#[test]
+fn index_free_bulk_delete_does_not_clone_removed_rows() {
+  use alloc::rc::Rc;
+  use core::cell::Cell;
+
+  struct NoCloneOnDeleteRow {
+    id: &'static str,
+    forbid_clone: Rc<Cell<bool>>,
+  }
+
+  impl Clone for NoCloneOnDeleteRow {
+    fn clone(&self) -> Self {
+      assert!(
+        !self.forbid_clone.get(),
+        "index-free bulk delete must not clone removed rows"
+      );
+      Self {
+        id: self.id,
+        forbid_clone: Rc::clone(&self.forbid_clone),
+      }
+    }
+  }
+  impl CheapClone for NoCloneOnDeleteRow {}
+
+  struct NoClonePk;
+  impl PrimaryKey<NoCloneOnDeleteRow> for NoClonePk {
+    type Key = str;
+    type Ref<'a> = &'a str;
+    fn extract(row: &NoCloneOnDeleteRow) -> Self::Ref<'_> {
+      row.id
+    }
+  }
+
+  let forbid = Rc::new(Cell::new(false));
+  let make = |id: &'static str| NoCloneOnDeleteRow {
+    id,
+    forbid_clone: Rc::clone(&forbid),
+  };
+
+  // Sync index-free Table (`Idx = ()`): clear and remove_prefix must not clone removed rows,
+  // even while a live snapshot shares the trie.
+  let table = Table::<NoCloneOnDeleteRow, NoClonePk>::new();
+  let mut tx = table.txn();
+  for id in ["aa-1", "aa-2", "aa-3", "bb-1", "bb-2"] {
+    tx.insert(make(id)).unwrap();
+  }
+  let snap = tx.commit();
+
+  forbid.set(true);
+  let mut tx_clear = snap.txn();
+  assert_eq!(tx_clear.clear(), 5);
+  let empty = tx_clear.commit();
+  assert!(empty.is_empty());
+  assert_eq!(snap.len(), 5);
+
+  let mut tx_prefix = snap.txn();
+  assert_eq!(tx_prefix.remove_prefix("aa-"), 3);
+  let after_prefix = tx_prefix.commit();
+  assert_eq!(after_prefix.len(), 2);
+
+  // On a uniquely owned working copy, index-free `remove_where` also performs zero row clones.
+  forbid.set(false);
+  let mut tx_unique = Table::<NoCloneOnDeleteRow, NoClonePk>::new().txn();
+  for id in ["aa-1", "bb-1", "bb-2"] {
+    tx_unique.insert(make(id)).unwrap();
+  }
+  forbid.set(true);
+  assert_eq!(tx_unique.remove_where(|r| r.id.starts_with("bb-")), 2);
+  let after_where = tx_unique.commit();
+  assert_eq!(after_where.len(), 1);
+
+  // Unsync index-free Table (`Idx = ()`): same zero-clone guarantee.
+  forbid.set(false);
+  let utable = unsync::Table::<NoCloneOnDeleteRow, NoClonePk>::new();
+  let mut utx = utable.txn();
+  for id in ["aa-1", "aa-2", "bb-1"] {
+    utx.insert(make(id)).unwrap();
+  }
+  let usnap = utx.commit();
+
+  forbid.set(true);
+  let mut utx_clear = usnap.txn();
+  assert_eq!(utx_clear.clear(), 3);
+  assert!(utx_clear.commit().is_empty());
+  assert_eq!(usnap.len(), 3);
+
+  let mut utx_prefix = usnap.txn();
+  assert_eq!(utx_prefix.remove_prefix("aa-"), 2);
+  assert_eq!(utx_prefix.commit().len(), 1);
+}

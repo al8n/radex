@@ -419,6 +419,47 @@ fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
   }
 
   assert!(watch_fired(w_code));
+
+  // Overlapping unsync writers: w1 inserts a row and commits, a reader arms a watch on the new
+  // snapshot, then untouched w2 commits its stale empty snapshot. Notification must compare
+  // against the actually displaced snapshot (`prev`) so the watch fires.
+  let db2 = unsync::Radex::<MixedSchema>::default();
+  let mut w1 = db2.write();
+  let w2 = db2.write();
+  w1.entries.insert(entry("e-1", "c-1", "g1", &[])).unwrap();
+  w1.commit();
+
+  let snap1 = db2.snapshot();
+  let w_displaced = snap1.entries.indexes().watch("c-1");
+  assert!(!watch_fired(snap1.entries.indexes().watch("c-1")));
+
+  w2.commit();
+  assert!(
+    watch_fired(w_displaced),
+    "overlapping unsync commit must notify watches armed on the displaced snapshot"
+  );
+
+  // Reverse direction: w1 clears the entry, reader watches the empty snapshot, stale w2 restores.
+  let db3 = unsync::Radex::<MixedSchema>::default();
+  {
+    let mut tx = db3.write();
+    tx.entries.insert(entry("e-1", "c-1", "g1", &[])).unwrap();
+    tx.commit();
+  }
+  let mut w1 = db3.write();
+  let w2 = db3.write();
+  assert!(w1.entries.remove("e-1").is_some());
+  w1.commit();
+
+  let empty_snap = db3.snapshot();
+  let w_empty = empty_snap.entries.indexes().watch("c-1");
+  assert!(!watch_fired(empty_snap.entries.indexes().watch("c-1")));
+
+  w2.commit();
+  assert!(
+    watch_fired(w_empty),
+    "overlapping unsync commit restoring data must notify watches armed on the displaced empty snapshot"
+  );
 }
 
 #[test]

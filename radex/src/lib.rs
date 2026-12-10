@@ -13,6 +13,7 @@ extern crate std;
 mod bucket;
 mod error;
 mod index;
+mod iter;
 mod key;
 mod schema;
 #[cfg(feature = "std")]
@@ -43,6 +44,7 @@ pub use iradix::{self, RadixKey};
 #[cfg(feature = "future")]
 #[cfg_attr(docsrs, doc(cfg(feature = "future")))]
 pub use iradix::{RuntimeLite, sync::ChangedTimeout};
+pub use iter::{BucketedIter, RowIter};
 pub use key::{OwnedKey, QueryKey};
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
@@ -89,20 +91,18 @@ pub(crate) fn catch_first_panic(first_panic: &mut Option<PanicPayload>, f: impl 
   }
 }
 
-/// Executes post-commit deferred callbacks in LIFO order, ensuring remaining callbacks still run
-/// even if a prior post-publication step or an earlier callback panicked.
+/// Executes post-commit deferred callbacks in LIFO order, returning the first captured panic
+/// payload (if any) after all remaining callbacks have had a chance to run.
 #[cfg(feature = "std")]
 pub(crate) fn run_deferred_lifo<F>(
   mut deferred: std::vec::Vec<F>,
   invoke: fn(F),
   mut first_panic: Option<PanicPayload>,
-) {
+) -> Option<PanicPayload> {
   while let Some(f) = deferred.pop() {
     catch_first_panic(&mut first_panic, || invoke(f));
   }
-  if let Some(payload) = first_panic {
-    std::panic::resume_unwind(payload);
-  }
+  first_panic
 }
 
 /// Drop guard that drains post-commit deferred callbacks in LIFO order on `no_std + alloc`,

@@ -582,3 +582,149 @@ fn cheap_clone_and_sync_reexports_smoke() {
     assert!(st2.is_empty());
   }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn commit_handles_panicking_next_drop_during_defer_and_pre_commit_unlock_order() {
+  use core::sync::atomic::{AtomicBool, Ordering};
+
+  // Schema whose snapshot Drop can be armed to panic, verifying commit drops `next` inside
+  // catch_first_panic before resuming an earlier deferred panic (preventing double-panic abort).
+  #[derive(Clone)]
+  struct PanicDropSchema {
+    arm: Arc<AtomicBool>,
+    version: u64,
+  }
+
+  impl Default for PanicDropSchema {
+    fn default() -> Self {
+      Self {
+        arm: Arc::new(AtomicBool::new(false)),
+        version: 0,
+      }
+    }
+  }
+
+  impl Drop for PanicDropSchema {
+    fn drop(&mut self) {
+      if self.arm.swap(false, Ordering::SeqCst) {
+        panic!("next-drop-boom");
+      }
+    }
+  }
+
+  struct PanicDropTxn {
+    arm: Arc<AtomicBool>,
+    next_version: u64,
+  }
+
+  impl Schema for PanicDropSchema {
+    type Txn = PanicDropTxn;
+
+    fn begin(&self) -> Self::Txn {
+      PanicDropTxn {
+        arm: Arc::clone(&self.arm),
+        next_version: self.version + 1,
+      }
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      Self {
+        arm: txn.arm,
+        version: txn.next_version,
+      }
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  // 1. Unsync: `next` is distinct from `published`; arming drop panic inside a panicking
+  // deferred callback must resume the original deferred panic instead of aborting.
+  let udb = unsync::Radex::<PanicDropSchema>::default();
+  let uarm = Arc::clone(&udb.snapshot().arm);
+  let ures = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = udb.write();
+    tx.defer(move || {
+      uarm.store(true, Ordering::SeqCst);
+      panic!("unsync-defer-first");
+    });
+    tx.commit();
+  }));
+  assert_eq!(
+    ures.unwrap_err().downcast_ref::<&str>(),
+    Some(&"unsync-defer-first")
+  );
+  assert_eq!(udb.snapshot().version, 1);
+
+  // 2. Sync: a reentrant deferred callback replaces `db.state`, leaving `next` as the last Arc
+  // owner, then arms `next`'s Drop panic and panics itself.
+  let sdb = Arc::new(radex::sync::Radex::<PanicDropSchema>::default());
+  let sdb_cb = Arc::clone(&sdb);
+  let sarm = Arc::clone(&sdb.read().arm);
+  let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = sdb.write();
+    tx.defer(move || {
+      // Replace published snapshot so `commit`'s `next` becomes sole owner.
+      sdb_cb.write().commit();
+      sarm.store(true, Ordering::SeqCst);
+      panic!("sync-defer-first");
+    });
+    tx.commit();
+  }));
+  assert_eq!(
+    sres.unwrap_err().downcast_ref::<&str>(),
+    Some(&"sync-defer-first")
+  );
+  assert_eq!(sdb.read().version, 2);
+
+  // 3. Sync pre-publication panic in `S::commit`: writer mutex must release BEFORE abandoned
+  // deferred captures drop so a capture destructor opening `db.write()` cannot deadlock.
+  #[derive(Clone, Default)]
+  struct PanicCommitSchema;
+
+  impl Schema for PanicCommitSchema {
+    type Txn = ();
+
+    fn begin(&self) -> Self::Txn {}
+
+    fn commit(_txn: Self::Txn) -> Self {
+      panic!("pre-publish-commit-boom");
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  struct WriteOnDrop {
+    db: Arc<radex::sync::Radex<PanicCommitSchema>>,
+    acquired: Arc<AtomicBool>,
+  }
+
+  impl Drop for WriteOnDrop {
+    fn drop(&mut self) {
+      let tx = self.db.write();
+      self.acquired.store(true, Ordering::SeqCst);
+      tx.abort();
+    }
+  }
+
+  let pdb = Arc::new(radex::sync::Radex::<PanicCommitSchema>::default());
+  let acquired = Arc::new(AtomicBool::new(false));
+  let guard_drop = WriteOnDrop {
+    db: Arc::clone(&pdb),
+    acquired: Arc::clone(&acquired),
+  };
+  let pres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = pdb.write();
+    tx.defer(move || {
+      let _keep = &guard_drop;
+    });
+    tx.commit();
+  }));
+  assert_eq!(
+    pres.unwrap_err().downcast_ref::<&str>(),
+    Some(&"pre-publish-commit-boom")
+  );
+  assert!(acquired.load(Ordering::SeqCst));
+}

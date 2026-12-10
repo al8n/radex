@@ -635,3 +635,126 @@ fn derive_works_under_forbid_deprecated_and_forwards_owned_pk_bulk_delete() {
   assert!(snap.is_empty());
   assert!(snap.indexes().group.is_empty());
 }
+
+#[test]
+fn derive_table_index_propagates_needs_per_row_remove_and_validate_owned() {
+  use core::{
+    cell::{RefCell, RefMut},
+    ops::Deref,
+  };
+
+  #[derive(Clone, Default, TableIndex)]
+  #[radex(row = Row, pk = RowId)]
+  struct SkipOnlyIdx {
+    #[radex(skip)]
+    meta: u64,
+  }
+
+  #[derive(Clone, Default, TableIndex)]
+  #[radex(row = Row, pk = RowId)]
+  struct UnitWrappedIdx {
+    empty: (),
+  }
+
+  #[derive(Clone, Default, TableIndex)]
+  #[radex(row = Row, pk = RowId)]
+  struct ActiveIdx {
+    code: UniqueIndex<Row, RowCode>,
+  }
+
+  const { assert!(!<SkipOnlyIdx as TableIndex<Row, RowId>>::NEEDS_PER_ROW_REMOVE) };
+  const { assert!(!<UnitWrappedIdx as TableIndex<Row, RowId>>::NEEDS_PER_ROW_REMOVE) };
+  const { assert!(<ActiveIdx as TableIndex<Row, RowId>>::NEEDS_PER_ROW_REMOVE) };
+
+  // Exercise each derived index set at runtime so no fields/generated txn structs are unused.
+  let skip_table = Table::<Row, RowId, SkipOnlyIdx>::new();
+  let mut stx = skip_table.txn();
+  stx
+    .insert(Row {
+      id: 1,
+      code: "a",
+      group: "g",
+    })
+    .unwrap();
+  assert_eq!(stx.clear(), 1);
+  let ssnap = stx.commit();
+  assert_eq!(ssnap.indexes().meta, 0);
+
+  let unit_table = Table::<Row, RowId, UnitWrappedIdx>::new();
+  let mut utx = unit_table.txn();
+  utx
+    .insert(Row {
+      id: 1,
+      code: "a",
+      group: "g",
+    })
+    .unwrap();
+  assert_eq!(utx.remove_prefix(&1u64), 1);
+  let usnap = utx.commit();
+  let () = usnap.indexes().empty;
+
+  let active_table = Table::<Row, RowId, ActiveIdx>::new();
+  let mut atx = active_table.txn();
+  atx
+    .insert(Row {
+      id: 1,
+      code: "a",
+      group: "g",
+    })
+    .unwrap();
+  let asnap = atx.commit();
+  assert_eq!(asnap.indexes().code.get("a").unwrap().id, 1);
+
+  // Derived TableIndex must forward validate_*_owned so PK and UniqueIndex sharing a RefCell
+  // never overlap on Phase 1 validation.
+  struct RefMutU64<'a>(RefMut<'a, u64>);
+  impl Deref for RefMutU64<'_> {
+    type Target = u64;
+    fn deref(&self) -> &u64 {
+      &self.0
+    }
+  }
+
+  #[derive(Debug)]
+  struct SharedCellRow(Rc<RefCell<(u64, u64)>>);
+  impl Clone for SharedCellRow {
+    fn clone(&self) -> Self {
+      Self(Rc::clone(&self.0))
+    }
+  }
+  impl CheapClone for SharedCellRow {}
+
+  struct SharedPk;
+  impl PrimaryKey<SharedCellRow> for SharedPk {
+    type Key = u64;
+    type Ref<'a> = RefMutU64<'a>;
+    fn extract(row: &SharedCellRow) -> Self::Ref<'_> {
+      RefMutU64(RefMut::map(row.0.borrow_mut(), |t| &mut t.0))
+    }
+  }
+
+  struct SharedCode;
+  impl KeyExtractor<SharedCellRow> for SharedCode {
+    const NAME: &'static str = "shared.code";
+    type Key = u64;
+    type Ref<'a> = RefMutU64<'a>;
+    fn extract(row: &SharedCellRow) -> Option<Self::Ref<'_>> {
+      Some(RefMutU64(RefMut::map(row.0.borrow_mut(), |t| &mut t.1)))
+    }
+  }
+
+  #[derive(Clone, Default, TableIndex)]
+  #[radex(row = SharedCellRow, pk = SharedPk)]
+  struct DerivedSharedIdx {
+    code: UniqueIndex<SharedCellRow, SharedCode>,
+  }
+
+  let table = Table::<SharedCellRow, SharedPk, DerivedSharedIdx>::new();
+  let mut tx = table.txn();
+  tx.insert(SharedCellRow(Rc::new(RefCell::new((1, 10)))))
+    .unwrap();
+  tx.insert(SharedCellRow(Rc::new(RefCell::new((1, 11)))))
+    .unwrap();
+  let snap = tx.commit();
+  assert_eq!(snap.indexes().code.get(&11u64).unwrap().0.borrow().0, 1);
+}
