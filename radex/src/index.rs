@@ -1,4 +1,5 @@
 use core::{marker::PhantomData, ops::Deref};
+use std::vec::Vec;
 
 use cheap_clone::CheapClone;
 #[cfg(feature = "watch")]
@@ -10,7 +11,99 @@ use iradix::{
 
 #[cfg(feature = "watch")]
 use crate::Watched;
-use crate::{Bucket, Error, QueryKey, key::eq_radix_keys};
+use crate::{
+  Bucket, Error, QueryKey,
+  key::{cmp_radix_keys, eq_radix_keys},
+};
+
+/// Key-count threshold below which [`MultiIndex`] update diffing uses a zero-allocation linear
+/// scan; above this threshold, new keys are sorted and deduplicated for `O((M + N) log N)`
+/// diffing.
+pub(crate) const MULTI_DIFF_LINEAR_THRESHOLD: usize = 16;
+
+#[inline]
+fn deref_key<K: ?Sized, R: Deref<Target = K>>(r: &R) -> &K {
+  r
+}
+
+pub(crate) enum MultiKeyOp<'a, K: ?Sized> {
+  Remove(&'a K),
+  Insert(&'a K),
+}
+
+/// Diffs old vs. new multi-key sets, invoking `on_op` with [`MultiKeyOp::Remove`] for keys
+/// removed from `old` and [`MultiKeyOp::Insert`] for every key in `new` (updating retained rows
+/// without unlinking them first).
+///
+/// Uses a zero-allocation linear scan when both sides are small (`<= 16`), and falls back to
+/// sorting and deduplicating `new` keys (`O((M + N) log N)`) for large or unbounded key sets.
+pub(crate) fn diff_multi_keys<Row, E>(
+  old: &Row,
+  new: &Row,
+  mut on_op: impl FnMut(MultiKeyOp<'_, E::Key>),
+) where
+  E: MultiKeyExtractor<Row>,
+{
+  let mut old_iter = E::extract(old).peekable();
+  if old_iter.peek().is_none() {
+    for nk in E::extract(new) {
+      on_op(MultiKeyOp::Insert(&*nk));
+    }
+    return;
+  }
+
+  let old_small = old_iter
+    .size_hint()
+    .1
+    .is_some_and(|u| u <= MULTI_DIFF_LINEAR_THRESHOLD);
+  let new_probe = E::extract(new);
+  let new_small = new_probe
+    .size_hint()
+    .1
+    .is_some_and(|u| u <= MULTI_DIFF_LINEAR_THRESHOLD);
+
+  if old_small && new_small {
+    for ok in old_iter {
+      let retained = E::extract(new).any(|nk| eq_radix_keys(&*ok, &*nk));
+      if !retained {
+        on_op(MultiKeyOp::Remove(&*ok));
+      }
+    }
+    for nk in new_probe {
+      on_op(MultiKeyOp::Insert(&*nk));
+    }
+    return;
+  }
+
+  let mut new_keys: Vec<E::Ref<'_>> = new_probe.collect();
+  if new_keys.len() <= MULTI_DIFF_LINEAR_THRESHOLD {
+    for ok in old_iter {
+      let retained = new_keys
+        .iter()
+        .any(|nk| eq_radix_keys(&*ok, deref_key::<E::Key, _>(nk)));
+      if !retained {
+        on_op(MultiKeyOp::Remove(&*ok));
+      }
+    }
+    for nk in &new_keys {
+      on_op(MultiKeyOp::Insert(deref_key::<E::Key, _>(nk)));
+    }
+  } else {
+    new_keys.sort_by(|a, b| cmp_radix_keys(deref_key::<E::Key, _>(a), deref_key::<E::Key, _>(b)));
+    new_keys.dedup_by(|a, b| eq_radix_keys(deref_key::<E::Key, _>(a), deref_key::<E::Key, _>(b)));
+    for ok in old_iter {
+      let retained = new_keys
+        .binary_search_by(|nk| cmp_radix_keys(deref_key::<E::Key, _>(nk), &*ok))
+        .is_ok();
+      if !retained {
+        on_op(MultiKeyOp::Remove(&*ok));
+      }
+    }
+    for nk in &new_keys {
+      on_op(MultiKeyOp::Insert(deref_key::<E::Key, _>(nk)));
+    }
+  }
+}
 
 /// Extracts the unique primary key from a row.
 ///
@@ -96,6 +189,30 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   /// Opens a write transaction against this index set.
   fn begin(&self) -> Self::Txn;
 
+  /// Phase 1 (read-only) on an immutable index snapshot: validates inserting a brand-new row
+  /// without opening a write transaction.
+  ///
+  /// The default implementation falls back to [`begin`](Self::begin) +
+  /// [`validate_insert`](Self::validate_insert); built-in indexes and `#[derive(TableIndex)]`
+  /// override this to validate directly against the snapshot with zero allocation.
+  #[inline]
+  fn validate_insert_clean(&self, pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+    let txn = self.begin();
+    Self::validate_insert(&txn, pk, row)
+  }
+
+  /// Phase 1 (read-only) on an immutable index snapshot: validates updating `old` to `new`
+  /// without opening a write transaction.
+  ///
+  /// The default implementation falls back to [`begin`](Self::begin) +
+  /// [`validate_update`](Self::validate_update); built-in indexes and `#[derive(TableIndex)]`
+  /// override this to validate directly against the snapshot with zero allocation.
+  #[inline]
+  fn validate_update_clean(&self, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
+    let txn = self.begin();
+    Self::validate_update(&txn, pk, old, new)
+  }
+
   /// Phase 1 (read-only): validates inserting a brand-new row without mutating any index.
   fn validate_insert(txn: &Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error>;
 
@@ -132,6 +249,16 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
 
   #[inline]
   fn begin(&self) -> Self::Txn {}
+
+  #[inline]
+  fn validate_insert_clean(&self, _pk: &Pk::Key, _row: &Row) -> Result<(), Error> {
+    Ok(())
+  }
+
+  #[inline]
+  fn validate_update_clean(&self, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error> {
+    Ok(())
+  }
 
   #[inline]
   fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error> {
@@ -180,6 +307,18 @@ macro_rules! impl_table_index_tuple {
       #[inline]
       fn begin(&self) -> Self::Txn {
         ($(self.$idx.begin(),)+)
+      }
+
+      #[inline]
+      fn validate_insert_clean(&self, pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+        $(self.$idx.validate_insert_clean(pk, row)?;)+
+        Ok(())
+      }
+
+      #[inline]
+      fn validate_update_clean(&self, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
+        $(self.$idx.validate_update_clean(pk, old, new)?;)+
+        Ok(())
       }
 
       #[inline]
@@ -306,13 +445,96 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
     self.trie.get(key.as_query_key())
   }
 
-  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
+  /// Returns the row with the smallest indexed key, or `None` if empty.
   #[inline]
-  pub fn iter_prefix<'a, Q>(&'a self, prefix: &Q) -> impl Iterator<Item = &'a Row>
+  pub fn first(&self) -> Option<&Row> {
+    self.trie.values().next()
+  }
+
+  /// Returns the row with the largest indexed key, or `None` if empty.
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    self.trie.values_rev().next()
+  }
+
+  /// Iterates over every indexed row in ascending key order.
+  #[inline]
+  pub fn iter(&self) -> impl Iterator<Item = &Row> {
+    self.trie.values()
+  }
+
+  /// Iterates over every indexed row in descending key order.
+  #[inline]
+  pub fn iter_rev(&self) -> impl Iterator<Item = &Row> {
+    self.trie.values_rev()
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
+  /// ascending key order.
+  #[inline]
+  pub fn iter_prefix<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
     self.trie.descendants_inclusive(prefix.as_query_key())
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
+  /// descending key order.
+  #[inline]
+  pub fn iter_prefix_rev<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .walk_prefix_rev(prefix.as_query_key())
+      .map(|(_, row)| row)
+  }
+
+  /// Iterates over all rows whose key is `>= lower`, in ascending key order.
+  #[inline]
+  pub fn iter_lower_bound<'a, Q>(
+    &'a self,
+    lower: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .seek_lower_bound(lower.as_query_key())
+      .map(|(_, row)| row)
+  }
+
+  /// Iterates over all rows whose key is `<= upper`, in descending key order.
+  #[inline]
+  pub fn iter_reverse_lower_bound<'a, Q>(
+    &'a self,
+    upper: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .seek_reverse_lower_bound(upper.as_query_key())
+      .map(|(_, row)| row)
+  }
+
+  /// Returns the row whose indexed key is the longest prefix of `key` (inclusive of exact match).
+  #[inline]
+  pub fn longest_prefix<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get_ancestor(key.as_query_key())
   }
 
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
@@ -417,6 +639,38 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     UniqueIndexTxn {
       trie: self.trie.txn(),
       _marker: PhantomData,
+    }
+  }
+
+  fn validate_insert_clean(&self, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+    match E::extract(row) {
+      None if E::ALLOW_MISSING => Ok(()),
+      None => Err(Error::missing_key(E::NAME)),
+      Some(key) => {
+        if self.trie.get(&*key).is_some() {
+          Err(Error::unique_violation(E::NAME))
+        } else {
+          Ok(())
+        }
+      }
+    }
+  }
+
+  fn validate_update_clean(&self, _pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
+    let old_key = E::extract(old);
+    match E::extract(new) {
+      None if E::ALLOW_MISSING => Ok(()),
+      None => Err(Error::missing_key(E::NAME)),
+      Some(new_key) => {
+        let unchanged = old_key
+          .as_deref()
+          .is_some_and(|ok| eq_radix_keys(ok, &*new_key));
+        if unchanged || self.trie.get(&*new_key).is_none() {
+          Ok(())
+        } else {
+          Err(Error::unique_violation(E::NAME))
+        }
+      }
     }
   }
 
@@ -588,9 +842,51 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
     self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
   }
 
-  /// Iterates over all rows matching `key` exactly.
+  /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
-  pub fn iter_exact<'a, Q>(&'a self, key: &Q) -> impl Iterator<Item = &'a Row>
+  pub fn first(&self) -> Option<&Row> {
+    self.trie.values().next().and_then(Bucket::first)
+  }
+
+  /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    self.trie.values_rev().next().and_then(Bucket::last)
+  }
+
+  /// Returns the first row (lowest primary key) matching exact `key`.
+  #[inline]
+  pub fn first_exact<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get(key.as_query_key()).and_then(Bucket::first)
+  }
+
+  /// Returns the last row (highest primary key) matching exact `key`.
+  #[inline]
+  pub fn last_exact<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get(key.as_query_key()).and_then(Bucket::last)
+  }
+
+  /// Iterates over every indexed row in ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter(&self) -> impl Iterator<Item = &Row> {
+    self.trie.values().flat_map(Bucket::iter)
+  }
+
+  /// Iterates over every indexed row in descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_rev(&self) -> impl Iterator<Item = &Row> {
+    self.trie.values_rev().flat_map(|b| b.iter().rev())
+  }
+
+  /// Iterates over all rows matching `key` exactly in ascending primary-key order.
+  #[inline]
+  pub fn iter_exact<'a, Q>(&'a self, key: &Q) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -601,9 +897,29 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
       .flat_map(Bucket::iter)
   }
 
-  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
+  /// Iterates over all rows matching `key` exactly in descending primary-key order.
   #[inline]
-  pub fn iter_prefix<'a, Q>(&'a self, prefix: &Q) -> impl Iterator<Item = &'a Row>
+  pub fn iter_exact_rev<'a, Q>(
+    &'a self,
+    key: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .get(key.as_query_key())
+      .into_iter()
+      .flat_map(|b| b.iter().rev())
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
+  /// ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter_prefix<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -611,6 +927,52 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
       .trie
       .descendants_inclusive(prefix.as_query_key())
       .flat_map(Bucket::iter)
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
+  /// descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_prefix_rev<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .walk_prefix_rev(prefix.as_query_key())
+      .flat_map(|(_, b)| b.iter().rev())
+  }
+
+  /// Iterates over all rows whose key is `>= lower`, in ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter_lower_bound<'a, Q>(
+    &'a self,
+    lower: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .seek_lower_bound(lower.as_query_key())
+      .flat_map(|(_, b)| b.iter())
+  }
+
+  /// Iterates over all rows whose key is `<= upper`, in descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_reverse_lower_bound<'a, Q>(
+    &'a self,
+    upper: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .seek_reverse_lower_bound(upper.as_query_key())
+      .flat_map(|(_, b)| b.iter().rev())
   }
 
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
@@ -740,6 +1102,22 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
+  fn validate_insert_clean(&self, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+    if !E::ALLOW_MISSING && E::extract(row).is_none() {
+      Err(Error::missing_key(E::NAME))
+    } else {
+      Ok(())
+    }
+  }
+
+  fn validate_update_clean(&self, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
+    if !E::ALLOW_MISSING && E::extract(new).is_none() {
+      Err(Error::missing_key(E::NAME))
+    } else {
+      Ok(())
+    }
+  }
+
   fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(row).is_none() {
       Err(Error::missing_key(E::NAME))
@@ -860,9 +1238,51 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
     self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
   }
 
-  /// Iterates over all rows indexed under exact `key`.
+  /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
-  pub fn iter_exact<'a, Q>(&'a self, key: &Q) -> impl Iterator<Item = &'a Row>
+  pub fn first(&self) -> Option<&Row> {
+    self.trie.values().next().and_then(Bucket::first)
+  }
+
+  /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    self.trie.values_rev().next().and_then(Bucket::last)
+  }
+
+  /// Returns the first row (lowest primary key) indexed under exact `key`.
+  #[inline]
+  pub fn first_exact<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get(key.as_query_key()).and_then(Bucket::first)
+  }
+
+  /// Returns the last row (highest primary key) indexed under exact `key`.
+  #[inline]
+  pub fn last_exact<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get(key.as_query_key()).and_then(Bucket::last)
+  }
+
+  /// Iterates over every indexed `(key, row)` entry in ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter(&self) -> impl Iterator<Item = &Row> {
+    self.trie.values().flat_map(Bucket::iter)
+  }
+
+  /// Iterates over every indexed `(key, row)` entry in descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_rev(&self) -> impl Iterator<Item = &Row> {
+    self.trie.values_rev().flat_map(|b| b.iter().rev())
+  }
+
+  /// Iterates over all rows indexed under exact `key` in ascending primary-key order.
+  #[inline]
+  pub fn iter_exact<'a, Q>(&'a self, key: &Q) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -873,9 +1293,29 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
       .flat_map(Bucket::iter)
   }
 
-  /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches).
+  /// Iterates over all rows indexed under exact `key` in descending primary-key order.
   #[inline]
-  pub fn iter_prefix<'a, Q>(&'a self, prefix: &Q) -> impl Iterator<Item = &'a Row>
+  pub fn iter_exact_rev<'a, Q>(
+    &'a self,
+    key: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .get(key.as_query_key())
+      .into_iter()
+      .flat_map(|b| b.iter().rev())
+  }
+
+  /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in
+  /// ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter_prefix<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -883,6 +1323,52 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
       .trie
       .descendants_inclusive(prefix.as_query_key())
       .flat_map(Bucket::iter)
+  }
+
+  /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in
+  /// descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_prefix_rev<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .walk_prefix_rev(prefix.as_query_key())
+      .flat_map(|(_, b)| b.iter().rev())
+  }
+
+  /// Iterates over all rows having a key `>= lower`, in ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter_lower_bound<'a, Q>(
+    &'a self,
+    lower: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .seek_lower_bound(lower.as_query_key())
+      .flat_map(|(_, b)| b.iter())
+  }
+
+  /// Iterates over all rows having a key `<= upper`, in descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_reverse_lower_bound<'a, Q>(
+    &'a self,
+    upper: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self
+      .trie
+      .seek_reverse_lower_bound(upper.as_query_key())
+      .flat_map(|(_, b)| b.iter().rev())
   }
 
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
@@ -1012,6 +1498,22 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
+  fn validate_insert_clean(&self, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+    if !E::ALLOW_MISSING && E::extract(row).next().is_none() {
+      Err(Error::missing_key(E::NAME))
+    } else {
+      Ok(())
+    }
+  }
+
+  fn validate_update_clean(&self, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
+    if !E::ALLOW_MISSING && E::extract(new).next().is_none() {
+      Err(Error::missing_key(E::NAME))
+    } else {
+      Ok(())
+    }
+  }
+
   fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(row).next().is_none() {
       Err(Error::missing_key(E::NAME))
@@ -1041,15 +1543,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    for ok in E::extract(old) {
-      let retained = E::extract(new).any(|nk| eq_radix_keys(&*ok, &*nk));
-      if !retained {
-        bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
+    diff_multi_keys::<Row, E>(old, new, |op| match op {
+      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, ok, pk),
+      MultiKeyOp::Insert(nk) => {
+        bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, nk, pk, new.cheap_clone())
       }
-    }
-    for nk in E::extract(new) {
-      bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*nk, pk, new.cheap_clone());
-    }
+    });
   }
 
   fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)

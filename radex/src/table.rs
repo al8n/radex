@@ -1,4 +1,5 @@
 use core::marker::PhantomData;
+use std::vec::Vec;
 
 use cheap_clone::CheapClone;
 #[cfg(feature = "watch")]
@@ -62,6 +63,98 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
     self.primary.get(pk.as_query_key())
   }
 
+  /// Returns the row with the smallest primary key, or `None` if the table is empty.
+  #[inline]
+  pub fn first(&self) -> Option<&Row> {
+    self.primary.values().next()
+  }
+
+  /// Returns the row with the largest primary key, or `None` if the table is empty.
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    self.primary.values_rev().next()
+  }
+
+  /// Iterates over every row in the table in ascending primary-key order.
+  #[inline]
+  pub fn iter(&self) -> impl Iterator<Item = &Row> {
+    self.primary.values()
+  }
+
+  /// Iterates over every row in the table in descending primary-key order.
+  #[inline]
+  pub fn iter_rev(&self) -> impl Iterator<Item = &Row> {
+    self.primary.values_rev()
+  }
+
+  /// Iterates over all rows whose primary key starts with `prefix` (inclusive of exact matches),
+  /// in ascending primary-key order.
+  #[inline]
+  pub fn iter_prefix<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, Pk, Idx, Q>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    self.primary.descendants_inclusive(prefix.as_query_key())
+  }
+
+  /// Iterates over all rows whose primary key starts with `prefix` (inclusive of exact matches),
+  /// in descending primary-key order.
+  #[inline]
+  pub fn iter_prefix_rev<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, Pk, Idx, Q>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    self
+      .primary
+      .walk_prefix_rev(prefix.as_query_key())
+      .map(|(_, row)| row)
+  }
+
+  /// Iterates over all rows whose primary key is `>= lower`, in ascending primary-key order.
+  #[inline]
+  pub fn iter_lower_bound<'a, Q>(
+    &'a self,
+    lower: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, Pk, Idx, Q>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    self
+      .primary
+      .seek_lower_bound(lower.as_query_key())
+      .map(|(_, row)| row)
+  }
+
+  /// Iterates over all rows whose primary key is `<= upper`, in descending primary-key order.
+  #[inline]
+  pub fn iter_reverse_lower_bound<'a, Q>(
+    &'a self,
+    upper: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, Pk, Idx, Q>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    self
+      .primary
+      .seek_reverse_lower_bound(upper.as_query_key())
+      .map(|(_, row)| row)
+  }
+
+  /// Returns the row whose primary key is the longest prefix of `key` (inclusive of exact match).
+  #[inline]
+  pub fn longest_prefix<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    self.primary.get_ancestor(key.as_query_key())
+  }
+
   /// Arms a [`Watch`] on `pk` using any compatible [`QueryKey`].
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
@@ -94,6 +187,23 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
     Q: QueryKey<Pk::Key> + ?Sized,
   {
     self.primary.watch_prefix(prefix.as_query_key())
+  }
+
+  /// Iterates over rows whose primary key starts with `prefix` and arms a prefix [`Watch`] against
+  /// the same immutable snapshot.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn iter_prefix_watch<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> Watched<impl Iterator<Item = &'a Row> + use<'a, Row, Pk, Idx, Q>>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    let q = prefix.as_query_key();
+    let watch = self.primary.watch_prefix(q);
+    Watched::new(self.primary.descendants_inclusive(q), watch)
   }
 
   /// Arms a [`Watch`] that fires when any row in this table is inserted, updated, or removed.
@@ -236,6 +346,55 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
   }
 
+  /// Returns the row with the smallest primary key currently visible in this transaction.
+  #[inline]
+  pub fn first(&self) -> Option<&Row> {
+    match &self.inner {
+      TxnInner::Clean(table) => table.first(),
+      TxnInner::Dirty { primary, .. } => primary.values().next(),
+    }
+  }
+
+  /// Iterates over every row currently visible in this transaction in ascending primary-key order.
+  #[inline]
+  pub fn iter(&self) -> impl Iterator<Item = &Row> {
+    match &self.inner {
+      TxnInner::Clean(table) => table.primary.values(),
+      TxnInner::Dirty { primary, .. } => primary.values(),
+    }
+  }
+
+  /// Iterates over all rows currently visible in this transaction whose primary key starts with
+  /// `prefix` (inclusive of exact matches), in ascending primary-key order.
+  #[inline]
+  pub fn iter_prefix<'a, Q>(
+    &'a self,
+    prefix: &Q,
+  ) -> impl Iterator<Item = &'a Row> + use<'a, Row, Pk, Idx, Q>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    let q = prefix.as_query_key();
+    match &self.inner {
+      TxnInner::Clean(table) => table.primary.descendants_inclusive(q),
+      TxnInner::Dirty { primary, .. } => primary.descendants_inclusive(q),
+    }
+  }
+
+  /// Returns the currently visible row whose primary key is the longest prefix of `key`
+  /// (inclusive of exact match).
+  #[inline]
+  pub fn longest_prefix<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    let q = key.as_query_key();
+    match &self.inner {
+      TxnInner::Clean(table) => table.primary.get_ancestor(q),
+      TxnInner::Dirty { primary, .. } => primary.get_ancestor(q),
+    }
+  }
+
   fn ensure_dirty(
     &mut self,
   ) -> (
@@ -255,24 +414,31 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
 
   /// Atomically inserts or replaces a row, keeping primary and all secondary indexes consistent.
   ///
-  /// Runs read-only Phase 1 validation across every index before mutating any trie. On failure,
-  /// zero state is modified and ownership of `row` is returned inside [`InsertError`].
+  /// Runs read-only Phase 1 validation across every index before promoting a clean table or
+  /// mutating any trie. On failure, the table stays clean if untouched, zero state is modified,
+  /// and ownership of `row` is returned inside [`InsertError`].
   pub fn insert(&mut self, row: Row) -> Result<Option<Row>, InsertError<Row>>
   where
     Row: CheapClone,
   {
-    let (primary, indexes) = self.ensure_dirty();
     let validation = {
       let pk = Pk::extract(&row);
-      match primary.get(&*pk) {
-        Some(old) => Idx::validate_update(indexes, &*pk, old, &row),
-        None => Idx::validate_insert(indexes, &*pk, &row),
+      match &self.inner {
+        TxnInner::Clean(table) => match table.primary.get(&*pk) {
+          Some(old) => table.indexes.validate_update_clean(&*pk, old, &row),
+          None => table.indexes.validate_insert_clean(&*pk, &row),
+        },
+        TxnInner::Dirty { primary, indexes } => match primary.get(&*pk) {
+          Some(old) => Idx::validate_update(indexes, &*pk, old, &row),
+          None => Idx::validate_insert(indexes, &*pk, &row),
+        },
       }
     };
     if let Err(kind) = validation {
       return Err(InsertError::new(row, kind));
     }
 
+    let (primary, indexes) = self.ensure_dirty();
     let old = {
       let pk = Pk::extract(&row);
       let prev = primary.insert(&*pk, row.cheap_clone());
@@ -304,6 +470,88 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       Idx::remove(indexes, &*old_pk, &old);
     }
     Some(old)
+  }
+
+  /// Removes every row whose primary key starts with `prefix` (inclusive of exact matches) from
+  /// the primary and all secondary indexes, returning the number of rows removed.
+  ///
+  /// Keeps a clean table clean if no rows match `prefix`.
+  pub fn remove_prefix<Q>(&mut self, prefix: &Q) -> usize
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+    Row: CheapClone,
+  {
+    let q = prefix.as_query_key();
+    if let TxnInner::Clean(table) = &self.inner
+      && table.primary.descendants_inclusive(q).next().is_none()
+    {
+      return 0;
+    }
+    let (primary, indexes) = self.ensure_dirty();
+    let removed = primary.drain_prefix(q);
+    for old in &removed {
+      let old_pk = Pk::extract(old);
+      Idx::remove(indexes, &*old_pk, old);
+    }
+    removed.len()
+  }
+
+  /// Removes every row matching `predicate` from the primary and all secondary indexes, returning
+  /// the number of rows removed.
+  ///
+  /// Keeps a clean table clean if no rows match `predicate`.
+  pub fn remove_where(&mut self, mut predicate: impl FnMut(&Row) -> bool) -> usize
+  where
+    Row: CheapClone,
+  {
+    let to_remove: Vec<Row> = match &self.inner {
+      TxnInner::Clean(table) => table
+        .primary
+        .values()
+        .filter(|row| predicate(row))
+        .map(CheapClone::cheap_clone)
+        .collect(),
+      TxnInner::Dirty { primary, .. } => primary
+        .values()
+        .filter(|row| predicate(row))
+        .map(CheapClone::cheap_clone)
+        .collect(),
+    };
+    if to_remove.is_empty() {
+      return 0;
+    }
+    let (primary, indexes) = self.ensure_dirty();
+    let mut removed = 0;
+    for row in &to_remove {
+      let pk = Pk::extract(row);
+      if let Some(old) = primary.remove(&*pk) {
+        let old_pk = Pk::extract(&old);
+        Idx::remove(indexes, &*old_pk, &old);
+        removed += 1;
+      }
+    }
+    removed
+  }
+
+  /// Removes every row from the primary and all secondary indexes, returning the number of rows
+  /// removed.
+  ///
+  /// Keeps an already-empty clean table clean.
+  pub fn clear(&mut self) -> usize
+  where
+    Row: CheapClone,
+  {
+    if self.is_empty() {
+      return 0;
+    }
+    let (primary, indexes) = self.ensure_dirty();
+    let empty: &[<Pk::Key as RadixKey>::Owned] = &[];
+    let removed = primary.drain_prefix(empty);
+    for old in &removed {
+      let old_pk = Pk::extract(old);
+      Idx::remove(indexes, &*old_pk, old);
+    }
+    removed.len()
   }
 
   /// Commits staged mutations into the next immutable [`Table`], returning the original untouched

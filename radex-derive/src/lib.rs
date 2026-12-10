@@ -300,11 +300,12 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let schema_table_watch_impl = quote! {};
 
   Ok(quote! {
-    #[allow(missing_docs)]
+    #[allow(missing_docs, deprecated)]
     #txn_vis struct #txn_ident #impl_generics #where_clause {
       #(#txn_fields,)*
     }
 
+    #[allow(deprecated)]
     impl #impl_generics #priv_mod::Schema for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
@@ -316,6 +317,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       }
 
       #[inline]
+      #[allow(unused_variables)]
       fn commit(txn: Self::Txn) -> Self {
         Self {
           #(#commit_fields,)*
@@ -325,6 +327,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       #watch_impl
     }
 
+    #[allow(deprecated)]
     impl #impl_generics #priv_mod::SchemaTable for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
@@ -455,6 +458,8 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
   let mut txn_fields = Vec::with_capacity(fields.len());
   let mut begin_fields = Vec::with_capacity(fields.len());
+  let mut validate_insert_clean_stmts = Vec::with_capacity(fields.len());
+  let mut validate_update_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_insert_stmts = Vec::with_capacity(fields.len());
   let mut validate_update_stmts = Vec::with_capacity(fields.len());
   let mut apply_insert_stmts = Vec::with_capacity(fields.len());
@@ -496,6 +501,14 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       begin_fields.push(quote! {
         #(#cfgs)*
         #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::begin(&self.#fident)
+      });
+      validate_insert_clean_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert_clean(&self.#fident, pk, row)?;
+      });
+      validate_update_clean_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_update_clean(&self.#fident, pk, old, new)?;
       });
       validate_insert_stmts.push(quote! {
         #(#cfgs)*
@@ -544,11 +557,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   let watch_impl = quote! {};
 
   Ok(quote! {
-    #[allow(missing_docs)]
+    #[allow(missing_docs, deprecated)]
     #txn_vis struct #txn_ident #impl_generics #where_clause {
       #(#txn_fields,)*
     }
 
+    #[allow(deprecated)]
     impl #impl_generics #priv_mod::TableIndex<#row_ty, #pk_ty> for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
@@ -557,6 +571,29 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #txn_ident {
           #(#begin_fields,)*
         }
+      }
+
+      #[inline]
+      #[allow(unused_variables)]
+      fn validate_insert_clean(
+        &self,
+        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        row: &#row_ty,
+      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
+        #(#validate_insert_clean_stmts)*
+        #priv_mod::core::result::Result::Ok(())
+      }
+
+      #[inline]
+      #[allow(unused_variables)]
+      fn validate_update_clean(
+        &self,
+        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        old: &#row_ty,
+        new: &#row_ty,
+      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
+        #(#validate_update_clean_stmts)*
+        #priv_mod::core::result::Result::Ok(())
       }
 
       #[inline]
@@ -623,6 +660,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       }
 
       #[inline]
+      #[allow(unused_variables)]
       fn commit(txn: Self::Txn) -> Self {
         Self {
           #(#commit_fields,)*
