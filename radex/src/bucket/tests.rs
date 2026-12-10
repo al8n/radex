@@ -1,8 +1,8 @@
-use std::vec::Vec;
+use std::{collections::BTreeMap, format, string::String, vec::Vec};
 
 use cheap_clone::CheapClone;
 
-use super::Bucket;
+use super::{Bucket, BucketTier, SMALL_PROMOTE_THRESHOLD, TREE_DEMOTE_THRESHOLD};
 use crate::PrimaryKey;
 
 struct SelfId;
@@ -16,20 +16,55 @@ impl PrimaryKey<u64> for SelfId {
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyedRow {
+  id: u64,
+  ver: u32,
+}
+
+impl CheapClone for KeyedRow {}
+
+struct KeyedRowId;
+
+impl PrimaryKey<KeyedRow> for KeyedRowId {
+  type Key = u64;
+  type Ref<'a> = &'a u64;
+
+  fn extract(row: &KeyedRow) -> Self::Ref<'_> {
+    &row.id
+  }
+}
+
+#[test]
+fn bucket_is_send_and_sync() {
+  fn assert_send_sync<T: Send + Sync>() {}
+  assert_send_sync::<Bucket<u64>>();
+  assert_send_sync::<Bucket<KeyedRow>>();
+}
+
 #[test]
 fn bucket_single_promote_replace_demote_prune() {
   let b = Bucket::single(20u64);
+  assert_eq!(b.tier(), BucketTier::Single);
   assert_eq!(b.len(), 1);
+  assert!(!b.is_empty());
+  assert_eq!(b.first(), Some(&20));
+  assert_eq!(b.last(), Some(&20));
   assert_eq!(b.get::<SelfId, _>(&20u64), Some(&20));
   assert_eq!(b.get::<SelfId, _>(&99u64), None);
+  b.assert_invariants::<SelfId>();
 
-  // Promote Single -> Many in sorted order.
+  // Promote Single -> Small in sorted order.
   let b = b
     .insert::<SelfId, _>(&10u64, 10)
     .insert::<SelfId, _>(&30u64, 30);
+  assert_eq!(b.tier(), BucketTier::Small);
   assert_eq!(b.len(), 3);
+  assert_eq!(b.first(), Some(&10));
+  assert_eq!(b.last(), Some(&30));
   assert_eq!(b.get::<SelfId, _>(&10u64), Some(&10));
   assert_eq!(b.iter().copied().collect::<Vec<_>>(), std::vec![10, 20, 30]);
+  b.assert_invariants::<SelfId>();
 
   // Snapshot isolation on COW insert.
   let snap = b.cheap_clone();
@@ -45,49 +80,325 @@ fn bucket_single_promote_replace_demote_prune() {
     std::vec![10, 15, 20, 30]
   );
 
-  // Remove absent key is a no-op; removing down to 1 demotes to Single; last returns None.
+  // Remove absent key is a no-op and preserves root pointer.
+  let snap_b = b.cheap_clone();
   let b = b.remove::<SelfId, _>(&999u64).unwrap();
+  assert!(b.shares_root_with(&snap_b));
   assert_eq!(b.len(), 4);
+
+  // Removing down to 1 under a shared snapshot demotes to Single without corrupting snapshot.
   let b = b
     .remove::<SelfId, _>(&15u64)
     .unwrap()
     .remove::<SelfId, _>(&30u64)
-    .unwrap()
-    .remove::<SelfId, _>(&10u64)
     .unwrap();
+  assert_eq!(b.len(), 2);
+  let snap_two = b.cheap_clone();
+  let b = b.remove::<SelfId, _>(&10u64).unwrap();
+  assert_eq!(b.tier(), BucketTier::Single);
   assert_eq!(b.len(), 1);
   assert_eq!(b.iter().copied().collect::<Vec<_>>(), std::vec![20]);
+  assert_eq!(
+    snap_two.iter().copied().collect::<Vec<_>>(),
+    std::vec![10, 20]
+  );
+  assert!(b.remove::<SelfId, _>(&999u64).is_some());
   assert!(b.remove::<SelfId, _>(&20u64).is_none());
 }
 
 #[test]
-fn bucket_query_key_flexibility() {
-  use std::{borrow::Cow, string::String};
+fn bucket_three_tier_promotion_and_hysteresis_demotion() {
+  let mut b = Bucket::single(KeyedRow { id: 0, ver: 1 });
+  assert_eq!(b.tier(), BucketTier::Single);
+
+  // Grow through Small up to exact promotion boundary (64 rows).
+  for i in 1..SMALL_PROMOTE_THRESHOLD as u64 {
+    b = b.insert::<KeyedRowId, _>(&i, KeyedRow { id: i, ver: 1 });
+    assert_eq!(b.tier(), BucketTier::Small);
+    assert_eq!(b.len(), (i + 1) as usize);
+  }
+  b.assert_invariants::<KeyedRowId>();
+
+  // Replacing an existing key at capacity 64 must NOT promote to Tree.
+  b = b.insert::<KeyedRowId, _>(&32u64, KeyedRow { id: 32, ver: 2 });
+  assert_eq!(b.tier(), BucketTier::Small);
+  assert_eq!(b.len(), SMALL_PROMOTE_THRESHOLD);
+  assert_eq!(b.get::<KeyedRowId, _>(&32u64).unwrap().ver, 2);
+
+  // Inserting the 65th distinct row promotes Small -> Tree while isolating a snapshot.
+  let snap_small = b.cheap_clone();
+  let promote_id = SMALL_PROMOTE_THRESHOLD as u64;
+  b = b.insert::<KeyedRowId, _>(
+    &promote_id,
+    KeyedRow {
+      id: promote_id,
+      ver: 1,
+    },
+  );
+  assert_eq!(b.tier(), BucketTier::Tree);
+  assert_eq!(b.len(), SMALL_PROMOTE_THRESHOLD + 1);
+  assert_eq!(snap_small.tier(), BucketTier::Small);
+  assert_eq!(snap_small.len(), SMALL_PROMOTE_THRESHOLD);
+  b.assert_invariants::<KeyedRowId>();
+
+  // Replacing inside Tree keeps length unchanged and updates the value.
+  b = b.insert::<KeyedRowId, _>(&10u64, KeyedRow { id: 10, ver: 9 });
+  assert_eq!(b.tier(), BucketTier::Tree);
+  assert_eq!(b.len(), SMALL_PROMOTE_THRESHOLD + 1);
+  assert_eq!(b.get::<KeyedRowId, _>(&10u64).unwrap().ver, 9);
+  b.assert_invariants::<KeyedRowId>();
+
+  // Hysteresis: removing down to TREE_DEMOTE_THRESHOLD + 1 (17) stays in Tree.
+  for i in (TREE_DEMOTE_THRESHOLD as u64 + 1)..=(SMALL_PROMOTE_THRESHOLD as u64) {
+    b = b.remove::<KeyedRowId, _>(&i).unwrap();
+    assert_eq!(b.tier(), BucketTier::Tree);
+    b.assert_invariants::<KeyedRowId>();
+  }
+  assert_eq!(b.len(), TREE_DEMOTE_THRESHOLD + 1);
+
+  // One more removal hits TREE_DEMOTE_THRESHOLD (16) and demotes Tree -> Small.
+  let snap_tree = b.cheap_clone();
+  b = b
+    .remove::<KeyedRowId, _>(&(TREE_DEMOTE_THRESHOLD as u64))
+    .unwrap();
+  assert_eq!(b.tier(), BucketTier::Small);
+  assert_eq!(b.len(), TREE_DEMOTE_THRESHOLD);
+  assert_eq!(snap_tree.tier(), BucketTier::Tree);
+  assert_eq!(snap_tree.len(), TREE_DEMOTE_THRESHOLD + 1);
+  b.assert_invariants::<KeyedRowId>();
+
+  // Re-growing from 16 -> 64 stays Small (no thrashing), and 65 promotes again.
+  for i in (TREE_DEMOTE_THRESHOLD as u64)..(SMALL_PROMOTE_THRESHOLD as u64) {
+    b = b.insert::<KeyedRowId, _>(&i, KeyedRow { id: i, ver: 3 });
+    assert_eq!(b.tier(), BucketTier::Small);
+  }
+  b = b.insert::<KeyedRowId, _>(
+    &promote_id,
+    KeyedRow {
+      id: promote_id,
+      ver: 3,
+    },
+  );
+  assert_eq!(b.tier(), BucketTier::Tree);
+  b.assert_invariants::<KeyedRowId>();
+}
+
+#[test]
+fn bucket_tree_structural_sharing_and_absent_remove_no_cow() {
+  // Build a multi-level Tree bucket (260 rows -> height >= 3).
+  let mut b = Bucket::single(0u64);
+  for i in 1..260u64 {
+    b = b.insert::<SelfId, _>(&i, i);
+  }
+  assert_eq!(b.tier(), BucketTier::Tree);
+  assert!(
+    b.tree_height().unwrap() >= 2,
+    "expected multi-level B-tree, got height {:?}",
+    b.tree_height()
+  );
+  b.assert_invariants::<SelfId>();
+
+  // Absent key removal must perform zero COW copies (exact same root pointer).
+  let snap = b.cheap_clone();
+  let b_after_absent = b.remove::<SelfId, _>(&999_999u64).unwrap();
+  assert!(b_after_absent.shares_root_with(&snap));
+
+  // Mutating one key must share untouched root subtrees with the prior snapshot.
+  let b_mutated = b_after_absent.insert::<SelfId, _>(&1_000u64, 1_000);
+  assert!(!b_mutated.shares_root_with(&snap));
+  assert!(
+    b_mutated.shared_root_child_count(&snap) >= 1,
+    "expected structural sharing of untouched B-tree subtrees across COW snapshots"
+  );
+  assert_eq!(snap.len(), 260);
+  assert_eq!(snap.get::<SelfId, _>(&1_000u64), None);
+  assert_eq!(b_mutated.len(), 261);
+  assert_eq!(b_mutated.get::<SelfId, _>(&1_000u64), Some(&1_000));
+  snap.assert_invariants::<SelfId>();
+  b_mutated.assert_invariants::<SelfId>();
+}
+
+#[test]
+fn bucket_tree_oracle_stress_splits_borrows_merges_and_iterators() {
+  // Deterministic xorshift64 sequence to stress arbitrary insert/replace/delete paths
+  // (leaf splits, internal splits, predecessor swaps, left/right borrows, merges, root collapse).
+  let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+  let mut next_rand = || {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+  };
+
+  let mut oracle: BTreeMap<u64, u32> = BTreeMap::new();
+  let mut bucket: Option<Bucket<KeyedRow>> = None;
+
+  // Phase 1: insert 280 pseudo-random keys (pushes into height-3 B-tree).
+  for step in 0..280u32 {
+    let id = (next_rand() % 10_000) + 1;
+    let row = KeyedRow { id, ver: step };
+    oracle.insert(id, step);
+    bucket = Some(match bucket {
+      None => Bucket::single(row),
+      Some(b) => b.insert::<KeyedRowId, _>(&id, row),
+    });
+    bucket.as_ref().unwrap().assert_invariants::<KeyedRowId>();
+  }
+
+  let b = bucket.as_ref().unwrap();
+  assert_eq!(b.tier(), BucketTier::Tree);
+  assert!(b.tree_height().unwrap() >= 3);
+  assert_eq!(b.len(), oracle.len());
+
+  // Verify forward, reverse, interleaved double-ended iteration, ExactSizeIterator, and Fused.
+  let expected: Vec<KeyedRow> = oracle
+    .iter()
+    .map(|(&id, &ver)| KeyedRow { id, ver })
+    .collect();
+  assert_eq!(b.first(), expected.first());
+  assert_eq!(b.last(), expected.last());
+  assert_eq!(b.iter().copied().collect::<Vec<_>>(), expected);
+
+  let mut rev_expected = expected.clone();
+  rev_expected.reverse();
+  assert_eq!(b.iter().rev().copied().collect::<Vec<_>>(), rev_expected);
+
+  // Interleaved next() and next_back().
+  let mut it = b.iter();
+  let mut front_collected = Vec::new();
+  let mut back_collected = Vec::new();
+  let mut take_front = true;
+  let mut expected_rem = expected.len();
+  while expected_rem > 0 {
+    assert_eq!(it.len(), expected_rem);
+    assert_eq!(it.size_hint(), (expected_rem, Some(expected_rem)));
+    if take_front {
+      front_collected.push(*it.next().unwrap());
+    } else {
+      back_collected.push(*it.next_back().unwrap());
+    }
+    take_front = !take_front;
+    expected_rem -= 1;
+  }
+  assert_eq!(it.len(), 0);
+  assert!(it.next().is_none());
+  assert!(it.next_back().is_none());
+  assert!(it.next().is_none());
+  back_collected.reverse();
+  front_collected.extend(back_collected);
+  assert_eq!(front_collected, expected);
+
+  // Phase 2: delete every key in pseudo-random order while holding periodic snapshots.
+  let mut keys_to_delete: Vec<u64> = oracle.keys().copied().collect();
+  for i in (1..keys_to_delete.len()).rev() {
+    let j = (next_rand() as usize) % (i + 1);
+    keys_to_delete.swap(i, j);
+  }
+
+  let mut snapshots: Vec<(Bucket<KeyedRow>, Vec<KeyedRow>)> = Vec::new();
+  for (idx, id) in keys_to_delete.into_iter().enumerate() {
+    if idx % 40 == 0
+      && let Some(ref b) = bucket
+    {
+      let snap_expected: Vec<KeyedRow> = oracle
+        .iter()
+        .map(|(&k, &v)| KeyedRow { id: k, ver: v })
+        .collect();
+      snapshots.push((b.cheap_clone(), snap_expected));
+    }
+
+    oracle.remove(&id);
+    bucket = bucket.unwrap().remove::<KeyedRowId, _>(&id);
+    match &bucket {
+      Some(b) => {
+        b.assert_invariants::<KeyedRowId>();
+        assert_eq!(b.len(), oracle.len());
+        assert_eq!(b.get::<KeyedRowId, _>(&id), None);
+        if let Some((&min_k, &min_v)) = oracle.first_key_value() {
+          assert_eq!(
+            b.first(),
+            Some(&KeyedRow {
+              id: min_k,
+              ver: min_v
+            })
+          );
+        }
+        if let Some((&max_k, &max_v)) = oracle.last_key_value() {
+          assert_eq!(
+            b.last(),
+            Some(&KeyedRow {
+              id: max_k,
+              ver: max_v
+            })
+          );
+        }
+      }
+      None => assert!(oracle.is_empty()),
+    }
+  }
+  assert!(bucket.is_none());
+
+  // Every historical snapshot must remain completely intact.
+  for (snap, snap_expected) in snapshots {
+    snap.assert_invariants::<KeyedRowId>();
+    assert_eq!(snap.iter().copied().collect::<Vec<_>>(), snap_expected);
+  }
+}
+
+#[test]
+fn bucket_query_key_flexibility_across_all_tiers() {
+  use std::{borrow::Cow, sync::Arc};
 
   struct StrId;
 
-  impl PrimaryKey<&'static str> for StrId {
+  impl PrimaryKey<Arc<str>> for StrId {
     type Key = str;
     type Ref<'a> = &'a str;
 
-    fn extract<'a>(row: &'a &'static str) -> Self::Ref<'a> {
-      row
+    fn extract(row: &Arc<str>) -> Self::Ref<'_> {
+      row.as_ref()
     }
   }
 
-  let b = Bucket::single("beta")
-    .insert::<StrId, _>(&String::from("alpha"), "alpha")
-    .insert::<StrId, _>(&Cow::Borrowed("gamma"), "gamma");
+  // Test across Single, Small, and Tree (> 64 rows).
+  let mut b = Bucket::single(Arc::<str>::from("k-000"));
+  assert_eq!(b.get::<StrId, _>("k-000").map(Arc::as_ref), Some("k-000"));
+  assert_eq!(
+    b.get::<StrId, _>(&Cow::Borrowed("k-000")).map(Arc::as_ref),
+    Some("k-000")
+  );
 
-  assert_eq!(b.get::<StrId, _>("alpha"), Some(&"alpha"));
-  assert_eq!(b.get::<StrId, _>(&String::from("beta")), Some(&"beta"));
-  assert_eq!(b.get::<StrId, _>(&Cow::Borrowed("gamma")), Some(&"gamma"));
+  for i in 1..80u32 {
+    let key = format!("k-{i:03}");
+    b = b.insert::<StrId, _>(key.as_str(), Arc::<str>::from(key.as_str()));
+  }
+  assert_eq!(b.tier(), BucketTier::Tree);
+  b.assert_invariants::<StrId>();
 
-  let b = b
-    .remove::<StrId, _>(&String::from("beta"))
-    .unwrap()
-    .remove::<StrId, _>(&Cow::Borrowed("alpha"))
-    .unwrap();
-  assert_eq!(b.get::<StrId, _>(&String::from("gamma")), Some(&"gamma"));
-  assert!(b.remove::<StrId, _>("gamma").is_none());
+  assert_eq!(b.get::<StrId, _>("k-042").map(Arc::as_ref), Some("k-042"));
+  assert_eq!(
+    b.get::<StrId, _>(&String::from("k-079")).map(Arc::as_ref),
+    Some("k-079")
+  );
+  assert_eq!(
+    b.get::<StrId, _>(&Cow::Borrowed("k-001")).map(Arc::as_ref),
+    Some("k-001")
+  );
+  assert_eq!(b.get::<StrId, _>("k-999"), None);
+
+  // Remove using borrowed &str, String, and Cow across Tree -> Small -> Single -> None.
+  for i in 0..80u32 {
+    let key = format!("k-{i:03}");
+    let next = match i % 3 {
+      0 => b.remove::<StrId, _>(key.as_str()),
+      1 => b.remove::<StrId, _>(&key),
+      _ => b.remove::<StrId, _>(&Cow::Borrowed(key.as_str())),
+    };
+    if i == 79 {
+      assert!(next.is_none());
+      return;
+    }
+    b = next.unwrap();
+    b.assert_invariants::<StrId>();
+  }
 }
