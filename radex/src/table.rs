@@ -654,11 +654,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       } else {
         let mut removed = 0;
         let mut last_deleted_prefix: Option<&[<Pk::Key as RadixKey>::Owned]> = None;
-        for (key, &has_kept_descendant) in &plan.ops {
+        for (key, has_kept_descendant) in &plan.ops {
           if last_deleted_prefix.is_some_and(|prefix| key.starts_with(prefix)) {
             continue;
           }
-          if !has_kept_descendant {
+          if !*has_kept_descendant {
             removed += primary.delete_prefix(key.as_slice());
             last_deleted_prefix = Some(key.as_slice());
           } else if primary.remove(key.as_slice()).is_some() {

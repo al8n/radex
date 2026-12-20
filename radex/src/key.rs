@@ -112,9 +112,11 @@ pub(crate) fn cmp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked
 pub(crate) fn key_starts_with_owned<K: RadixKey + ?Sized>(prefix: &[K::Owned], walked: &K) -> bool {
   let mut wi = walked.components();
   for p in prefix {
-    match wi.next() {
-      Some(w) if K::compare(p, w) == Ordering::Equal => {}
-      _ => return false,
+    let Some(w) = wi.next() else {
+      return false;
+    };
+    if K::compare(p, w) != Ordering::Equal {
+      return false;
     }
   }
   true
