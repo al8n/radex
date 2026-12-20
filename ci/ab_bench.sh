@@ -33,14 +33,14 @@ base_tree="$work/base"
 criterion_home="$work/criterion"
 rounds="${AB_ROUNDS:-2}"
 filter="${AB_FILTER:-}"
-extra_target_flags="${AB_TARGET_RUSTFLAGS:--C llvm-args=-align-all-functions=6}"
+extra_target_flags="${AB_TARGET_RUSTFLAGS--C llvm-args=-align-all-functions=6}"
 
 if ! [[ "$rounds" =~ ^[1-9][0-9]*$ ]]; then
   echo "::error::AB_ROUNDS must be a positive integer (got: '$rounds')" >&2
   exit 2
 fi
 
-host_triple="$(rustc -vV | awk '/^host:/ {print $2; exit}')"
+host_triple="$(rustc -vV | awk '/^host:/ && !found {print $2; found=1}')"
 if [ -z "$host_triple" ]; then
   echo "::error::failed to determine rustc host triple" >&2
   exit 1
@@ -116,12 +116,16 @@ benches "$head_tree" >"$work/benches-head"
 
 common=()
 while IFS= read -r line; do
-  [ -n "$line" ] && common+=("$line")
+  if [ -n "$line" ]; then
+    common+=("$line")
+  fi
 done < <(comm -12 "$work/benches-base" "$work/benches-head")
 
 head_benches=()
 while IFS= read -r line; do
-  [ -n "$line" ] && head_benches+=("$line")
+  if [ -n "$line" ]; then
+    head_benches+=("$line")
+  fi
 done <"$work/benches-head"
 
 only_base="$(comm -23 "$work/benches-base" "$work/benches-head" | paste -sd ' ' -)"

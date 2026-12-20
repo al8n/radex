@@ -129,9 +129,10 @@ jobs:
           fi
           head_rev="$(git rev-parse HEAD)"
 
-          cpu="$(lscpu | awk -F: '/^Model name:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
-          arch="$(lscpu | awk -F: '/^Architecture:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
-          cpus="$(lscpu | awk -F: '/^CPU\(s\):/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          lscpu_out="$(lscpu 2>/dev/null || true)"
+          cpu="$(printf '%s\n' "$lscpu_out" | awk -F: '/^Model name:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}')"
+          arch="$(printf '%s\n' "$lscpu_out" | awk -F: '/^Architecture:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}')"
+          cpus="$(printf '%s\n' "$lscpu_out" | awk -F: '/^CPU\(s\):/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}')"
           cpu="${cpu:-unknown}"
           arch="${arch:-$(uname -m)}"
           cpus="${cpus:-unknown}"
@@ -312,8 +313,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          lscpu || true
-          cpu="$(lscpu | awk -F: '/^Model name:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          lscpu_out="$(lscpu 2>/dev/null || true)"
+          printf '%s\n' "$lscpu_out"
+          cpu="$(printf '%s\n' "$lscpu_out" | awk -F: '/^Model name:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}')"
           echo "MATRIX_HOST=${cpu:-unknown} ($(uname -m))" >> "$GITHUB_ENV"
 
       - name: Collect CPU info (macOS)
