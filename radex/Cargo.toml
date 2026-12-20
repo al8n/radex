@@ -10,6 +10,9 @@ license.workspace = true
 categories = ["database-implementations", "data-structures", "no-std", "concurrency"]
 keywords = ["memdb", "mvcc", "radix", "in-memory", "database"]
 
+[lib]
+bench = false
+
 [features]
 default = ["std"]
 std = ["alloc", "cheap-clone/std", "iradix/std", "dep:arc-swap"]
@@ -28,11 +31,22 @@ arc-swap = { workspace = true, optional = true }
 radex-derive = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion = "0.8"
 tokio.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[[bench]]
+name = "radex_bench"
+harness = false
+required-features = ["std"]
+
+[[bench]]
+name = "icount"
+harness = false
+required-features = ["std"]
 
 [[example]]
 name = "users"
