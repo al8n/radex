@@ -75,25 +75,73 @@ pub mod __private {
 #[cfg(feature = "std")]
 pub(crate) type PanicPayload = std::boxed::Box<dyn core::any::Any + Send>;
 
+/// Safely disposes of a suppressed panic payload, retrying up to a small bound so normal secondary
+/// payloads (such as `&'static str`) are freed cleanly without leaking, while a self-reproducing
+/// `Drop` panic still terminates without aborting.
+#[cfg(feature = "std")]
+pub(crate) fn drop_panic_payload(mut payload: PanicPayload) {
+  for _ in 0..8 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+      Ok(()) => return,
+      Err(drop_panic) => payload = drop_panic,
+    }
+  }
+  core::mem::forget(payload);
+}
+
 /// Runs `f` inside `catch_unwind`, storing the first captured panic payload in `first_panic` and
 /// safely disposing of any later payload so a panicking payload destructor cannot abort the drain
 /// or overwrite `first_panic`.
 #[cfg(feature = "std")]
 pub(crate) fn catch_first_panic(first_panic: &mut Option<PanicPayload>, f: impl FnOnce()) {
-  if let Err(mut payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+  if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
     if first_panic.is_none() {
       *first_panic = Some(payload);
     } else {
-      // Retry dropping panicking payloads up to a small bound so normal secondary payloads
-      // (such as `&'static str`) are freed cleanly without leaking, while a self-reproducing
-      // Drop panic still terminates without aborting.
-      for _ in 0..8 {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
-          Ok(()) => return,
-          Err(drop_panic) => payload = drop_panic,
-        }
+      drop_panic_payload(payload);
+    }
+  }
+}
+
+/// Container for transaction-scoped deferred callbacks.
+///
+/// Under `std`, dropping an uncommitted transaction drains every registered callback capture
+/// individually in LIFO order inside `catch_first_panic` so a panicking capture destructor never
+/// aborts an active unwind or prevents remaining captures from being destroyed.
+pub(crate) struct DeferredList<F>(std::vec::Vec<F>);
+
+impl<F> DeferredList<F> {
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self(std::vec::Vec::new())
+  }
+
+  #[inline]
+  pub(crate) fn push(&mut self, f: F) {
+    self.0.push(f);
+  }
+
+  #[inline]
+  pub(crate) fn into_vec(mut self) -> std::vec::Vec<F> {
+    core::mem::take(&mut self.0)
+  }
+}
+
+#[cfg(feature = "std")]
+impl<F> Drop for DeferredList<F> {
+  fn drop(&mut self) {
+    if self.0.is_empty() {
+      return;
+    }
+    let callbacks = core::mem::take(&mut self.0);
+    let mut first_panic = None;
+    drop_deferred_lifo(callbacks, &mut first_panic);
+    if let Some(payload) = first_panic {
+      if std::thread::panicking() {
+        drop_panic_payload(payload);
+      } else {
+        std::panic::resume_unwind(payload);
       }
-      core::mem::forget(payload);
     }
   }
 }

@@ -107,17 +107,22 @@ pub(crate) fn cmp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked
   }
 }
 
-/// Returns `true` if `walked`'s components start with `prefix` without allocating.
+/// Returns the length of the longest common component prefix of two owned component slices.
 #[inline]
-pub(crate) fn key_starts_with_owned<K: RadixKey + ?Sized>(prefix: &[K::Owned], walked: &K) -> bool {
-  let mut wi = walked.components();
-  for p in prefix {
-    let Some(w) = wi.next() else {
-      return false;
-    };
-    if K::compare(p, w) != Ordering::Equal {
-      return false;
+pub(crate) fn lcp_slices<C: Ord>(a: &[C], b: &[C]) -> usize {
+  a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Returns the length of the longest common component prefix between a materialized owned
+/// component slice and a walked [`RadixKey`], without allocating.
+#[inline]
+pub(crate) fn lcp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked: &K) -> usize {
+  let mut count = 0;
+  for (s, w) in stored.iter().zip(walked.components()) {
+    if K::compare(s, w) != Ordering::Equal {
+      break;
     }
+    count += 1;
   }
-  true
+  count
 }

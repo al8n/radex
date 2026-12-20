@@ -1008,3 +1008,204 @@ fn pre_publication_panic_with_panicking_deferred_drop_does_not_abort() {
   assert!(unsync_stale_dropped.load(Ordering::SeqCst));
   assert_eq!(udb.snapshot().inner.version, 1);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn uncommitted_txn_drop_and_abort_do_not_abort_on_panicking_deferred_captures() {
+  use core::sync::atomic::{AtomicBool, Ordering};
+
+  struct PanicOnDrop(&'static str);
+  impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+      panic!("{}", self.0);
+    }
+  }
+
+  struct DropPanicsPayload;
+  impl Drop for DropPanicsPayload {
+    fn drop(&mut self) {
+      panic!("nested-payload-drop-boom");
+    }
+  }
+
+  struct PanicWithDropPanicsPayload;
+  impl Drop for PanicWithDropPanicsPayload {
+    fn drop(&mut self) {
+      std::panic::panic_any(DropPanicsPayload);
+    }
+  }
+
+  struct FlagOnDrop(Arc<AtomicBool>);
+  impl Drop for FlagOnDrop {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::SeqCst);
+    }
+  }
+
+  struct UnlockProbeOnDrop {
+    db: Arc<radex::sync::Radex<MultiTableSchema>>,
+    flag: Arc<AtomicBool>,
+  }
+  impl Drop for UnlockProbeOnDrop {
+    fn drop(&mut self) {
+      // Must not deadlock: `_guard` drops before `deferred` on both implicit unwind and abort.
+      let _w = self.db.write();
+      self.flag.store(true, Ordering::SeqCst);
+    }
+  }
+
+  // 1a. sync::Txn implicit unwind: mutation panics while deferred capture Drop also panics.
+  let sdb = Arc::new(radex::sync::Radex::<MultiTableSchema>::default());
+  let sync_unwind_probe = Arc::new(AtomicBool::new(false));
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = sdb.write();
+    let probe = UnlockProbeOnDrop {
+      db: Arc::clone(&sdb),
+      flag: Arc::clone(&sync_unwind_probe),
+    };
+    let cap1 = PanicOnDrop("sync-unwind-cap1");
+    let cap2 = PanicWithDropPanicsPayload;
+    tx.defer(move || {
+      let _keep = &probe;
+    });
+    tx.defer(move || {
+      let _keep = &cap1;
+    });
+    tx.defer(move || {
+      let _keep = &cap2;
+    });
+    panic!("sync-mutation-boom");
+  }));
+  assert_eq!(
+    res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"sync-mutation-boom")
+  );
+  assert!(sync_unwind_probe.load(Ordering::SeqCst));
+
+  // 1b. sync::Txn explicit abort with two independently panicking deferred captures.
+  let sync_abort_probe = Arc::new(AtomicBool::new(false));
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = sdb.write();
+    let probe = UnlockProbeOnDrop {
+      db: Arc::clone(&sdb),
+      flag: Arc::clone(&sync_abort_probe),
+    };
+    let cap1 = PanicWithDropPanicsPayload;
+    let cap2 = PanicOnDrop("sync-abort-first-cap");
+    tx.defer(move || {
+      let _keep = &probe;
+    });
+    tx.defer(move || {
+      let _keep = &cap1;
+    });
+    tx.defer(move || {
+      let _keep = &cap2;
+    });
+    tx.abort();
+  }));
+  assert_eq!(
+    res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"sync-abort-first-cap")
+  );
+  assert!(sync_abort_probe.load(Ordering::SeqCst));
+
+  // 1c. sync::Txn implicit normal drop with two independently panicking deferred captures.
+  let sync_drop_probe = Arc::new(AtomicBool::new(false));
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = sdb.write();
+    let probe = UnlockProbeOnDrop {
+      db: Arc::clone(&sdb),
+      flag: Arc::clone(&sync_drop_probe),
+    };
+    let cap1 = PanicOnDrop("sync-drop-second-cap");
+    let cap2 = PanicOnDrop("sync-drop-first-cap");
+    tx.defer(move || {
+      let _keep = &probe;
+    });
+    tx.defer(move || {
+      let _keep = &cap1;
+    });
+    tx.defer(move || {
+      let _keep = &cap2;
+    });
+    drop(tx);
+  }));
+  assert_eq!(
+    res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"sync-drop-first-cap")
+  );
+  assert!(sync_drop_probe.load(Ordering::SeqCst));
+
+  // 2a. unsync::Txn implicit unwind: mutation panics while deferred captures also panic on Drop.
+  let udb = unsync::Radex::<MultiTableSchema>::default();
+  let unsync_unwind_flag = Arc::new(AtomicBool::new(false));
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = udb.write();
+    let flag = FlagOnDrop(Arc::clone(&unsync_unwind_flag));
+    let cap1 = PanicOnDrop("unsync-unwind-cap1");
+    let cap2 = PanicWithDropPanicsPayload;
+    tx.defer(move || {
+      let _keep = &flag;
+    });
+    tx.defer(move || {
+      let _keep = &cap1;
+    });
+    tx.defer(move || {
+      let _keep = &cap2;
+    });
+    panic!("unsync-mutation-boom");
+  }));
+  assert_eq!(
+    res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"unsync-mutation-boom")
+  );
+  assert!(unsync_unwind_flag.load(Ordering::SeqCst));
+
+  // 2b. unsync::Txn explicit abort with two independently panicking deferred captures.
+  let unsync_abort_flag = Arc::new(AtomicBool::new(false));
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = udb.write();
+    let flag = FlagOnDrop(Arc::clone(&unsync_abort_flag));
+    let cap1 = PanicWithDropPanicsPayload;
+    let cap2 = PanicOnDrop("unsync-abort-first-cap");
+    tx.defer(move || {
+      let _keep = &flag;
+    });
+    tx.defer(move || {
+      let _keep = &cap1;
+    });
+    tx.defer(move || {
+      let _keep = &cap2;
+    });
+    tx.abort();
+  }));
+  assert_eq!(
+    res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"unsync-abort-first-cap")
+  );
+  assert!(unsync_abort_flag.load(Ordering::SeqCst));
+
+  // 2c. unsync::Txn implicit normal drop with two independently panicking deferred captures.
+  let unsync_drop_flag = Arc::new(AtomicBool::new(false));
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = udb.write();
+    let flag = FlagOnDrop(Arc::clone(&unsync_drop_flag));
+    let cap1 = PanicOnDrop("unsync-drop-second-cap");
+    let cap2 = PanicOnDrop("unsync-drop-first-cap");
+    tx.defer(move || {
+      let _keep = &flag;
+    });
+    tx.defer(move || {
+      let _keep = &cap1;
+    });
+    tx.defer(move || {
+      let _keep = &cap2;
+    });
+    drop(tx);
+  }));
+  assert_eq!(
+    res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"unsync-drop-first-cap")
+  );
+  assert!(unsync_drop_flag.load(Ordering::SeqCst));
+}

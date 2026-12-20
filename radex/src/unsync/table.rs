@@ -6,7 +6,8 @@ use iradix::{RadixKey, unsync::Radix};
 
 use super::RowIter;
 use crate::{
-  InsertError, PrimaryKey, QueryKey, SchemaTable, TableIndex, table::plan_index_free_removals,
+  InsertError, PrimaryKey, QueryKey, SchemaTable, TableIndex,
+  table::{RemovalPlan, plan_index_free_removals},
 };
 
 #[cold]
@@ -508,34 +509,33 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         }
         TxnInner::Poisoned => poisoned(),
       };
-      if plan.ops.is_empty() {
-        return 0;
-      }
-      let (mut primary, indexes) = self.take_dirty();
-      let removed = if plan.remove_all {
-        let count = primary.len();
-        primary.clear();
-        count
-      } else {
-        let mut removed = 0;
-        let mut last_deleted_prefix: Option<&[<Pk::Key as RadixKey>::Owned]> = None;
-        for (key, has_kept_descendant) in &plan.ops {
-          if last_deleted_prefix.is_some_and(|prefix| key.starts_with(prefix)) {
-            continue;
-          }
-          if !*has_kept_descendant {
-            removed += primary.delete_prefix(key.as_slice());
-            last_deleted_prefix = Some(key.as_slice());
-          } else if primary.remove(key.as_slice()).is_some() {
-            // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
-            // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
-            removed += 1;
-          }
+      return match plan {
+        RemovalPlan::Empty => 0,
+        RemovalPlan::RemoveAll => {
+          let (mut primary, indexes) = self.take_dirty();
+          let count = primary.len();
+          primary.clear();
+          self.inner = TxnInner::Dirty { primary, indexes };
+          count
         }
-        removed
+        RemovalPlan::Ops(ops) => {
+          let (mut primary, indexes) = self.take_dirty();
+          let mut removed = 0;
+          ops.for_each_op(|key, exact| {
+            if exact {
+              // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
+              // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
+              if primary.remove(key).is_some() {
+                removed += 1;
+              }
+            } else {
+              removed += primary.delete_prefix(key);
+            }
+          });
+          self.inner = TxnInner::Dirty { primary, indexes };
+          removed
+        }
       };
-      self.inner = TxnInner::Dirty { primary, indexes };
-      return removed;
     }
 
     let to_remove: Vec<Row> = match &self.inner {

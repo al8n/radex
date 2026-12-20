@@ -4,7 +4,6 @@ use core::ops::{Deref, DerefMut};
 use std::{
   boxed::Box,
   sync::{Arc, Mutex, MutexGuard},
-  vec::Vec,
 };
 
 use arc_swap::ArcSwap;
@@ -64,9 +63,9 @@ impl<S: Schema> Radex<S> {
     Txn {
       db: self,
       _guard: guard,
-      base,
       txn,
-      deferred: Vec::new(),
+      base,
+      deferred: crate::DeferredList::new(),
     }
   }
 }
@@ -87,9 +86,9 @@ type DeferredCallback<'a> = Box<dyn FnOnce() + Send + Sync + 'a>;
 pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
   _guard: MutexGuard<'a, ()>,
-  base: Arc<S>,
   txn: S::Txn,
-  deferred: Vec<DeferredCallback<'a>>,
+  base: Arc<S>,
+  deferred: crate::DeferredList<DeferredCallback<'a>>,
 }
 
 impl<'a, S: Schema> Txn<'a, S> {
@@ -119,10 +118,11 @@ impl<'a, S: Schema> Txn<'a, S> {
     let Self {
       db,
       _guard,
-      base,
       txn,
+      base,
       deferred,
     } = self;
+    let deferred = deferred.into_vec();
     let next =
       match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Arc::new(S::commit(txn)))) {
         Ok(next) => next,
@@ -155,7 +155,28 @@ impl<'a, S: Schema> Txn<'a, S> {
   /// Explicitly aborts the transaction, discarding all staged mutations and deferred callbacks.
   #[inline]
   pub fn abort(self) {
-    drop(self);
+    let Self {
+      db: _,
+      _guard,
+      txn,
+      base,
+      deferred,
+    } = self;
+    // Release the writer mutex before dropping `txn`, `base`, and uninvoked deferred captures so
+    // destructors cannot deadlock on `db.write()` and panicking destructors cannot abort.
+    drop(_guard);
+    let deferred = deferred.into_vec();
+    let mut first_panic = None;
+    crate::catch_first_panic(&mut first_panic, || drop(txn));
+    crate::catch_first_panic(&mut first_panic, || drop(base));
+    crate::drop_deferred_lifo(deferred, &mut first_panic);
+    if let Some(payload) = first_panic {
+      if std::thread::panicking() {
+        crate::drop_panic_payload(payload);
+      } else {
+        std::panic::resume_unwind(payload);
+      }
+    }
   }
 }
 

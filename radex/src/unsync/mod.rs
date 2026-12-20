@@ -13,7 +13,9 @@ use core::{
   cell::{Cell, RefCell},
   ops::{Deref, DerefMut},
 };
-use std::{boxed::Box, vec::Vec};
+use std::boxed::Box;
+#[cfg(feature = "std")]
+use std::vec::Vec;
 
 pub use bucket::{Bucket, BucketIter};
 pub use index::{
@@ -74,9 +76,9 @@ impl<S: Schema + Clone> Radex<S> {
     Txn {
       db: self,
       base_gen,
-      base,
       txn,
-      deferred: Vec::new(),
+      base,
+      deferred: crate::DeferredList::new(),
     }
   }
 }
@@ -93,9 +95,9 @@ type DeferredCallback<'a> = Box<dyn FnOnce() + 'a>;
 pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
   base_gen: u64,
-  base: S,
   txn: S::Txn,
-  deferred: Vec<DeferredCallback<'a>>,
+  base: S,
+  deferred: crate::DeferredList<DeferredCallback<'a>>,
 }
 
 impl<'a, S: Schema> Txn<'a, S> {
@@ -120,6 +122,29 @@ impl<'a, S: Schema> Txn<'a, S> {
   /// Explicitly aborts the transaction, discarding all staged mutations and deferred callbacks.
   #[inline]
   pub fn abort(self) {
+    #[cfg(feature = "std")]
+    {
+      let Self {
+        db: _,
+        base_gen: _,
+        txn,
+        base,
+        deferred,
+      } = self;
+      let deferred = deferred.into_vec();
+      let mut first_panic = None;
+      crate::catch_first_panic(&mut first_panic, || drop(txn));
+      crate::catch_first_panic(&mut first_panic, || drop(base));
+      crate::drop_deferred_lifo(deferred, &mut first_panic);
+      if let Some(payload) = first_panic {
+        if std::thread::panicking() {
+          crate::drop_panic_payload(payload);
+        } else {
+          std::panic::resume_unwind(payload);
+        }
+      }
+    }
+    #[cfg(not(feature = "std"))]
     drop(self);
   }
 }
@@ -138,10 +163,11 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
     let Self {
       db,
       base_gen,
-      base,
       txn,
+      base,
       deferred,
     } = self;
+    let deferred = deferred.into_vec();
     #[cfg(feature = "std")]
     {
       let abort_pre_publish = |mut first_panic: Option<crate::PanicPayload>,

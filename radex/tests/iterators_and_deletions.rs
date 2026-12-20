@@ -1181,3 +1181,79 @@ fn exact_bucket_iter_send_sync_independent_of_key_and_traits() {
     alloc::vec![&NoCloneRow(42)]
   );
 }
+
+#[test]
+fn index_free_remove_where_coalesces_fixed_width_subtrees_with_zero_clones() {
+  use alloc::rc::Rc;
+  use core::cell::Cell;
+
+  #[derive(Debug)]
+  struct FixedRow {
+    key: [u8; 2],
+    clones: Rc<Cell<usize>>,
+  }
+
+  impl Clone for FixedRow {
+    fn clone(&self) -> Self {
+      self.clones.set(self.clones.get() + 1);
+      Self {
+        key: self.key,
+        clones: Rc::clone(&self.clones),
+      }
+    }
+  }
+  impl CheapClone for FixedRow {}
+
+  struct FixedPk;
+  impl PrimaryKey<FixedRow> for FixedPk {
+    type Key = [u8];
+    type Ref<'a> = &'a [u8];
+
+    fn extract(row: &FixedRow) -> Self::Ref<'_> {
+      &row.key
+    }
+  }
+
+  let clones = Rc::new(Cell::new(0));
+  let make = |a: u8, b: u8| FixedRow {
+    key: [a, b],
+    clones: Rc::clone(&clones),
+  };
+
+  // Sync Table: keys [1, 0], [1, 1], [2, 0]; selecting group [1, *] must unlink prefix [1]
+  // without cloning removed rows on a shared snapshot.
+  let stbl = Table::<FixedRow, FixedPk>::new();
+  let mut tx = stbl.txn();
+  for (a, b) in [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1)] {
+    tx.insert(make(a, b)).unwrap();
+  }
+  let ssnap = tx.commit();
+  clones.set(0);
+  let mut tx = ssnap.txn();
+  assert_eq!(tx.remove_where(|r| r.key[0] == 1), 3);
+  let safter = tx.commit();
+  assert_eq!(
+    safter.iter().map(|r| r.key).collect::<Vec<_>>(),
+    alloc::vec![[2, 0], [2, 1]]
+  );
+  assert_eq!(ssnap.len(), 5);
+  assert_eq!(clones.get(), 0);
+
+  // Unsync Table: same fixed-width coalescing + zero clones on shared snapshot.
+  let utbl = unsync::Table::<FixedRow, FixedPk>::new();
+  let mut utx = utbl.txn();
+  for (a, b) in [(0, 9), (1, 0), (1, 1), (2, 0), (2, 1)] {
+    utx.insert(make(a, b)).unwrap();
+  }
+  let usnap = utx.commit();
+  clones.set(0);
+  let mut utx = usnap.txn();
+  assert_eq!(utx.remove_where(|r| r.key[0] == 1 || r.key[0] == 2), 4);
+  let uafter = utx.commit();
+  assert_eq!(
+    uafter.iter().map(|r| r.key).collect::<Vec<_>>(),
+    alloc::vec![[0, 9]]
+  );
+  assert_eq!(usnap.len(), 5);
+  assert_eq!(clones.get(), 0);
+}

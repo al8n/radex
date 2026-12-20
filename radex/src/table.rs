@@ -12,7 +12,8 @@ use iradix::{
 #[cfg(feature = "watch")]
 use crate::Watched;
 use crate::{
-  InsertError, PrimaryKey, QueryKey, RowIter, SchemaTable, TableIndex, key::key_starts_with_owned,
+  InsertError, PrimaryKey, QueryKey, RowIter, SchemaTable, TableIndex,
+  key::{lcp_owned_to_key, lcp_slices},
 };
 
 #[cold]
@@ -21,58 +22,222 @@ const fn poisoned() -> ! {
   panic!("table transaction was poisoned by an earlier panic during mutation")
 }
 
-pub(crate) struct RemovalPlan<C> {
-  pub(crate) remove_all: bool,
-  pub(crate) ops: Vec<(Vec<C>, bool)>,
+struct OpEntry {
+  shared_prefix: usize,
+  data_start: usize,
+  len: usize,
+  exact: bool,
 }
 
-/// Classifies rows matched by `predicate` during an ascending scan of an index-free primary trie.
+/// Front-coded sequence of index-free primary-trie removal operations.
 ///
-/// Each selected key is paired with `has_kept_descendant`: `false` means the key's entire subtree
-/// is selected and can be unlinked with `delete_prefix` without cloning removed rows; `true` means
-/// a surviving unselected strict descendant exists below that key.
+/// Adjacent operations share their common leading component prefix without duplicating it in
+/// `data`. Each entry is either a maximal safe `delete_prefix` (`exact == false`) or an exact-key
+/// removal (`exact == true`) for a selected ancestor that has surviving unselected descendants.
+pub(crate) struct CompactRemovalOps<C> {
+  entries: Vec<OpEntry>,
+  data: Vec<C>,
+}
+
+impl<C: Clone> CompactRemovalOps<C> {
+  /// Reconstructs each planned operation into a single reusable key buffer and invokes
+  /// `on_op(key, exact)` in ascending key order.
+  pub(crate) fn for_each_op(&self, mut on_op: impl FnMut(&[C], bool)) {
+    let mut key_buf = Vec::new();
+    for entry in &self.entries {
+      let suffix_len = entry.len - entry.shared_prefix;
+      key_buf.truncate(entry.shared_prefix);
+      key_buf.extend_from_slice(&self.data[entry.data_start..entry.data_start + suffix_len]);
+      on_op(key_buf.as_slice(), entry.exact);
+    }
+  }
+}
+
+pub(crate) enum RemovalPlan<C> {
+  Empty,
+  RemoveAll,
+  Ops(CompactRemovalOps<C>),
+}
+
+struct RemovalPlanner<'a, Row, C> {
+  entries: Vec<OpEntry>,
+  data: Vec<C>,
+  tip: Vec<C>,
+  finalized_ops: usize,
+  left_guard: usize,
+  has_kept: bool,
+  has_selected: bool,
+  last_kept: Option<&'a Row>,
+  #[cfg(test)]
+  peak_entries: usize,
+  #[cfg(test)]
+  peak_data_len: usize,
+}
+
+impl<'a, Row, C: Ord + Clone> RemovalPlanner<'a, Row, C> {
+  fn new() -> Self {
+    Self {
+      entries: Vec::new(),
+      data: Vec::new(),
+      tip: Vec::new(),
+      finalized_ops: 0,
+      left_guard: 0,
+      has_kept: false,
+      has_selected: false,
+      last_kept: None,
+      #[cfg(test)]
+      peak_entries: 0,
+      #[cfg(test)]
+      peak_data_len: 0,
+    }
+  }
+
+  fn push_op(&mut self, key: &[C]) {
+    let shared_prefix = if self.entries.is_empty() {
+      0
+    } else {
+      lcp_slices(&self.tip, key)
+    };
+    let data_start = self.data.len();
+    self.data.extend_from_slice(&key[shared_prefix..]);
+    self.entries.push(OpEntry {
+      shared_prefix,
+      data_start,
+      len: key.len(),
+      exact: false,
+    });
+    self.tip.truncate(shared_prefix);
+    self.tip.extend_from_slice(&key[shared_prefix..]);
+    #[cfg(test)]
+    {
+      self.peak_entries = self.peak_entries.max(self.entries.len());
+      self.peak_data_len = self.peak_data_len.max(self.data.len());
+    }
+  }
+
+  /// Compacts the unfinalized tail of operations that all share `self.tip[..target]` into a
+  /// single maximal `DeletePrefix` operation of length `target`.
+  fn collapse_tail(&mut self, target: usize) {
+    if target == 0 || self.entries.len() == self.finalized_ops || self.tip.len() < target {
+      return;
+    }
+    let mut idx = self.entries.len() - 1;
+    while idx > self.finalized_ops && self.entries[idx].shared_prefix >= target {
+      idx -= 1;
+    }
+    self.entries.truncate(idx + 1);
+    let first = &mut self.entries[idx];
+    debug_assert!(first.shared_prefix <= target);
+    debug_assert!(first.len >= target);
+    debug_assert!(!first.exact);
+    first.len = target;
+    self
+      .data
+      .truncate(first.data_start + (target - first.shared_prefix));
+    self.tip.truncate(target);
+  }
+
+  fn on_selected<Pk: PrimaryKey<Row>>(&mut self, key: &[C])
+  where
+    Pk::Key: RadixKey<Owned = C>,
+  {
+    self.has_selected = true;
+    if let Some(kept_row) = self.last_kept.take() {
+      // First selected row after one or more kept rows. The caller has already dropped the
+      // selected row's `Pk::extract` guard, so no two extractor guards overlap.
+      let lcp_with_kept = {
+        let kept_extracted = Pk::extract(kept_row);
+        lcp_owned_to_key(key, &*kept_extracted)
+      };
+      self.left_guard = lcp_with_kept + 1;
+      debug_assert_eq!(self.entries.len(), self.finalized_ops);
+      self.push_op(key);
+    } else if self.entries.len() == self.finalized_ops {
+      // First selected row overall with no preceding kept rows.
+      self.left_guard = 0;
+      self.push_op(key);
+    } else {
+      let d = lcp_slices(&self.tip, key);
+      let target = self.left_guard.max(d + 1);
+      self.collapse_tail(target);
+      if d < self.left_guard {
+        self.finalized_ops = self.entries.len();
+        self.left_guard = d + 1;
+      }
+      self.push_op(key);
+    }
+  }
+
+  fn on_kept<Pk: PrimaryKey<Row>>(&mut self, row: &'a Row)
+  where
+    Pk::Key: RadixKey<Owned = C>,
+  {
+    self.has_kept = true;
+    if self.entries.len() > self.finalized_ops {
+      let d = {
+        let extracted = Pk::extract(row);
+        lcp_owned_to_key(&self.tip, &*extracted)
+      };
+      let target = self.left_guard.max(d + 1);
+      self.collapse_tail(target);
+      // Mark every unfinalized entry whose full key is a strict prefix of this surviving kept key
+      // for exact-key removal. Monotonicity of sorted keys guarantees `common == lcp(entry, row)`.
+      let mut common = d;
+      for entry in self.entries[self.finalized_ops..].iter_mut().rev() {
+        if entry.len <= common {
+          entry.exact = true;
+        }
+        common = common.min(entry.shared_prefix);
+      }
+      self.finalized_ops = self.entries.len();
+    }
+    self.last_kept = Some(row);
+  }
+
+  fn finish(mut self) -> RemovalPlan<C> {
+    if !self.has_selected {
+      return RemovalPlan::Empty;
+    }
+    if !self.has_kept {
+      return RemovalPlan::RemoveAll;
+    }
+    if self.entries.len() > self.finalized_ops {
+      debug_assert!(self.left_guard >= 1);
+      self.collapse_tail(self.left_guard);
+    }
+    RemovalPlan::Ops(CompactRemovalOps {
+      entries: self.entries,
+      data: self.data,
+    })
+  }
+}
+
+/// Plans compact, maximal-prefix deletions during a single ascending scan of an index-free primary
+/// trie.
+///
+/// Online prefix collapsing merges wholly-selected subtrees (even when no row sits at the common
+/// prefix, such as fixed-width integer or byte keys) as soon as their branch closes, and front-
+/// coding avoids duplicating shared prefixes across retained entries. Selected ancestors with
+/// surviving unselected descendants are marked for exact-key removal.
 pub(crate) fn plan_index_free_removals<'a, Row: 'a, Pk: PrimaryKey<Row>>(
   rows: impl Iterator<Item = &'a Row>,
   mut predicate: impl FnMut(&Row) -> bool,
 ) -> RemovalPlan<<Pk::Key as RadixKey>::Owned> {
-  let mut total = 0usize;
-  let mut selected: Vec<(Vec<<Pk::Key as RadixKey>::Owned>, bool)> = Vec::new();
-  let mut active_prefixes: Vec<usize> = Vec::new();
-
+  let mut planner = RemovalPlanner::new();
+  let mut key_buf = Vec::new();
   for row in rows {
-    total += 1;
     if predicate(row) {
-      let key: Vec<<Pk::Key as RadixKey>::Owned> = {
+      key_buf.clear();
+      {
         let extracted = Pk::extract(row);
-        extracted.components().map(Pk::Key::to_owned).collect()
-      };
-      while let Some(&top) = active_prefixes.last() {
-        if key.starts_with(selected[top].0.as_slice()) {
-          break;
-        }
-        active_prefixes.pop();
+        key_buf.extend(extracted.components().map(Pk::Key::to_owned));
       }
-      let idx = selected.len();
-      selected.push((key, false));
-      active_prefixes.push(idx);
-    } else if !active_prefixes.is_empty() {
-      let extracted = Pk::extract(row);
-      while let Some(&top) = active_prefixes.last() {
-        if key_starts_with_owned(selected[top].0.as_slice(), &*extracted) {
-          break;
-        }
-        active_prefixes.pop();
-      }
-      for idx in active_prefixes.drain(..) {
-        selected[idx].1 = true;
-      }
+      planner.on_selected::<Pk>(&key_buf);
+    } else {
+      planner.on_kept::<Pk>(row);
     }
   }
-
-  RemovalPlan {
-    remove_all: !selected.is_empty() && selected.len() == total,
-    ops: selected,
-  }
+  planner.finish()
 }
 
 /// A strongly typed, immutable, `O(1)`-clone in-memory table backed by persistent `iradix` tries.
@@ -639,34 +804,33 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         }
         TxnInner::Poisoned => poisoned(),
       };
-      if plan.ops.is_empty() {
-        return 0;
-      }
-      let (mut primary, indexes) = self.take_dirty();
-      let removed = if plan.remove_all {
-        let count = primary.len();
-        primary.clear();
-        count
-      } else {
-        let mut removed = 0;
-        let mut last_deleted_prefix: Option<&[<Pk::Key as RadixKey>::Owned]> = None;
-        for (key, has_kept_descendant) in &plan.ops {
-          if last_deleted_prefix.is_some_and(|prefix| key.starts_with(prefix)) {
-            continue;
-          }
-          if !*has_kept_descendant {
-            removed += primary.delete_prefix(key.as_slice());
-            last_deleted_prefix = Some(key.as_slice());
-          } else if primary.remove(key.as_slice()).is_some() {
-            // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
-            // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
-            removed += 1;
-          }
+      return match plan {
+        RemovalPlan::Empty => 0,
+        RemovalPlan::RemoveAll => {
+          let (mut primary, indexes) = self.take_dirty();
+          let count = primary.len();
+          primary.clear();
+          self.inner = TxnInner::Dirty { primary, indexes };
+          count
         }
-        removed
+        RemovalPlan::Ops(ops) => {
+          let (mut primary, indexes) = self.take_dirty();
+          let mut removed = 0;
+          ops.for_each_op(|key, exact| {
+            if exact {
+              // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
+              // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
+              if primary.remove(key).is_some() {
+                removed += 1;
+              }
+            } else {
+              removed += primary.delete_prefix(key);
+            }
+          });
+          self.inner = TxnInner::Dirty { primary, indexes };
+          removed
+        }
       };
-      self.inner = TxnInner::Dirty { primary, indexes };
-      return removed;
     }
 
     let to_remove: Vec<Row> = match &self.inner {
@@ -755,6 +919,230 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         _marker: PhantomData,
       },
       TxnInner::Poisoned => poisoned(),
+    }
+  }
+}
+
+#[cfg(test)]
+mod planner_tests {
+  use super::*;
+
+  struct BytesPk;
+  impl PrimaryKey<Vec<u8>> for BytesPk {
+    type Key = [u8];
+    type Ref<'a> = &'a [u8];
+
+    fn extract(row: &Vec<u8>) -> Self::Ref<'_> {
+      row.as_slice()
+    }
+  }
+
+  struct U64Pk;
+  impl PrimaryKey<u64> for U64Pk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+
+    fn extract(row: &u64) -> Self::Ref<'_> {
+      row
+    }
+  }
+
+  fn collect_ops<C: Clone>(plan: &RemovalPlan<C>) -> Vec<(Vec<C>, bool)> {
+    match plan {
+      RemovalPlan::Empty | RemovalPlan::RemoveAll => Vec::new(),
+      RemovalPlan::Ops(ops) => {
+        let mut out = Vec::new();
+        ops.for_each_op(|key, exact| out.push((key.to_vec(), exact)));
+        out
+      }
+    }
+  }
+
+  #[test]
+  fn fixed_width_prefix_coalesces_without_prefix_row() {
+    let rows = [std::vec![1u8, 0], std::vec![1, 1], std::vec![2, 0]];
+    let plan = plan_index_free_removals::<Vec<u8>, BytesPk>(rows.iter(), |k| k[0] == 1);
+    assert_eq!(collect_ops(&plan), std::vec![(std::vec![1u8], false)]);
+
+    // Fixed-width u64 keys sharing 7 leading big-endian bytes coalesce into one 7-byte prefix.
+    let u64_rows: [u64; 4] = [
+      0x0000_0000_0000_0100,
+      0x0000_0000_0000_0101,
+      0x0000_0000_0000_01FF,
+      0x0000_0000_0000_0200,
+    ];
+    let plan = plan_index_free_removals::<u64, U64Pk>(u64_rows.iter(), |&k| k < 0x200);
+    assert_eq!(
+      collect_ops(&plan),
+      std::vec![(std::vec![0u8, 0, 0, 0, 0, 0, 1], false)]
+    );
+  }
+
+  #[test]
+  fn long_shared_prefix_bounds_peak_planning_memory() {
+    #[cfg(miri)]
+    const PREFIX_LEN: usize = 256;
+    #[cfg(not(miri))]
+    const PREFIX_LEN: usize = 4096;
+
+    #[cfg(miri)]
+    const SELECTED_COUNT: u32 = 300;
+    #[cfg(not(miri))]
+    const SELECTED_COUNT: u32 = 4096;
+
+    let mut prefix = std::vec![0x42u8; PREFIX_LEN];
+    prefix[0] = 1;
+
+    // 1. Contiguous selected group with a trailing kept key in a sibling branch collapses to 1 op
+    //    of length 1 and bounds peak planner storage far below `SELECTED_COUNT * PREFIX_LEN`.
+    let mut planner = RemovalPlanner::<Vec<u8>, u8>::new();
+    let mut key_buf = Vec::with_capacity(PREFIX_LEN + 4);
+    for i in 0..SELECTED_COUNT {
+      key_buf.clear();
+      key_buf.extend_from_slice(&prefix);
+      key_buf.extend_from_slice(&i.to_be_bytes());
+      planner.on_selected::<BytesPk>(&key_buf);
+    }
+    let mut trailing_kept = std::vec![0x42u8; PREFIX_LEN + 4];
+    trailing_kept[0] = 2;
+    planner.on_kept::<BytesPk>(&trailing_kept);
+
+    let peak_entries = planner.peak_entries;
+    let peak_data_len = planner.peak_data_len;
+    let plan = planner.finish();
+    assert_eq!(collect_ops(&plan), std::vec![(std::vec![1u8], false)]);
+    assert!(
+      peak_entries <= 520,
+      "expected online collapsing to bound pending ops, got {peak_entries}"
+    );
+    assert!(
+      peak_data_len <= PREFIX_LEN + 1024,
+      "expected front-coding + collapsing to avoid duplicating prefix, got {peak_data_len}"
+    );
+
+    // 2. Non-coalescable alternating keys sharing the same long prefix store the prefix once via
+    //    front-coding rather than once per selected key.
+    let mut alt_planner = RemovalPlanner::<Vec<u8>, u8>::new();
+    let mut kept_row = Vec::with_capacity(PREFIX_LEN + 4);
+    for i in 0..SELECTED_COUNT {
+      if i % 2 == 0 {
+        key_buf.clear();
+        key_buf.extend_from_slice(&prefix);
+        key_buf.extend_from_slice(&i.to_be_bytes());
+        alt_planner.on_selected::<BytesPk>(&key_buf);
+      } else {
+        kept_row.clear();
+        kept_row.extend_from_slice(&prefix);
+        kept_row.extend_from_slice(&i.to_be_bytes());
+        alt_planner.on_kept::<BytesPk>(&kept_row);
+      }
+    }
+    let alt_peak_data = alt_planner.peak_data_len;
+    let alt_plan = alt_planner.finish();
+    let expected_selected = (SELECTED_COUNT / 2) as usize;
+    match alt_plan {
+      RemovalPlan::Ops(ops) => {
+        assert_eq!(ops.entries.len(), expected_selected);
+        assert!(
+          alt_peak_data <= PREFIX_LEN + expected_selected * 4 + 16,
+          "expected front-coded alternating data <= ~prefix + suffixes, got {alt_peak_data}"
+        );
+      }
+      _ => panic!("expected Ops plan for alternating selection"),
+    }
+  }
+
+  #[test]
+  fn exhaustive_subsets_match_exact_oracle_and_maximal_prefixes() {
+    #[cfg(miri)]
+    let keys = [
+      std::vec![],
+      std::vec![0],
+      std::vec![0, 0],
+      std::vec![1],
+      std::vec![1, 0, 0],
+      std::vec![1, 0, 1],
+      std::vec![1, 1],
+      std::vec![2, 0],
+    ];
+    #[cfg(not(miri))]
+    let keys = [
+      std::vec![],
+      std::vec![0],
+      std::vec![0, 0],
+      std::vec![0, 0, 1],
+      std::vec![0, 1],
+      std::vec![1],
+      std::vec![1, 0],
+      std::vec![1, 0, 0],
+      std::vec![1, 0, 1],
+      std::vec![1, 1],
+      std::vec![2, 0],
+    ];
+
+    let n = keys.len();
+    for mask in 0usize..(1usize << n) {
+      let plan = plan_index_free_removals::<Vec<u8>, BytesPk>(keys.iter(), |k| {
+        let idx = keys.iter().position(|x| x == k).unwrap();
+        (mask & (1usize << idx)) != 0
+      });
+
+      let expected_kept: Vec<Vec<u8>> = keys
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| (mask & (1usize << i)) == 0)
+        .map(|(_, k)| k.clone())
+        .collect();
+
+      if mask == 0 {
+        assert!(matches!(plan, RemovalPlan::Empty));
+        continue;
+      }
+      if mask == (1usize << n) - 1 {
+        assert!(matches!(plan, RemovalPlan::RemoveAll));
+        continue;
+      }
+
+      let ops = collect_ops(&plan);
+      assert!(!ops.is_empty(), "mask={mask:#b} must emit at least one op");
+
+      let mut state = keys.to_vec();
+      for (op_key, exact) in &ops {
+        let before = state.len();
+        if *exact {
+          // Exact removal is emitted only when a surviving kept key is a strict descendant.
+          assert!(
+            expected_kept
+              .iter()
+              .any(|kept| kept.len() > op_key.len() && kept.starts_with(op_key)),
+            "mask={mask:#b}: unnecessary exact op {op_key:?}"
+          );
+          state.retain(|k| k != op_key);
+          assert_eq!(state.len() + 1, before);
+        } else {
+          // DeletePrefix must never hit a kept key and must be maximal (shortening by 1 hits a
+          // kept key).
+          assert!(
+            !expected_kept.iter().any(|kept| kept.starts_with(op_key)),
+            "mask={mask:#b}: prefix op {op_key:?} hits kept key"
+          );
+          assert!(
+            !op_key.is_empty(),
+            "mask={mask:#b}: empty prefix with kept keys"
+          );
+          let shorter = &op_key[..op_key.len() - 1];
+          assert!(
+            expected_kept.iter().any(|kept| kept.starts_with(shorter)),
+            "mask={mask:#b}: prefix op {op_key:?} could shorten to {shorter:?}"
+          );
+          state.retain(|k| !k.starts_with(op_key));
+          assert!(
+            state.len() < before,
+            "mask={mask:#b}: redundant no-op prefix {op_key:?}"
+          );
+        }
+      }
+      assert_eq!(state, expected_kept, "mask={mask:#b}: final state mismatch");
     }
   }
 }
