@@ -80,13 +80,20 @@ pub(crate) type PanicPayload = std::boxed::Box<dyn core::any::Any + Send>;
 /// or overwrite `first_panic`.
 #[cfg(feature = "std")]
 pub(crate) fn catch_first_panic(first_panic: &mut Option<PanicPayload>, f: impl FnOnce()) {
-  if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+  if let Err(mut payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
     if first_panic.is_none() {
       *first_panic = Some(payload);
-    } else if let Err(drop_panic) =
-      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-    {
-      core::mem::forget(drop_panic);
+    } else {
+      // Retry dropping panicking payloads up to a small bound so normal secondary payloads
+      // (such as `&'static str`) are freed cleanly without leaking, while a self-reproducing
+      // Drop panic still terminates without aborting.
+      for _ in 0..8 {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+          Ok(()) => return,
+          Err(drop_panic) => payload = drop_panic,
+        }
+      }
+      core::mem::forget(payload);
     }
   }
 }
