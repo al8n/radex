@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, format, string::String, vec::Vec};
 
 use cheap_clone::CheapClone;
 
-use super::{Bucket, BucketTier, SMALL_PROMOTE_THRESHOLD, TREE_DEMOTE_THRESHOLD};
+use super::{Bucket, BucketIter, BucketTier, SMALL_PROMOTE_THRESHOLD, TREE_DEMOTE_THRESHOLD};
 use crate::PrimaryKey;
 
 struct SelfId;

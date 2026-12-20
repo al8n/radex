@@ -556,14 +556,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let pk = pk.as_query_key();
     match &self.inner {
       TxnInner::Clean(table) => {
-        if table.primary.get(pk).is_none() {
-          return None;
-        }
+        table.primary.get(pk)?;
       }
       TxnInner::Dirty { primary, .. } => {
-        if primary.get(pk).is_none() {
-          return None;
-        }
+        primary.get(pk)?;
       }
       TxnInner::Poisoned => poisoned(),
     }

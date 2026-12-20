@@ -839,6 +839,7 @@ fn index_free_bulk_delete_does_not_clone_removed_rows() {
   use alloc::rc::Rc;
   use core::cell::Cell;
 
+  #[derive(Debug)]
   struct TrackedCloneRow {
     id: &'static str,
     clones: Rc<Cell<usize>>,
