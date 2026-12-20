@@ -5,8 +5,8 @@ Run by `.github/workflows/benchmark.yml` after `ci/ab_bench.sh` (for same-runner
 alternating ABBA comparisons or head-only baselines) and by `matrix-dispatch` /
 `matrix-summary` (for cross-OS / cross-arch summary tables).
 
-`--selftest` verifies pairing, multi-round aggregation, head-only baselines,
-matrix merging, and all refusal paths on synthetic Criterion trees.
+`--selftest` verifies pairing by `full_id`, multi-round aggregation, head-only
+baselines, matrix merging, and all refusal paths on synthetic Criterion trees.
 """
 
 from __future__ import annotations
@@ -30,36 +30,49 @@ def die(message: str) -> None:
     sys.exit(1)
 
 
-def load_baseline(criterion_home: str, baseline: str) -> dict[str, tuple[str, float]]:
-    """`{benchmark directory: (benchmark id, median ns)}` saved under `baseline`."""
-    out: dict[str, tuple[str, float]] = {}
+def parse_positive_ns(value: object, context: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        die(f"non-numeric median `{value!r}` in {context}")
+    ns = float(value)
+    if not math.isfinite(ns) or ns <= 0:
+        die(f"non-positive or non-finite median `{value!r}` in {context}")
+    return ns
+
+
+def load_baseline(criterion_home: str, baseline: str) -> dict[str, float]:
+    """`{validated full_id: median ns}` saved under `baseline`."""
+    out: dict[str, float] = {}
     for dirpath, _dirnames, filenames in os.walk(criterion_home):
         if os.path.basename(dirpath) != baseline or "estimates.json" not in filenames:
             continue
-        key = os.path.relpath(os.path.dirname(dirpath), criterion_home)
         estimates = os.path.join(dirpath, "estimates.json")
         try:
             with open(estimates, encoding="utf-8") as handle:
-                median = float(json.load(handle)["median"]["point_estimate"])
+                raw_median = json.load(handle)["median"]["point_estimate"]
         except (OSError, ValueError, KeyError, TypeError) as err:
             die(f"cannot read the median in `{estimates}`: {err}")
-        if not math.isfinite(median) or median <= 0:
-            die(f"non-positive or non-finite median `{median}` in `{estimates}`")
-        name = key.replace(os.sep, "/")
+        median = parse_positive_ns(raw_median, f"`{estimates}`")
+
+        bench_meta = os.path.join(dirpath, "benchmark.json")
         try:
-            with open(os.path.join(dirpath, "benchmark.json"), encoding="utf-8") as handle:
-                name = json.load(handle).get("full_id") or name
-        except (OSError, ValueError):
-            pass
-        out[key] = (name, median)
+            with open(bench_meta, encoding="utf-8") as handle:
+                meta = json.load(handle)
+        except (OSError, ValueError) as err:
+            die(f"cannot read benchmark metadata `{bench_meta}`: {err}")
+        full_id = meta.get("full_id") if isinstance(meta, dict) else None
+        if not isinstance(full_id, str) or not full_id.strip():
+            die(f"missing or empty `full_id` in `{bench_meta}`")
+        if full_id in out:
+            die(f"duplicate benchmark `full_id` `{full_id}` under baseline `{baseline}`")
+        out[full_id] = median
     return out
 
 
 def load_rounds(
     criterion_home: str, side: str, rounds: int
-) -> dict[str, tuple[str, list[float]]]:
-    """Load `{key: (name, [round_1_ns, ..., round_R_ns])}` requiring every round."""
-    per_round: list[dict[str, tuple[str, float]]] = []
+) -> dict[str, list[float]]:
+    """Load `{full_id: [round_1_ns, ..., round_R_ns]}` requiring every round."""
+    per_round: list[dict[str, float]] = []
     for r in range(1, rounds + 1):
         label = f"{side}_r{r}"
         data = load_baseline(criterion_home, label)
@@ -70,23 +83,21 @@ def load_rounds(
             )
         per_round.append(data)
 
-    first_keys = set(per_round[0])
+    first_ids = set(per_round[0])
     for idx, data in enumerate(per_round[1:], start=2):
-        keys = set(data)
-        if keys != first_keys:
-            missing = sorted(first_keys - keys)
-            extra = sorted(keys - first_keys)
+        ids = set(data)
+        if ids != first_ids:
+            missing = sorted(first_ids - ids)
+            extra = sorted(ids - first_ids)
             die(
                 f"{side} round {idx} benchmark set drifted from round 1 "
                 f"(missing={missing}, extra={extra})"
             )
 
-    out: dict[str, tuple[str, list[float]]] = {}
-    for key in sorted(first_keys):
-        name = per_round[0][key][0]
-        vals = [data[key][1] for data in per_round]
-        out[key] = (name, vals)
-    return out
+    return {
+        full_id: [data[full_id] for data in per_round]
+        for full_id in sorted(first_ids)
+    }
 
 
 def duration(ns: float) -> str:
@@ -107,9 +118,9 @@ def report_ab(
         die("the two sides measured no benchmark in common, so there is nothing to compare")
 
     rows = []
-    for key in common:
-        name, base_vals = base[key]
-        _, head_vals = head[key]
+    for name in common:
+        base_vals = base[name]
+        head_vals = head[name]
         base_med = statistics.median(base_vals)
         head_med = statistics.median(head_vals)
         ratio = head_med / base_med
@@ -137,12 +148,12 @@ def report_ab(
         f"{slower} slower and {faster} faster by more than {NOTABLE:.0%}"
     )
     lines.append("- informational: shared-runner medians with no pass/fail threshold")
-    for label, keys in (
+    for label, ids in (
         ("only the base measured", sorted(set(base) - set(head))),
         ("only the head measured", sorted(set(head) - set(base))),
     ):
-        if keys:
-            names = ", ".join(f"`{base.get(k, head.get(k))[0]}`" for k in keys)
+        if ids:
+            names = ", ".join(f"`{name}`" for name in ids)
             lines.append(f"- {label}: {names}")
 
     if rounds > 1:
@@ -177,10 +188,9 @@ def report_head_only(
     head = load_rounds(criterion_home, HEAD, rounds)
 
     rows = []
-    for key in sorted(head):
-        name, vals = head[key]
+    for name in sorted(head):
+        vals = head[name]
         rows.append((name, statistics.median(vals), min(vals), max(vals)))
-    rows.sort(key=lambda row: row[0])
 
     lines = ["## Benchmarks: head-only baseline", ""]
     lines.append(
@@ -211,10 +221,14 @@ def report_head_only(
 def export_json(
     criterion_home: str, baseline: str, label: str, host: str, rev: str, out_path: str
 ) -> None:
+    if not label.strip():
+        die("`--label` must be non-empty")
+    if not rev.strip():
+        die("`--head-rev` must be non-empty")
     data = load_baseline(criterion_home, baseline)
     if not data:
         die(f"no `{baseline}` results under `{criterion_home}` to export")
-    benchmarks = {name: ns for _, (name, ns) in sorted(data.items(), key=lambda kv: kv[1][0])}
+    benchmarks = {name: ns for name, ns in sorted(data.items())}
     payload = {
         "label": label,
         "host": host,
@@ -226,22 +240,76 @@ def export_json(
         handle.write("\n")
 
 
-def merge_matrix(paths: list[str]) -> str:
+def merge_matrix(
+    paths: list[str],
+    expected_labels: list[str] | None = None,
+    allow_partial: bool = False,
+) -> str:
     if not paths:
         die("no matrix summary JSON files provided")
 
     legs: list[dict] = []
+    seen_labels: set[str] = set()
+    revs: set[str] = set()
+
     for path in paths:
         try:
             with open(path, encoding="utf-8") as handle:
                 payload = json.load(handle)
         except (OSError, ValueError) as err:
             die(f"cannot read matrix JSON `{path}`: {err}")
-        if not isinstance(payload, dict) or not payload.get("label") or not isinstance(payload.get("benchmarks"), dict):
-            die(f"malformed matrix JSON `{path}`")
-        if not payload["benchmarks"]:
-            die(f"matrix JSON `{path}` contains zero benchmarks")
-        legs.append(payload)
+        if not isinstance(payload, dict):
+            die(f"malformed matrix JSON `{path}`: root must be an object")
+
+        label = payload.get("label")
+        host = payload.get("host")
+        rev = payload.get("rev")
+        benches = payload.get("benchmarks")
+
+        if not isinstance(label, str) or not label.strip():
+            die(f"malformed matrix JSON `{path}`: missing or empty `label`")
+        if label in seen_labels:
+            die(f"duplicate runner label `{label}` across matrix JSON files")
+        seen_labels.add(label)
+
+        if not isinstance(host, str) or not host.strip():
+            die(f"malformed matrix JSON `{path}`: missing or empty `host`")
+        if not isinstance(rev, str) or not rev.strip():
+            die(f"malformed matrix JSON `{path}`: missing or empty `rev`")
+        revs.add(rev)
+
+        if not isinstance(benches, dict) or not benches:
+            die(f"malformed matrix JSON `{path}`: `benchmarks` must be a non-empty object")
+
+        validated_benches: dict[str, float] = {}
+        for bench_name, raw_val in benches.items():
+            if not isinstance(bench_name, str) or not bench_name.strip():
+                die(f"malformed benchmark name `{bench_name!r}` in `{path}`")
+            validated_benches[bench_name] = parse_positive_ns(
+                raw_val, f"`{path}` benchmark `{bench_name}`"
+            )
+
+        legs.append(
+            {
+                "label": label,
+                "host": host,
+                "rev": rev,
+                "benchmarks": validated_benches,
+            }
+        )
+
+    if len(revs) > 1:
+        die(f"matrix JSON files come from different revisions: {sorted(revs)}")
+
+    missing_labels: list[str] = []
+    if expected_labels:
+        expected_set = set(expected_labels)
+        extra_labels = sorted(seen_labels - expected_set)
+        if extra_labels:
+            die(f"unexpected runner label(s) in matrix JSON: {extra_labels}")
+        missing_labels = sorted(expected_set - seen_labels)
+        if missing_labels and not allow_partial:
+            die(f"missing expected matrix summary label(s): {missing_labels}")
 
     legs.sort(key=lambda item: item["label"])
     all_benches = sorted({name for leg in legs for name in leg["benchmarks"]})
@@ -249,9 +317,15 @@ def merge_matrix(paths: list[str]) -> str:
         die("merged matrix has zero benchmarks")
 
     lines = ["## Cross-OS / Cross-Arch Benchmark Matrix", ""]
+    lines.append(f"- revision: `{next(iter(revs))}`")
+    if missing_labels:
+        lines.append(
+            "- **partial results** — missing leg(s): "
+            + ", ".join(f"`{lbl}`" for lbl in missing_labels)
+        )
     for leg in legs:
         lines.append(
-            f"- **{leg['label']}**: host `{leg.get('host', 'unknown')}`, rev `{leg.get('rev', 'unknown')}`, "
+            f"- **{leg['label']}**: host `{leg['host']}`, "
             f"{len(leg['benchmarks'])} benchmarks"
         )
     lines.append("")
@@ -262,7 +336,7 @@ def merge_matrix(paths: list[str]) -> str:
         cells = [f"`{bench}`"]
         for leg in legs:
             val = leg["benchmarks"].get(bench)
-            cells.append(duration(float(val)) if val is not None else "—")
+            cells.append(duration(val) if val is not None else "—")
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -274,20 +348,23 @@ def selftest() -> int:
     import tempfile
 
     def make_tree(
-        baselines: dict[str, dict[str, float]], broken: tuple[str, str] | None = None
+        entries: list[tuple[str, str, str, float]],
+        broken_estimates: tuple[str, str] | None = None,
+        omit_bench_json: tuple[str, str] | None = None,
     ) -> str:
+        """entries: list of `(baseline, rel_dir, full_id, median_ns)`."""
         root = tempfile.mkdtemp(prefix="ab-compare-selftest-")
-        for baseline, benches in baselines.items():
-            for bench, ns in benches.items():
-                path = os.path.join(root, *bench.split("/"), baseline)
-                os.makedirs(path, exist_ok=True)
-                with open(os.path.join(path, "estimates.json"), "w", encoding="utf-8") as handle:
-                    if broken == (baseline, bench):
-                        handle.write("{")
-                    else:
-                        json.dump({"median": {"point_estimate": ns}}, handle)
+        for baseline, rel_dir, full_id, ns in entries:
+            path = os.path.join(root, *rel_dir.split("/"), baseline)
+            os.makedirs(path, exist_ok=True)
+            with open(os.path.join(path, "estimates.json"), "w", encoding="utf-8") as handle:
+                if broken_estimates == (baseline, rel_dir):
+                    handle.write("{")
+                else:
+                    json.dump({"median": {"point_estimate": ns}}, handle)
+            if omit_bench_json != (baseline, rel_dir):
                 with open(os.path.join(path, "benchmark.json"), "w", encoding="utf-8") as handle:
-                    json.dump({"full_id": bench}, handle)
+                    json.dump({"full_id": full_id}, handle)
         return root
 
     def run_cli(extra_args: list[str]) -> tuple[int, str]:
@@ -310,12 +387,20 @@ def selftest() -> int:
     try:
         # 1. Two-round ABBA paired run.
         root = make_tree(
-            {
-                "base_r1": {"g/a": 100.0, "g/b": 100.0, "g/gone": 50.0},
-                "base_r2": {"g/a": 100.0, "g/b": 100.0, "g/gone": 50.0},
-                "head_r1": {"g/a": 112.0, "g/b": 82.0, "g/new": 70.0},
-                "head_r2": {"g/a": 108.0, "g/b": 78.0, "g/new": 70.0},
-            }
+            [
+                ("base_r1", "g/a", "g/a", 100.0),
+                ("base_r1", "g/b", "g/b", 100.0),
+                ("base_r1", "g/gone", "g/gone", 50.0),
+                ("base_r2", "g/a", "g/a", 100.0),
+                ("base_r2", "g/b", "g/b", 100.0),
+                ("base_r2", "g/gone", "g/gone", 50.0),
+                ("head_r1", "g/a", "g/a", 112.0),
+                ("head_r1", "g/b", "g/b", 82.0),
+                ("head_r1", "g/new", "g/new", 70.0),
+                ("head_r2", "g/a", "g/a", 108.0),
+                ("head_r2", "g/b", "g/b", 78.0),
+                ("head_r2", "g/new", "g/new", 70.0),
+            ]
         )
         roots.append(root)
         code, out = run_cli(
@@ -334,7 +419,11 @@ def selftest() -> int:
         )
         expect("paired ABBA run exits 0", code == 0, out)
         expect("slowdown sorts before speedup", out.find("`g/a`") < out.find("`g/b`"), out)
-        expect("medians across rounds compute exact +10.0% and -20.0%", "+10.0%" in out and "-20.0%" in out, out)
+        expect(
+            "medians across rounds compute exact +10.0% and -20.0%",
+            "+10.0%" in out and "-20.0%" in out,
+            out,
+        )
         expect("unpaired rows are named", "`g/gone`" in out and "`g/new`" in out, out)
         expect("summary counts slower and faster", "1 slower and 1 faster" in out, out)
         expect("AB BA schedule noted", "`AB BA`" in out, out)
@@ -359,11 +448,11 @@ def selftest() -> int:
 
         # 3. Missing round fails loudly.
         root_missing_r2 = make_tree(
-            {
-                "base_r1": {"g/a": 100.0},
-                "base_r2": {"g/a": 100.0},
-                "head_r1": {"g/a": 100.0},
-            }
+            [
+                ("base_r1", "g/a", "g/a", 100.0),
+                ("base_r2", "g/a", "g/a", 100.0),
+                ("head_r1", "g/a", "g/a", 100.0),
+            ]
         )
         roots.append(root_missing_r2)
         code, out = run_cli(
@@ -380,13 +469,18 @@ def selftest() -> int:
         )
         expect("missing round 2 fails", code == 1 and "head_r2" in out, out)
 
-        # 4. Empty intersection fails loudly.
-        root_disjoint = make_tree({"base_r1": {"g/a": 100.0}, "head_r1": {"g/b": 100.0}})
-        roots.append(root_disjoint)
+        # 4. Sanitized directory collision with distinct full_id must NOT pair.
+        root_collision = make_tree(
+            [
+                ("base_r1", "g/a_b", "g/a:b", 100.0),
+                ("head_r1", "g/a_b", "g/a_b", 400.0),
+            ]
+        )
+        roots.append(root_collision)
         code, out = run_cli(
             [
                 "--criterion-home",
-                root_disjoint,
+                root_collision,
                 "--base-rev",
                 "b" * 7,
                 "--head-rev",
@@ -395,12 +489,65 @@ def selftest() -> int:
                 "1",
             ]
         )
-        expect("disjoint benchmark sets fail", code == 1 and "nothing to compare" in out, out)
+        expect(
+            "sanitized directory collision with distinct full_id is refused",
+            code == 1 and "nothing to compare" in out,
+            out,
+        )
 
-        # 5. Malformed estimates.json fails loudly.
+        # 5. Duplicate full_id in one baseline fails loudly.
+        root_dup_id = make_tree(
+            [
+                ("base_r1", "g/dir1", "g/same", 100.0),
+                ("base_r1", "g/dir2", "g/same", 120.0),
+                ("head_r1", "g/dir1", "g/same", 100.0),
+            ]
+        )
+        roots.append(root_dup_id)
+        code, out = run_cli(
+            [
+                "--criterion-home",
+                root_dup_id,
+                "--base-rev",
+                "b" * 7,
+                "--head-rev",
+                "h" * 7,
+                "--rounds",
+                "1",
+            ]
+        )
+        expect("duplicate full_id fails", code == 1 and "duplicate benchmark" in out, out)
+
+        # 6. Missing benchmark.json fails loudly.
+        root_no_meta = make_tree(
+            [
+                ("base_r1", "g/a", "g/a", 100.0),
+                ("head_r1", "g/a", "g/a", 100.0),
+            ],
+            omit_bench_json=("head_r1", "g/a"),
+        )
+        roots.append(root_no_meta)
+        code, out = run_cli(
+            [
+                "--criterion-home",
+                root_no_meta,
+                "--base-rev",
+                "b" * 7,
+                "--head-rev",
+                "h" * 7,
+                "--rounds",
+                "1",
+            ]
+        )
+        expect("missing benchmark.json fails", code == 1 and "benchmark metadata" in out, out)
+
+        # 7. Malformed estimates.json fails loudly.
         root_broken = make_tree(
-            {"base_r1": {"g/a": 100.0}, "head_r1": {"g/a": 100.0}},
-            broken=("head_r1", "g/a"),
+            [
+                ("base_r1", "g/a", "g/a", 100.0),
+                ("head_r1", "g/a", "g/a", 100.0),
+            ],
+            broken_estimates=("head_r1", "g/a"),
         )
         roots.append(root_broken)
         code, out = run_cli(
@@ -417,12 +564,14 @@ def selftest() -> int:
         )
         expect("unreadable estimate fails", code == 1 and "cannot read" in out, out)
 
-        # 6. Head-only baseline mode succeeds cleanly.
+        # 8. Head-only baseline mode succeeds cleanly.
         root_head_only = make_tree(
-            {
-                "head_r1": {"g/a": 100.0, "g/b": 2500.0},
-                "head_r2": {"g/a": 110.0, "g/b": 2700.0},
-            }
+            [
+                ("head_r1", "g/a", "g/a", 100.0),
+                ("head_r1", "g/b", "g/b", 2500.0),
+                ("head_r2", "g/a", "g/a", 110.0),
+                ("head_r2", "g/b", "g/b", 2700.0),
+            ]
         )
         roots.append(root_head_only)
         code, out = run_cli(
@@ -447,11 +596,15 @@ def selftest() -> int:
             out,
         )
 
-        # 7. Export JSON and merge-matrix across two OS legs.
+        # 9. Export JSON and merge-matrix with strict validation.
         export_dir = tempfile.mkdtemp(prefix="ab-compare-matrix-")
         roots.append(export_dir)
-        tree_linux = make_tree({"head": {"g/a": 120.0, "g/b": 4000.0}})
-        tree_macos = make_tree({"head": {"g/a": 95.0, "g/b": 3100.0}})
+        tree_linux = make_tree(
+            [("head", "g/a", "g/a", 120.0), ("head", "g/b", "g/b", 4000.0)]
+        )
+        tree_macos = make_tree(
+            [("head", "g/a", "g/a", 95.0), ("head", "g/b", "g/b", 3100.0)]
+        )
         roots.extend([tree_linux, tree_macos])
         j_linux = os.path.join(export_dir, "linux.json")
         j_macos = os.path.join(export_dir, "macos.json")
@@ -488,7 +641,16 @@ def selftest() -> int:
             ]
         )
         expect("export-json succeeds for both legs", c1 == 0 and c2 == 0, o1 + o2)
-        cm, om = run_cli(["--merge-matrix", j_linux, j_macos])
+        cm, om = run_cli(
+            [
+                "--merge-matrix",
+                j_linux,
+                j_macos,
+                "--expected-labels",
+                "ubuntu-x86_64",
+                "macos-aarch64",
+            ]
+        )
         expect(
             "merge-matrix renders cross-OS table",
             cm == 0
@@ -496,6 +658,66 @@ def selftest() -> int:
             and "| `g/a` | 95 ns | 120 ns |" in om,
             om,
         )
+
+        # 10. Matrix validation refusals: missing expected label, duplicate label, mismatched rev, bad values.
+        cm, om = run_cli(
+            [
+                "--merge-matrix",
+                j_linux,
+                "--expected-labels",
+                "ubuntu-x86_64",
+                "macos-aarch64",
+            ]
+        )
+        expect(
+            "missing expected matrix label fails without --allow-partial",
+            cm == 1 and "missing expected matrix summary" in om,
+            om,
+        )
+        cm, om = run_cli(
+            [
+                "--merge-matrix",
+                j_linux,
+                "--expected-labels",
+                "ubuntu-x86_64",
+                "macos-aarch64",
+                "--allow-partial",
+            ]
+        )
+        expect(
+            "missing expected matrix label succeeds and flags partial with --allow-partial",
+            cm == 0 and "partial results" in om,
+            om,
+        )
+
+        cm, om = run_cli(["--merge-matrix", j_linux, j_linux])
+        expect("duplicate runner label fails", cm == 1 and "duplicate runner label" in om, om)
+
+        j_other_rev = os.path.join(export_dir, "other_rev.json")
+        with open(j_other_rev, "w", encoding="utf-8") as handle:
+            json.dump(
+                {"label": "windows-x86_64", "host": "win", "rev": "deadbeef", "benchmarks": {"g/a": 100.0}},
+                handle,
+            )
+        cm, om = run_cli(["--merge-matrix", j_linux, j_other_rev])
+        expect("mismatched revisions fail", cm == 1 and "different revisions" in om, om)
+
+        for tag, bad_val in (
+            ("negative", -1.0),
+            ("zero", 0.0),
+            ("null", None),
+            ("bool", True),
+            ("nan", float("nan")),
+        ):
+            j_bad = os.path.join(export_dir, f"bad_{tag}.json")
+            with open(j_bad, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {"label": "windows-x86_64", "host": "win", "rev": "h" * 7, "benchmarks": {"g/a": bad_val}},
+                    handle,
+                    allow_nan=True,
+                )
+            cm, om = run_cli(["--merge-matrix", j_bad])
+            expect(f"corrupt matrix value ({tag}) fails", cm == 1, om)
     finally:
         for root in roots:
             shutil.rmtree(root, ignore_errors=True)
@@ -517,13 +739,21 @@ def main() -> int:
     parser.add_argument("--baseline", default="head")
     parser.add_argument("--label", default="unknown")
     parser.add_argument("--merge-matrix", nargs="+")
+    parser.add_argument("--expected-labels", nargs="+")
+    parser.add_argument("--allow-partial", action="store_true")
     args = parser.parse_args()
 
     if args.selftest:
         return selftest()
 
     if args.merge_matrix is not None:
-        sys.stdout.write(merge_matrix(args.merge_matrix))
+        sys.stdout.write(
+            merge_matrix(
+                args.merge_matrix,
+                expected_labels=args.expected_labels,
+                allow_partial=args.allow_partial,
+            )
+        )
         return 0
 
     if args.export_json:
@@ -534,7 +764,7 @@ def main() -> int:
             args.baseline,
             args.label,
             args.host,
-            args.head_rev or "unknown",
+            args.head_rev or "",
             args.export_json,
         )
         return 0

@@ -84,6 +84,14 @@ jobs:
           RUSTFLAGS: -Dwarnings
         run: cargo bench -p radex --benches --all-features --no-run
 
+      - name: Smoke-test icount under cargo test
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: |
+          cargo test -p radex --bench icount
+          cargo test -p radex --all-features --bench icount
+
   ab:
     name: ab-${{ matrix.label }}
     strategy:
@@ -116,17 +124,7 @@ jobs:
             exit 1
           fi
 
-          if [ -n "$BASE_INPUT" ]; then
-            if ! git cat-file -e "${BASE_INPUT}^{commit}" 2>/dev/null; then
-              git fetch --no-tags origin "$BASE_INPUT"
-            fi
-            base_rev="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
-          else
-            if ! git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1; then
-              git fetch --no-tags origin "$BASE_REF:refs/remotes/origin/$BASE_REF"
-            fi
-            base_rev="$(git merge-base HEAD "origin/$BASE_REF")"
-          fi
+          base_rev="$(bash ci/resolve_base_rev.sh "$BASE_INPUT" "$BASE_REF")"
           head_rev="$(git rev-parse HEAD)"
 
           lscpu_out="$(lscpu 2>/dev/null || true)"
@@ -222,17 +220,7 @@ jobs:
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: |
           set -euo pipefail
-          if [ -n "$BASE_INPUT" ]; then
-            if ! git cat-file -e "${BASE_INPUT}^{commit}" 2>/dev/null; then
-              git fetch --no-tags origin "$BASE_INPUT"
-            fi
-            base_rev="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
-          else
-            if ! git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1; then
-              git fetch --no-tags origin "$BASE_REF:refs/remotes/origin/$BASE_REF"
-            fi
-            base_rev="$(git merge-base HEAD "origin/$BASE_REF")"
-          fi
+          base_rev="$(bash ci/resolve_base_rev.sh "$BASE_INPUT" "$BASE_REF")"
           head_rev="$(git rev-parse HEAD)"
           {
             echo "AB_BASE_REV=$base_rev"
@@ -341,17 +329,19 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-bench-matrix-${{ hashFiles('**/Cargo.toml') }}
+          key: ${{ matrix.label }}-bench-matrix-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-bench-matrix-
+            ${{ matrix.label }}-bench-matrix-
 
       - name: Run Criterion benchmarks
         shell: bash
         env:
           CRITERION_HOME: ${{ github.workspace }}/criterion-matrix
           FILTER_INPUT: ${{ inputs.filter || '' }}
+          MSYS2_ARG_CONV_EXCL: '*'
         run: |
           set -euo pipefail
+          rm -rf "$CRITERION_HOME"
           args=(--quick --save-baseline head)
           if [ -n "$FILTER_INPUT" ]; then
             args+=("$FILTER_INPUT")
@@ -402,6 +392,8 @@ jobs:
 
       - name: Render merged cross-OS benchmark summary
         shell: bash
+        env:
+          MATRIX_RESULT: ${{ needs.matrix-dispatch.result }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -410,7 +402,14 @@ jobs:
             echo "::error::no matrix summary JSON artifacts found"
             exit 1
           fi
-          python3 ci/ab_compare.py --merge-matrix "${files[@]}" | tee matrix-summary.md
+          merge_args=(
+            --merge-matrix "${files[@]}"
+            --expected-labels ubuntu-x86_64 ubuntu-aarch64 macos-aarch64 windows-x86_64
+          )
+          if [ "$MATRIX_RESULT" != "success" ]; then
+            merge_args+=(--allow-partial)
+          fi
+          python3 ci/ab_compare.py "${merge_args[@]}" | tee matrix-summary.md
           if ! grep -q '^|' matrix-summary.md; then
             echo "::error::merged matrix summary is empty"
             exit 1

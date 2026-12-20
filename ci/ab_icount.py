@@ -57,6 +57,10 @@ def parse_callgrind_totals(path: str, require_jumps: bool = True) -> dict[str, i
                 if events is not None:
                     raise ValueError(f"`{path}` has more than one `events:` line")
                 events = line.split(":", 1)[1].split()
+                if len(set(events)) != len(events):
+                    raise ValueError(
+                        f"`{path}` `events:` contains duplicate event names: {' '.join(events)}"
+                    )
             elif line.startswith("totals:"):
                 try:
                     values = [int(tok) for tok in line.split(":", 1)[1].split()]
@@ -64,6 +68,10 @@ def parse_callgrind_totals(path: str, require_jumps: bool = True) -> dict[str, i
                     raise ValueError(
                         f"non-integer token in `totals:` of `{path}`: {err}"
                     ) from err
+                if any(v < 0 for v in values):
+                    raise ValueError(
+                        f"negative count in `totals:` of `{path}`: {line.rstrip()}"
+                    )
                 totals_lines.append(values)
             elif line.startswith("jcnd="):
                 payload = line[5:].split()
@@ -82,6 +90,10 @@ def parse_callgrind_totals(path: str, require_jumps: bool = True) -> dict[str, i
                 if taken < 0 or executed < 0:
                     raise ValueError(
                         f"negative count in `jcnd=` line of `{path}`: {line.rstrip()}"
+                    )
+                if taken > executed:
+                    raise ValueError(
+                        f"impossible `jcnd=` line (taken > executed) in `{path}`: {line.rstrip()}"
                     )
                 bct += taken
                 jcnd_lines += 1
@@ -140,6 +152,15 @@ def compute_per_iter(
     t2 = totals_by_n[2 * base_n]
     t3 = totals_by_n[3 * base_n]
 
+    for metric in OUTPUT_METRICS:
+        if t2[metric] < t1[metric] or t3[metric] < t2[metric]:
+            raise ValueError(
+                f"non-monotonic {metric} totals for `{side}` `{row}`: "
+                f"{metric}({base_n})={t1[metric]}, "
+                f"{metric}({2 * base_n})={t2[metric]}, "
+                f"{metric}({3 * base_n})={t3[metric]}"
+            )
+
     for metric in LINEAR_METRICS:
         d1 = t2[metric] - t1[metric]
         d2 = t3[metric] - t2[metric]
@@ -179,7 +200,7 @@ def detect_host_triple() -> str:
 def has_icount_bench(tree: str) -> bool:
     manifest = os.path.join(tree, "Cargo.toml")
     if not os.path.isfile(manifest):
-        return False
+        die(f"expected Cargo manifest at `{manifest}`, but it does not exist")
     proc = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest],
         capture_output=True,
@@ -219,6 +240,7 @@ def build_icount(
 
     env = dict(os.environ)
     env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env["CARGO_TARGET_DIR"] = target_dir
     env[target_var] = full_flags
 
@@ -413,20 +435,28 @@ def run_ab_icount(
     if not shutil.which("valgrind"):
         die("`valgrind` is not on PATH; install it before running `ci/ab_icount.py`")
 
+    head_tree = os.path.abspath(head_tree)
+    work_dir = os.path.abspath(work_dir)
+    if not os.path.isfile(os.path.join(head_tree, "Cargo.toml")):
+        die(f"head tree `{head_tree}` does not contain a `Cargo.toml` manifest")
+
     os.makedirs(work_dir, exist_ok=True)
     cg_dir = os.path.join(work_dir, "callgrind")
     os.makedirs(cg_dir, exist_ok=True)
 
     created_worktree = False
-    if base_tree is None:
+    if base_tree is not None:
+        base_tree = os.path.abspath(base_tree)
+        if not os.path.isfile(os.path.join(base_tree, "Cargo.toml")):
+            die(f"base tree `{base_tree}` does not exist or lacks `Cargo.toml`")
+    else:
         if not base_rev:
             die("either `--base-tree` or `--base-rev` must be provided")
         base_tree = os.path.join(work_dir, "base")
         if os.path.exists(base_tree):
-            subprocess.run(
-                ["git", "-C", head_tree, "worktree", "remove", "--force", base_tree],
-                capture_output=True,
-                text=True,
+            die(
+                f"base worktree path `{base_tree}` already exists; "
+                "pass a fresh `--work-dir` to avoid clobbering existing files"
             )
         proc = subprocess.run(
             ["git", "-C", head_tree, "worktree", "add", "--detach", base_tree, base_rev],
@@ -646,6 +676,45 @@ def selftest() -> int:
             expect("non-linear Jmp fails", False, "unexpectedly succeeded")
         except ValueError as err:
             expect("non-linear Jmp fails", "non-linear Jmp" in str(err), str(err))
+
+        # Duplicate event names must fail.
+        dup_events = os.path.join(root, "dup_events.out")
+        write_cg(dup_events, "Ir Bc Bcm Bi Bim Ir", (1000, 100, 10, 5, 0, 1000), jcnds=((1, 2),))
+        try:
+            parse_callgrind_totals(dup_events)
+            expect("duplicate event names fail", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("duplicate event names fail", "duplicate event" in str(err), str(err))
+
+        # Negative totals must fail.
+        neg_totals = os.path.join(root, "neg_totals.out")
+        write_cg(neg_totals, ev, (1000, -10, 10, 5, 0), jcnds=((1, 2),))
+        try:
+            parse_callgrind_totals(neg_totals)
+            expect("negative totals fail", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("negative totals fail", "negative count" in str(err), str(err))
+
+        # Impossible jcnd (taken > executed) must fail.
+        bad_jcnd = os.path.join(root, "bad_jcnd.out")
+        write_cg(bad_jcnd, ev, (1000, 100, 10, 5, 0), jcnds=((5, 2),))
+        try:
+            parse_callgrind_totals(bad_jcnd)
+            expect("jcnd taken > executed fails", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("jcnd taken > executed fails", "taken > executed" in str(err), str(err))
+
+        # Non-monotonic Bc totals (decreasing across n, 2n, 3n) must fail.
+        nonmono_bc = {
+            100: {"Ir": 10000, "Bc": 500, "Bcm": 10, "Bi": 0, "Bim": 0, "Bct": 100, "Jmp": 50},
+            200: {"Ir": 20000, "Bc": 400, "Bcm": 20, "Bi": 0, "Bim": 0, "Bct": 200, "Jmp": 100},
+            300: {"Ir": 30000, "Bc": 300, "Bcm": 30, "Bi": 0, "Bim": 0, "Bct": 300, "Jmp": 150},
+        }
+        try:
+            compute_per_iter("head", row, 100, nonmono_bc)
+            expect("non-monotonic Bc fails", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("non-monotonic Bc fails", "non-monotonic Bc" in str(err), str(err))
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

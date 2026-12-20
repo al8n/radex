@@ -27,8 +27,8 @@ if [ "$#" -ne 2 ]; then
 fi
 
 base_rev="$1"
-work="$2"
-head_tree="$PWD"
+work="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$2")"
+head_tree="$(pwd -P)"
 base_tree="$work/base"
 criterion_home="$work/criterion"
 rounds="${AB_ROUNDS:-2}"
@@ -38,6 +38,15 @@ extra_target_flags="${AB_TARGET_RUSTFLAGS--C llvm-args=-align-all-functions=6}"
 if ! [[ "$rounds" =~ ^[1-9][0-9]*$ ]]; then
   echo "::error::AB_ROUNDS must be a positive integer (got: '$rounds')" >&2
   exit 2
+fi
+
+if [ -e "$base_tree" ]; then
+  echo "::error::base worktree path '$base_tree' already exists; pass a fresh work-dir" >&2
+  exit 1
+fi
+if [ -d "$criterion_home" ] && [ -n "$(ls -A "$criterion_home" 2>/dev/null || true)" ]; then
+  echo "::error::criterion home '$criterion_home' is non-empty; pass a fresh work-dir to avoid mixing stale estimates" >&2
+  exit 1
 fi
 
 host_triple="$(rustc -vV | awk '/^host:/ && !found {print $2; found=1}')"
@@ -50,14 +59,16 @@ target_flags="${extra_target_flags:+$extra_target_flags }-C symbol-mangling-vers
 
 mkdir -p "$work" "$criterion_home"
 
+created_worktree=0
 cleanup() {
-  if [ -e "$base_tree" ]; then
+  if [ "$created_worktree" -eq 1 ] && [ -e "$base_tree" ]; then
     git -C "$head_tree" worktree remove --force "$base_tree" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
 
 git -C "$head_tree" worktree add --detach "$base_tree" "$base_rev"
+created_worktree=1
 
 # Criterion bench targets declared by package `radex`, excluding the Callgrind `icount` harness.
 benches() {
@@ -150,7 +161,7 @@ build_side() {
   done
   (
     cd "$tree"
-    env -u RUSTFLAGS "${target_rustflags_var}=${target_flags}" \
+    env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS "${target_rustflags_var}=${target_flags}" \
       CARGO_TARGET_DIR="$target_dir" \
       cargo bench -p radex --target "$host_triple" "${bench_args[@]}" --no-run --message-format=json
   ) >"$work/build-${side_name}.json"

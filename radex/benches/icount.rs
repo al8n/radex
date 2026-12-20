@@ -545,12 +545,10 @@ mod icount_impl {
 
   pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-      usage();
-    }
 
-    // `cargo test --all-targets` passes `--test` to `harness = false` bench binaries.
-    if args.iter().any(|arg| arg == "--test") {
+    // `cargo test --all-targets` runs `harness = false` bench binaries with empty args
+    // (or forwards user test flags such as `--test`). Run a 1-iteration smoke check.
+    if args.is_empty() || args.iter().any(|arg| arg == "--test") {
       for &row in ROWS {
         let checksum = run_row(row, 1).expect("known icount row");
         black_box(checksum);

@@ -19,8 +19,8 @@ mod bench_impl {
   use std::{
     hint::black_box,
     sync::{
-      Arc, Barrier,
-      atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+      Arc, Condvar, Mutex,
+      atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -343,75 +343,202 @@ mod bench_impl {
     keys
   }
 
-  /// Persistent barrier-synchronized reader pool so multi-threaded benchmarks measure concurrent
-  /// `db.read()` + lookup contention rather than OS thread spawn/join overhead.
+  struct PoolState {
+    epoch: u64,
+    iters: u64,
+    ready: usize,
+    done: usize,
+    stop: bool,
+    failed: bool,
+  }
+
+  /// Panic-safe coordinator/worker synchronization for persistent thread pools.
+  ///
+  /// Workers register readiness before each epoch, the coordinator starts `Instant::now()`
+  /// strictly before waking them, and any participant panic immediately aborts waiting/spinning
+  /// peers instead of stranding a barrier.
+  struct PoolSync {
+    threads: usize,
+    state: Mutex<PoolState>,
+    cv: Condvar,
+    readers_remaining: AtomicUsize,
+    failed_fast: AtomicBool,
+  }
+
+  impl PoolSync {
+    fn new(threads: usize) -> Self {
+      Self {
+        threads,
+        state: Mutex::new(PoolState {
+          epoch: 0,
+          iters: 0,
+          ready: 0,
+          done: 0,
+          stop: false,
+          failed: false,
+        }),
+        cv: Condvar::new(),
+        readers_remaining: AtomicUsize::new(0),
+        failed_fast: AtomicBool::new(false),
+      }
+    }
+
+    fn signal_failure(&self) {
+      self.failed_fast.store(true, Ordering::Release);
+      self.readers_remaining.store(0, Ordering::Release);
+      let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      state.failed = true;
+      state.stop = true;
+      self.cv.notify_all();
+    }
+
+    fn stop_and_wake(&self) {
+      let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      state.stop = true;
+      self.cv.notify_all();
+    }
+
+    fn begin_batch(&self, iters: u64, track_remaining: bool) -> Instant {
+      let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      while state.ready < self.threads && !state.failed && !state.stop {
+        state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+      }
+      assert!(!state.failed, "benchmark participant panicked");
+      state.ready = 0;
+      state.done = 0;
+      state.iters = iters;
+      state.epoch = state.epoch.wrapping_add(1);
+      if track_remaining {
+        self
+          .readers_remaining
+          .store(self.threads, Ordering::Release);
+      }
+      // Capture `Instant::now()` before waking workers so no measured work runs outside timing.
+      let start = Instant::now();
+      self.cv.notify_all();
+      drop(state);
+      start
+    }
+
+    fn finish_batch(&self) {
+      let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      while state.done < self.threads && !state.failed {
+        state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+      }
+      assert!(!state.failed, "benchmark participant panicked");
+    }
+  }
+
+  struct PanicSignalGuard<'a> {
+    sync: &'a PoolSync,
+    armed: bool,
+  }
+
+  impl<'a> PanicSignalGuard<'a> {
+    fn new(sync: &'a PoolSync) -> Self {
+      Self { sync, armed: true }
+    }
+
+    fn disarm(&mut self) {
+      self.armed = false;
+    }
+  }
+
+  impl Drop for PanicSignalGuard<'_> {
+    fn drop(&mut self) {
+      if self.armed {
+        self.sync.signal_failure();
+      }
+    }
+  }
+
+  fn spawn_reader_workers(
+    db: &Arc<Radex<PrimaryOnlySchema>>,
+    sync: &Arc<PoolSync>,
+    threads: usize,
+    keys: [u64; PROBE_LEN],
+    stride: usize,
+    track_remaining: bool,
+  ) -> Vec<JoinHandle<()>> {
+    let mut handles = Vec::with_capacity(threads);
+    for tid in 0..threads {
+      let db = Arc::clone(db);
+      let sync = Arc::clone(sync);
+      let offset = (tid * stride) & (PROBE_LEN - 1);
+
+      handles.push(thread::spawn(move || {
+        let mut guard = PanicSignalGuard::new(&sync);
+        let mut local_epoch = 0u64;
+        loop {
+          let iters = {
+            let mut state = sync.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.ready += 1;
+            if state.ready == sync.threads {
+              sync.cv.notify_all();
+            }
+            while state.epoch == local_epoch && !state.stop && !state.failed {
+              state = sync.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.stop || state.failed {
+              break;
+            }
+            local_epoch = state.epoch;
+            state.iters
+          };
+
+          let total_ops = iters.saturating_mul(MT_READS_PER_ITER as u64);
+          let mut acc = 0u64;
+          for step in 0..total_ops {
+            let key = keys[((step as usize).wrapping_add(offset)) & (PROBE_LEN - 1)];
+            let snap = db.read();
+            if let Some(order) = snap.orders.get(&key) {
+              acc = acc.wrapping_add(order.price);
+            }
+          }
+          black_box(acc);
+          if track_remaining {
+            sync.readers_remaining.fetch_sub(1, Ordering::AcqRel);
+          }
+
+          let mut state = sync.state.lock().unwrap_or_else(|e| e.into_inner());
+          state.done += 1;
+          if state.done == sync.threads {
+            sync.cv.notify_all();
+          }
+        }
+        guard.disarm();
+      }));
+    }
+    handles
+  }
+
+  /// Persistent reader pool so multi-threaded benchmarks measure concurrent `db.read()` + lookup
+  /// contention rather than OS thread spawn/join overhead.
   struct ReaderPool {
-    start_barrier: Arc<Barrier>,
-    end_barrier: Arc<Barrier>,
-    stop: Arc<AtomicBool>,
-    batch_iters: Arc<AtomicU64>,
+    sync: Arc<PoolSync>,
     handles: Vec<JoinHandle<()>>,
   }
 
   impl ReaderPool {
     fn new(db: Arc<Radex<PrimaryOnlySchema>>, threads: usize, keys: [u64; PROBE_LEN]) -> Self {
-      let start_barrier = Arc::new(Barrier::new(threads + 1));
-      let end_barrier = Arc::new(Barrier::new(threads + 1));
-      let stop = Arc::new(AtomicBool::new(false));
-      let batch_iters = Arc::new(AtomicU64::new(0));
-      let mut handles = Vec::with_capacity(threads);
-
-      for tid in 0..threads {
-        let db = Arc::clone(&db);
-        let start = Arc::clone(&start_barrier);
-        let end = Arc::clone(&end_barrier);
-        let stop = Arc::clone(&stop);
-        let batch_iters = Arc::clone(&batch_iters);
-        let offset = (tid * 37) & (PROBE_LEN - 1);
-
-        handles.push(thread::spawn(move || {
-          loop {
-            start.wait();
-            if stop.load(Ordering::Acquire) {
-              break;
-            }
-            let total_ops = batch_iters.load(Ordering::Acquire) as usize * MT_READS_PER_ITER;
-            let mut acc = 0u64;
-            for step in 0..total_ops {
-              let key = keys[(step + offset) & (PROBE_LEN - 1)];
-              let snap = db.read();
-              if let Some(order) = snap.orders.get(&key) {
-                acc = acc.wrapping_add(order.price);
-              }
-            }
-            black_box(acc);
-            end.wait();
-          }
-        }));
-      }
-
-      Self {
-        start_barrier,
-        end_barrier,
-        stop,
-        batch_iters,
-        handles,
-      }
+      let sync = Arc::new(PoolSync::new(threads));
+      let handles = spawn_reader_workers(&db, &sync, threads, keys, 37, false);
+      Self { sync, handles }
     }
 
     fn run_batch(&self, iters: u64) -> Duration {
-      self.batch_iters.store(iters, Ordering::Release);
-      self.start_barrier.wait();
-      let start = Instant::now();
-      self.end_barrier.wait();
-      start.elapsed()
+      let mut guard = PanicSignalGuard::new(&self.sync);
+      let start = self.sync.begin_batch(iters, false);
+      self.sync.finish_batch();
+      let elapsed = start.elapsed();
+      guard.disarm();
+      elapsed
     }
   }
 
   impl Drop for ReaderPool {
     fn drop(&mut self) {
-      self.stop.store(true, Ordering::Release);
-      self.start_barrier.wait();
+      self.sync.stop_and_wake();
       for handle in self.handles.drain(..) {
         let _ = handle.join();
       }
@@ -425,12 +552,7 @@ mod bench_impl {
     writer_keys: [u64; PROBE_LEN],
     write_cursor: usize,
     write_seq: u64,
-    reader_count: usize,
-    start_barrier: Arc<Barrier>,
-    end_barrier: Arc<Barrier>,
-    stop: Arc<AtomicBool>,
-    batch_iters: Arc<AtomicU64>,
-    readers_remaining: Arc<AtomicUsize>,
+    sync: Arc<PoolSync>,
     handles: Vec<JoinHandle<()>>,
   }
 
@@ -441,68 +563,25 @@ mod bench_impl {
       reader_keys: [u64; PROBE_LEN],
       writer_keys: [u64; PROBE_LEN],
     ) -> Self {
-      let start_barrier = Arc::new(Barrier::new(readers + 1));
-      let end_barrier = Arc::new(Barrier::new(readers + 1));
-      let stop = Arc::new(AtomicBool::new(false));
-      let batch_iters = Arc::new(AtomicU64::new(0));
-      let readers_remaining = Arc::new(AtomicUsize::new(0));
-      let mut handles = Vec::with_capacity(readers);
-
-      for tid in 0..readers {
-        let db = Arc::clone(&db);
-        let start = Arc::clone(&start_barrier);
-        let end = Arc::clone(&end_barrier);
-        let stop = Arc::clone(&stop);
-        let batch_iters = Arc::clone(&batch_iters);
-        let readers_remaining = Arc::clone(&readers_remaining);
-        let offset = (tid * 53) & (PROBE_LEN - 1);
-
-        handles.push(thread::spawn(move || {
-          loop {
-            start.wait();
-            if stop.load(Ordering::Acquire) {
-              break;
-            }
-            let total_ops = batch_iters.load(Ordering::Acquire) as usize * MT_READS_PER_ITER;
-            let mut acc = 0u64;
-            for step in 0..total_ops {
-              let key = reader_keys[(step + offset) & (PROBE_LEN - 1)];
-              let snap = db.read();
-              if let Some(order) = snap.orders.get(&key) {
-                acc = acc.wrapping_add(order.price);
-              }
-            }
-            black_box(acc);
-            readers_remaining.fetch_sub(1, Ordering::AcqRel);
-            end.wait();
-          }
-        }));
-      }
-
+      let sync = Arc::new(PoolSync::new(readers));
+      let handles = spawn_reader_workers(&db, &sync, readers, reader_keys, 53, true);
       Self {
         db,
         writer_keys,
         write_cursor: 0,
         write_seq: 0,
-        reader_count: readers,
-        start_barrier,
-        end_barrier,
-        stop,
-        batch_iters,
-        readers_remaining,
+        sync,
         handles,
       }
     }
 
     fn run_batch(&mut self, iters: u64) -> Duration {
-      self.batch_iters.store(iters, Ordering::Release);
-      self
-        .readers_remaining
-        .store(self.reader_count, Ordering::Release);
-      self.start_barrier.wait();
-      let start = Instant::now();
+      let mut guard = PanicSignalGuard::new(&self.sync);
+      let start = self.sync.begin_batch(iters, true);
       let mut did_write = false;
-      while !did_write || self.readers_remaining.load(Ordering::Acquire) > 0 {
+      while (!did_write || self.sync.readers_remaining.load(Ordering::Acquire) > 0)
+        && !self.sync.failed_fast.load(Ordering::Acquire)
+      {
         let mut tx = self.db.write();
         let id = self.writer_keys[self.write_cursor & (PROBE_LEN - 1)];
         self.write_cursor = self.write_cursor.wrapping_add(1);
@@ -517,15 +596,16 @@ mod bench_impl {
         black_box(tx.commit());
         did_write = true;
       }
-      self.end_barrier.wait();
-      start.elapsed()
+      self.sync.finish_batch();
+      let elapsed = start.elapsed();
+      guard.disarm();
+      elapsed
     }
   }
 
   impl Drop for MixedRwPool {
     fn drop(&mut self) {
-      self.stop.store(true, Ordering::Release);
-      self.start_barrier.wait();
+      self.sync.stop_and_wake();
       for handle in self.handles.drain(..) {
         let _ = handle.join();
       }
