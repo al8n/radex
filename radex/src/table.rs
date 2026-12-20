@@ -1022,8 +1022,16 @@ mod planner_tests {
 
     // 2. Non-coalescable alternating keys sharing the same long prefix store the prefix once via
     //    front-coding rather than once per selected key.
+    let kept_rows: Vec<Vec<u8>> = (0..SELECTED_COUNT)
+      .filter(|i| i % 2 == 1)
+      .map(|i| {
+        let mut row = Vec::with_capacity(PREFIX_LEN + 4);
+        row.extend_from_slice(&prefix);
+        row.extend_from_slice(&i.to_be_bytes());
+        row
+      })
+      .collect();
     let mut alt_planner = RemovalPlanner::<Vec<u8>, u8>::new();
-    let mut kept_row = Vec::with_capacity(PREFIX_LEN + 4);
     for i in 0..SELECTED_COUNT {
       if i % 2 == 0 {
         key_buf.clear();
@@ -1031,10 +1039,7 @@ mod planner_tests {
         key_buf.extend_from_slice(&i.to_be_bytes());
         alt_planner.on_selected::<BytesPk>(&key_buf);
       } else {
-        kept_row.clear();
-        kept_row.extend_from_slice(&prefix);
-        kept_row.extend_from_slice(&i.to_be_bytes());
-        alt_planner.on_kept::<BytesPk>(&kept_row);
+        alt_planner.on_kept::<BytesPk>(&kept_rows[(i / 2) as usize]);
       }
     }
     let alt_peak_data = alt_planner.peak_data_len;
