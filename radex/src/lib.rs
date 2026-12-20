@@ -44,7 +44,7 @@ pub use iradix::{self, RadixKey};
 #[cfg(feature = "future")]
 #[cfg_attr(docsrs, doc(cfg(feature = "future")))]
 pub use iradix::{RuntimeLite, sync::ChangedTimeout};
-pub use iter::{BucketedIter, RowIter};
+pub use iter::{BucketedIter, ExactBucketIter, RowIter};
 pub use key::{OwnedKey, QueryKey};
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
@@ -103,6 +103,19 @@ pub(crate) fn run_deferred_lifo<F>(
     catch_first_panic(&mut first_panic, || invoke(f));
   }
   first_panic
+}
+
+/// Drops uninvoked deferred callbacks in LIFO order inside `catch_first_panic` so a panicking
+/// capture destructor cannot abort pre-publication unwind or prevent remaining captures from
+/// dropping.
+#[cfg(feature = "std")]
+pub(crate) fn drop_deferred_lifo<F>(
+  mut deferred: std::vec::Vec<F>,
+  first_panic: &mut Option<PanicPayload>,
+) {
+  while let Some(f) = deferred.pop() {
+    catch_first_panic(first_panic, || drop(f));
+  }
 }
 
 /// Drop guard that drains post-commit deferred callbacks in LIFO order on `no_std + alloc`,

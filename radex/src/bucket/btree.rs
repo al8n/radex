@@ -517,6 +517,20 @@ macro_rules! define_btree {
       back_init: bool,
     }
 
+    impl<Row> Clone for TreeIter<'_, Row> {
+      #[inline]
+      fn clone(&self) -> Self {
+        Self {
+          root: self.root,
+          remaining: self.remaining,
+          front: self.front.clone(),
+          front_init: self.front_init,
+          back: self.back.clone(),
+          back_init: self.back_init,
+        }
+      }
+    }
+
     impl<'a, Row> TreeIter<'a, Row> {
       fn push_left_edge(
         stack: &mut Vec<(&'a BTreeNode<Row>, usize)>,

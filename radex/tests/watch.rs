@@ -421,8 +421,8 @@ fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
   assert!(watch_fired(w_code));
 
   // Overlapping unsync writers: w1 inserts a row and commits, a reader arms a watch on the new
-  // snapshot, then untouched w2 commits its stale empty snapshot. Notification must compare
-  // against the actually displaced snapshot (`prev`) so the watch fires.
+  // snapshot, then stale w2 attempts to commit. Under optimistic generation checking, w2 panics
+  // before modifying state, keeping snap1 and its watch slot intact until a fresh writer commits.
   let db2 = unsync::Radex::<MixedSchema>::default();
   let mut w1 = db2.write();
   let w2 = db2.write();
@@ -430,36 +430,83 @@ fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
   w1.commit();
 
   let snap1 = db2.snapshot();
-  let w_displaced = snap1.entries.indexes().watch("c-1");
+  let w_live = snap1.entries.indexes().watch("c-1");
   assert!(!watch_fired(snap1.entries.indexes().watch("c-1")));
 
-  w2.commit();
-  assert!(
-    watch_fired(w_displaced),
-    "overlapping unsync commit must notify watches armed on the displaced snapshot"
-  );
+  let stale = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    w2.commit();
+  }));
+  assert!(stale.is_err(), "stale overlapping unsync commit must panic");
+  assert_eq!(db2.snapshot().entries.len(), 1);
+  assert!(!watch_fired(snap1.entries.indexes().watch("c-1")));
 
-  // Reverse direction: w1 clears the entry, reader watches the empty snapshot, stale w2 restores.
-  let db3 = unsync::Radex::<MixedSchema>::default();
+  // A fresh transaction mutating "e-1" fires the watch armed on snap1.
   {
-    let mut tx = db3.write();
-    tx.entries.insert(entry("e-1", "c-1", "g1", &[])).unwrap();
+    let mut w3 = db2.write();
+    assert!(w3.entries.remove("e-1").is_some());
+    w3.commit();
+  }
+  assert!(watch_fired(w_live));
+}
+
+#[test]
+fn overlapping_unsync_two_clear_empty_table_watch_does_not_strand() {
+  // Exact two-clear regression test (runs under both `std`+`watch` and `alloc`+`watch`):
+  // open two writers on a non-empty watch-capable table, clear in both, commit A, arm watches on
+  // A's empty snapshot, reject stale commit B before modifying state, then verify a fresh insert
+  // fires A's empty-table watches.
+  let db = unsync::Radex::<WatchSchema>::default();
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("e-1", "c-1", "g1", &["t1"]))
+      .unwrap();
     tx.commit();
   }
-  let mut w1 = db3.write();
-  let w2 = db3.write();
-  assert!(w1.entries.remove("e-1").is_some());
-  w1.commit();
 
-  let empty_snap = db3.snapshot();
-  let w_empty = empty_snap.entries.indexes().watch("c-1");
-  assert!(!watch_fired(empty_snap.entries.indexes().watch("c-1")));
+  let mut w_a = db.write();
+  let mut w_b = db.write();
+  let mut w_abort = db.write();
+  assert_eq!(w_a.entries.clear(), 1);
+  assert_eq!(w_b.entries.clear(), 1);
+  assert_eq!(w_abort.entries.clear(), 1);
 
-  w2.commit();
-  assert!(
-    watch_fired(w_empty),
-    "overlapping unsync commit restoring data must notify watches armed on the displaced empty snapshot"
-  );
+  w_a.commit();
+
+  // Aborting an overlapping writer remains valid and leaves state/watches untouched.
+  w_abort.abort();
+
+  let empty_snap = db.snapshot();
+  assert!(empty_snap.entries.is_empty());
+  let w_tbl_key = empty_snap.entries.watch("e-2");
+  let w_tbl_all = empty_snap.entries.watch_all();
+  let w_uniq = empty_snap.entries.indexes().0.watch("c-2");
+  let w_sec = empty_snap.entries.indexes().1.watch_all();
+  let w_multi = empty_snap.entries.indexes().2.watch_all();
+  assert!(!watch_fired(empty_snap.entries.watch_all()));
+
+  // Stale writer B must be rejected before publishing a distinct empty watch slot.
+  let stale = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    w_b.commit();
+  }));
+  assert!(stale.is_err(), "stale second clear commit must be rejected");
+  assert!(db.snapshot().entries.is_empty());
+  assert!(!watch_fired(empty_snap.entries.watch_all()));
+
+  // Next insertion on a fresh transaction must fire every watch armed on A's empty snapshot.
+  {
+    let mut w_c = db.write();
+    w_c
+      .entries
+      .insert(entry("e-2", "c-2", "g2", &["t2"]))
+      .unwrap();
+    w_c.commit();
+  }
+  assert!(watch_fired(w_tbl_key));
+  assert!(watch_fired(w_tbl_all));
+  assert!(watch_fired(w_uniq));
+  assert!(watch_fired(w_sec));
+  assert!(watch_fired(w_multi));
 }
 
 #[test]

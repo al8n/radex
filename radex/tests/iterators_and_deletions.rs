@@ -656,7 +656,7 @@ fn query_key_borrowed_types_across_query_and_delete_methods() {
 
 #[test]
 fn query_iterators_do_not_capture_local_query_lifetimes() {
-  use radex::{BucketedIter, RowIter, TableTxn};
+  use radex::{BucketedIter, ExactBucketIter, RowIter, TableTxn};
 
   // Each helper constructs a local `String` + `Cow<'local, str>` query wrapper and returns the
   // cursor tied ONLY to `&'a`, verifying zero capture of `Q`'s embedded lifetime.
@@ -717,7 +717,7 @@ fn query_iterators_do_not_capture_local_query_lifetimes() {
   fn secondary_exact<'a>(
     idx: &'a SecondaryIndex<ItemRow, ByGroup>,
     raw: &str,
-  ) -> BucketedIter<'a, char, ItemRow> {
+  ) -> ExactBucketIter<'a, ItemRow> {
     let local = raw.to_ascii_lowercase();
     let q = Cow::Borrowed(local.as_str());
     idx.iter_exact(&q)
@@ -750,7 +750,7 @@ fn query_iterators_do_not_capture_local_query_lifetimes() {
   fn unsync_secondary_exact<'a>(
     idx: &'a unsync::SecondaryIndex<ItemRow, ByGroup>,
     raw: &str,
-  ) -> unsync::BucketedIter<'a, char, ItemRow> {
+  ) -> unsync::ExactBucketIter<'a, ItemRow> {
     let local = raw.to_ascii_lowercase();
     let q = Cow::Borrowed(local.as_str());
     idx.iter_exact(&q)
@@ -809,7 +809,7 @@ fn query_iterators_do_not_capture_local_query_lifetimes() {
     fn secondary_exact_watch<'a>(
       idx: &'a SecondaryIndex<ItemRow, ByGroup>,
       raw: &str,
-    ) -> Watched<BucketedIter<'a, char, ItemRow>> {
+    ) -> Watched<ExactBucketIter<'a, ItemRow>> {
       let local = raw.to_ascii_lowercase();
       let q = Cow::Borrowed(local.as_str());
       idx.iter_exact_watch(&q)
@@ -839,88 +839,344 @@ fn index_free_bulk_delete_does_not_clone_removed_rows() {
   use alloc::rc::Rc;
   use core::cell::Cell;
 
-  struct NoCloneOnDeleteRow {
+  struct TrackedCloneRow {
     id: &'static str,
-    forbid_clone: Rc<Cell<bool>>,
+    clones: Rc<Cell<usize>>,
+    total_clones: Rc<Cell<usize>>,
   }
 
-  impl Clone for NoCloneOnDeleteRow {
+  impl Clone for TrackedCloneRow {
     fn clone(&self) -> Self {
-      assert!(
-        !self.forbid_clone.get(),
-        "index-free bulk delete must not clone removed rows"
-      );
+      self.clones.set(self.clones.get() + 1);
+      self.total_clones.set(self.total_clones.get() + 1);
       Self {
         id: self.id,
-        forbid_clone: Rc::clone(&self.forbid_clone),
+        clones: Rc::clone(&self.clones),
+        total_clones: Rc::clone(&self.total_clones),
       }
     }
   }
-  impl CheapClone for NoCloneOnDeleteRow {}
+  impl CheapClone for TrackedCloneRow {}
 
-  struct NoClonePk;
-  impl PrimaryKey<NoCloneOnDeleteRow> for NoClonePk {
+  struct TrackedPk;
+  impl PrimaryKey<TrackedCloneRow> for TrackedPk {
     type Key = str;
     type Ref<'a> = &'a str;
-    fn extract(row: &NoCloneOnDeleteRow) -> Self::Ref<'_> {
+    fn extract(row: &TrackedCloneRow) -> Self::Ref<'_> {
       row.id
     }
   }
 
-  let forbid = Rc::new(Cell::new(false));
-  let make = |id: &'static str| NoCloneOnDeleteRow {
-    id,
-    forbid_clone: Rc::clone(&forbid),
+  let total = Rc::new(Cell::new(0));
+  let make = |id: &'static str| -> (TrackedCloneRow, Rc<Cell<usize>>) {
+    let c = Rc::new(Cell::new(0));
+    (
+      TrackedCloneRow {
+        id,
+        clones: Rc::clone(&c),
+        total_clones: Rc::clone(&total),
+      },
+      c,
+    )
   };
 
-  // Sync index-free Table (`Idx = ()`): clear and remove_prefix must not clone removed rows,
-  // even while a live snapshot shares the trie.
-  let table = Table::<NoCloneOnDeleteRow, NoClonePk>::new();
+  // --- Sync index-free Table (`Idx = ()`) with live shared snapshots ---
+
+  // 1. Single-row shared leaf: `remove_where(|_| true)` must clone 0 times.
+  let table_one = Table::<TrackedCloneRow, TrackedPk>::new();
+  let mut tx = table_one.txn();
+  let (only_row, only_clones) = make("only");
+  tx.insert(only_row).unwrap();
+  let snap_one = tx.commit();
+  total.set(0);
+  only_clones.set(0);
+  let mut tx = snap_one.txn();
+  assert_eq!(tx.remove_where(|_| true), 1);
+  assert!(tx.commit().is_empty());
+  assert_eq!(snap_one.len(), 1);
+  assert_eq!(only_clones.get(), 0);
+  assert_eq!(total.get(), 0);
+
+  // 2. Multi-row table with disjoint leaves & wholly-selected multi-level subtrees.
+  let table = Table::<TrackedCloneRow, TrackedPk>::new();
   let mut tx = table.txn();
-  for id in ["aa-1", "aa-2", "aa-3", "bb-1", "bb-2"] {
-    tx.insert(make(id)).unwrap();
+  let (r_a, _) = make("a");
+  let (r_a1, c_a1) = make("a1");
+  let (r_a11, c_a11) = make("a11");
+  let (r_a2, _) = make("a2");
+  let (r_b, _) = make("b");
+  for r in [r_a, r_a1, r_a11, r_a2, r_b] {
+    tx.insert(r).unwrap();
   }
   let snap = tx.commit();
 
-  forbid.set(true);
+  // clear() -> 0 clones.
+  total.set(0);
   let mut tx_clear = snap.txn();
   assert_eq!(tx_clear.clear(), 5);
-  let empty = tx_clear.commit();
-  assert!(empty.is_empty());
+  assert!(tx_clear.commit().is_empty());
   assert_eq!(snap.len(), 5);
+  assert_eq!(total.get(), 0);
 
+  // remove_prefix("a") -> 0 clones.
+  total.set(0);
   let mut tx_prefix = snap.txn();
-  assert_eq!(tx_prefix.remove_prefix("aa-"), 3);
-  let after_prefix = tx_prefix.commit();
-  assert_eq!(after_prefix.len(), 2);
+  assert_eq!(tx_prefix.remove_prefix("a"), 4);
+  assert_eq!(tx_prefix.commit().len(), 1);
+  assert_eq!(total.get(), 0);
 
-  // On a uniquely owned working copy, index-free `remove_where` also performs zero row clones.
-  forbid.set(false);
-  let mut tx_unique = Table::<NoCloneOnDeleteRow, NoClonePk>::new().txn();
-  for id in ["aa-1", "bb-1", "bb-2"] {
-    tx_unique.insert(make(id)).unwrap();
+  // remove_where matching all rows -> uses primary.clear(), 0 clones.
+  total.set(0);
+  let mut tx_all = snap.txn();
+  assert_eq!(tx_all.remove_where(|_| true), 5);
+  assert!(tx_all.commit().is_empty());
+  assert_eq!(total.get(), 0);
+
+  // remove_where matching a single shared leaf ("b") -> uses delete_prefix, 0 clones.
+  total.set(0);
+  let mut tx_leaf = snap.txn();
+  assert_eq!(tx_leaf.remove_where(|r| r.id == "b"), 1);
+  let after_leaf = tx_leaf.commit();
+  assert_eq!(after_leaf.len(), 4);
+  assert!(after_leaf.get("b").is_none());
+  assert_eq!(total.get(), 0);
+
+  // remove_where matching wholly-selected multi-level subtree ("a", "a1", "a11", "a2") ->
+  // coalesces to delete_prefix("a"), 0 clones across the entire subtree!
+  total.set(0);
+  let mut tx_subtree = snap.txn();
+  assert_eq!(tx_subtree.remove_where(|r| r.id.starts_with('a')), 4);
+  let after_subtree = tx_subtree.commit();
+  assert_eq!(
+    after_subtree.iter().map(|r| r.id).collect::<Vec<_>>(),
+    alloc::vec!["b"]
+  );
+  assert_eq!(total.get(), 0);
+
+  // remove_where on kept ancestor ("a") + wholly-selected child subtree ("a1", "a11") ->
+  // 0 clones of removed rows "a1" and "a11"!
+  c_a1.set(0);
+  c_a11.set(0);
+  let mut tx_child = snap.txn();
+  assert_eq!(tx_child.remove_where(|r| r.id.starts_with("a1")), 2);
+  let after_child = tx_child.commit();
+  assert_eq!(
+    after_child.iter().map(|r| r.id).collect::<Vec<_>>(),
+    alloc::vec!["a", "a2", "b"]
+  );
+  assert_eq!(c_a1.get(), 0);
+  assert_eq!(c_a11.get(), 0);
+
+  // remove_where on mixed subtree (selecting "a", "a1", "a11", keeping "a2" and "b") plus
+  // empty key "": verifies exact surviving keys and 0 clones of leaf/wholly-selected rows.
+  let table_mix = Table::<TrackedCloneRow, TrackedPk>::new();
+  let mut tx = table_mix.txn();
+  let (m_empty, _) = make("");
+  let (m_a, _) = make("a");
+  let (m_a1, cm_a1) = make("a1");
+  let (m_a11, cm_a11) = make("a11");
+  let (m_a2, cm_a2) = make("a2");
+  let (m_b, cm_b) = make("b");
+  for r in [m_empty, m_a, m_a1, m_a11, m_a2, m_b] {
+    tx.insert(r).unwrap();
   }
-  forbid.set(true);
-  assert_eq!(tx_unique.remove_where(|r| r.id.starts_with("bb-")), 2);
-  let after_where = tx_unique.commit();
-  assert_eq!(after_where.len(), 1);
+  let snap_mix = tx.commit();
+  cm_a1.set(0);
+  cm_a11.set(0);
+  cm_a2.set(0);
+  cm_b.set(0);
+  let mut tx_mix = snap_mix.txn();
+  assert_eq!(
+    tx_mix.remove_where(|r| matches!(r.id, "" | "a" | "a1" | "a11" | "b")),
+    5
+  );
+  let after_mix = tx_mix.commit();
+  assert_eq!(
+    after_mix.iter().map(|r| r.id).collect::<Vec<_>>(),
+    alloc::vec!["a2"]
+  );
+  assert_eq!(snap_mix.len(), 6);
+  assert_eq!(cm_a1.get(), 0);
+  assert_eq!(cm_a11.get(), 0);
+  assert_eq!(cm_a2.get(), 0);
+  assert_eq!(cm_b.get(), 0);
 
-  // Unsync index-free Table (`Idx = ()`): same zero-clone guarantee.
-  forbid.set(false);
-  let utable = unsync::Table::<NoCloneOnDeleteRow, NoClonePk>::new();
+  // --- Unsync index-free Table (`Idx = ()`) with live shared snapshot ---
+  let utable = unsync::Table::<TrackedCloneRow, TrackedPk>::new();
   let mut utx = utable.txn();
-  for id in ["aa-1", "aa-2", "bb-1"] {
-    utx.insert(make(id)).unwrap();
+  let (ua, _) = make("a");
+  let (ua1, _) = make("a1");
+  let (ua11, _) = make("a11");
+  let (ub, _) = make("b");
+  for r in [ua, ua1, ua11, ub] {
+    utx.insert(r).unwrap();
   }
   let usnap = utx.commit();
 
-  forbid.set(true);
+  total.set(0);
   let mut utx_clear = usnap.txn();
-  assert_eq!(utx_clear.clear(), 3);
+  assert_eq!(utx_clear.clear(), 4);
   assert!(utx_clear.commit().is_empty());
-  assert_eq!(usnap.len(), 3);
+  assert_eq!(usnap.len(), 4);
+  assert_eq!(total.get(), 0);
 
-  let mut utx_prefix = usnap.txn();
-  assert_eq!(utx_prefix.remove_prefix("aa-"), 2);
-  assert_eq!(utx_prefix.commit().len(), 1);
+  total.set(0);
+  let mut utx_all = usnap.txn();
+  assert_eq!(utx_all.remove_where(|_| true), 4);
+  assert!(utx_all.commit().is_empty());
+  assert_eq!(total.get(), 0);
+
+  total.set(0);
+  let mut utx_sub = usnap.txn();
+  assert_eq!(utx_sub.remove_where(|r| r.id.starts_with('a')), 3);
+  let uafter = utx_sub.commit();
+  assert_eq!(
+    uafter.iter().map(|r| r.id).collect::<Vec<_>>(),
+    alloc::vec!["b"]
+  );
+  assert_eq!(total.get(), 0);
+
+  // Unsync mixed subtree: select "a" and "a11", keep "a1" and "b".
+  let mut utx_mix = usnap.txn();
+  assert_eq!(utx_mix.remove_where(|r| matches!(r.id, "a" | "a11")), 2);
+  let uafter_mix = utx_mix.commit();
+  assert_eq!(
+    uafter_mix.iter().map(|r| r.id).collect::<Vec<_>>(),
+    alloc::vec!["a1", "b"]
+  );
+  assert_eq!(usnap.len(), 4);
+}
+
+#[test]
+fn exact_bucket_iter_send_sync_independent_of_key_and_traits() {
+  use alloc::{format, rc::Rc};
+  use radex::{Bucket, ExactBucketIter};
+
+  fn assert_send_sync<T: Send + Sync>(_val: T) {}
+
+  // Compile-time Send + Sync probe with non-Send, non-Sync index key `[Rc<str>]` and Send + Sync
+  // row `u64`.
+  struct U64Pk;
+  impl PrimaryKey<u64> for U64Pk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &u64) -> Self::Ref<'_> {
+      row
+    }
+  }
+
+  struct NonSendSecKey;
+  impl KeyExtractor<u64> for NonSendSecKey {
+    const NAME: &'static str = "non_send.sec";
+    type Key = [Rc<str>];
+    type Ref<'a> = Vec<Rc<str>>;
+    fn extract(_row: &u64) -> Option<Self::Ref<'_>> {
+      Some(alloc::vec![Rc::from("group")])
+    }
+  }
+
+  struct NonSendMultiKey;
+  impl MultiKeyExtractor<u64> for NonSendMultiKey {
+    const NAME: &'static str = "non_send.multi";
+    type Key = [Rc<str>];
+    type Ref<'a> = Vec<Rc<str>>;
+    type Iter<'a> = core::iter::Once<Vec<Rc<str>>>;
+    fn extract(_row: &u64) -> Self::Iter<'_> {
+      core::iter::once(alloc::vec![Rc::from("tag")])
+    }
+  }
+
+  type NonSendIndexes = (
+    SecondaryIndex<u64, NonSendSecKey>,
+    MultiIndex<u64, NonSendMultiKey>,
+  );
+
+  let tbl = Table::<u64, U64Pk, NonSendIndexes>::new();
+  let mut tx = tbl.txn();
+  for id in 1..=70u64 {
+    tx.insert(id).unwrap();
+  }
+  let snap = tx.commit();
+
+  let sec_key: [Rc<str>; 1] = [Rc::from("group")];
+  let multi_key: [Rc<str>; 1] = [Rc::from("tag")];
+  let missing_key: [Rc<str>; 1] = [Rc::from("missing")];
+
+  assert_send_sync(snap.indexes().0.iter_exact(sec_key.as_slice()));
+  assert_send_sync(snap.indexes().0.iter_exact_rev(sec_key.as_slice()));
+  assert_send_sync(snap.indexes().1.iter_exact(multi_key.as_slice()));
+  assert_send_sync(snap.indexes().1.iter_exact_rev(multi_key.as_slice()));
+  #[cfg(feature = "watch")]
+  {
+    assert_send_sync(snap.indexes().0.iter_exact_watch(sec_key.as_slice()));
+    assert_send_sync(snap.indexes().1.iter_exact_watch(multi_key.as_slice()));
+  }
+
+  // Runtime ExactSizeIterator, DoubleEndedIterator, FusedIterator, Clone, Debug on Tree bucket
+  // (70 rows > SMALL_PROMOTE_THRESHOLD) and empty lookup.
+  let mut empty_iter: ExactBucketIter<'_, u64> =
+    snap.indexes().0.iter_exact(missing_key.as_slice());
+  assert_eq!(empty_iter.len(), 0);
+  assert_eq!(empty_iter.size_hint(), (0, Some(0)));
+  assert_eq!(format!("{empty_iter:?}"), "[]");
+  assert!(empty_iter.next().is_none());
+  assert!(empty_iter.next_back().is_none());
+  assert!(empty_iter.next().is_none());
+
+  let mut fwd = snap.indexes().0.iter_exact(sec_key.as_slice());
+  assert_eq!(fwd.len(), 70);
+  assert_eq!(fwd.next().copied(), Some(1));
+  assert_eq!(fwd.next_back().copied(), Some(70));
+  assert_eq!(fwd.len(), 68);
+  let cloned_fwd = fwd.clone();
+  assert_eq!(cloned_fwd.len(), 68);
+  assert_eq!(
+    cloned_fwd.copied().collect::<Vec<_>>(),
+    (2..=69).collect::<Vec<_>>()
+  );
+  assert_eq!(fwd.next().copied(), Some(2));
+  assert_eq!(fwd.next_back().copied(), Some(69));
+  assert_eq!(fwd.len(), 66);
+
+  let mut rev = snap.indexes().0.iter_exact_rev(sec_key.as_slice());
+  assert_eq!(rev.len(), 70);
+  assert_eq!(rev.next().copied(), Some(70));
+  assert_eq!(rev.next_back().copied(), Some(1));
+  assert_eq!(rev.len(), 68);
+  let cloned_rev = rev.clone();
+  assert_eq!(
+    cloned_rev.copied().collect::<Vec<_>>(),
+    (2..=69).rev().collect::<Vec<_>>()
+  );
+
+  // Small & Single buckets + Debug output + unsync ExactBucketIter.
+  let small_tbl = unsync::Table::<u64, U64Pk, unsync::SecondaryIndex<u64, NonSendSecKey>>::new();
+  let mut utx = small_tbl.txn();
+  for id in [10u64, 20, 30] {
+    utx.insert(id).unwrap();
+  }
+  let usnap = utx.commit();
+  let mut ufwd: unsync::ExactBucketIter<'_, u64> = usnap.indexes().iter_exact(sec_key.as_slice());
+  assert_eq!(format!("{ufwd:?}"), "[10, 20, 30]");
+  assert_eq!(ufwd.len(), 3);
+  let urev = usnap.indexes().iter_exact_rev(sec_key.as_slice());
+  assert_eq!(format!("{urev:?}"), "[30, 20, 10]");
+  assert_eq!(ufwd.next().copied(), Some(10));
+  assert_eq!(ufwd.next_back().copied(), Some(30));
+  assert_eq!(ufwd.clone().copied().collect::<Vec<_>>(), alloc::vec![20]);
+  assert_eq!(ufwd.next().copied(), Some(20));
+  assert!(ufwd.next().is_none());
+  assert!(ufwd.next().is_none());
+
+  // BucketIter Clone does not require Row: Clone.
+  #[derive(Debug, PartialEq, Eq)]
+  struct NoCloneRow(u32);
+  let b = Bucket::single(NoCloneRow(42));
+  let b_iter = b.iter();
+  let b_iter_clone = b_iter.clone();
+  assert_eq!(format!("{b_iter:?}"), "[NoCloneRow(42)]");
+  assert_eq!(
+    b_iter_clone.collect::<Vec<_>>(),
+    alloc::vec![&NoCloneRow(42)]
+  );
 }

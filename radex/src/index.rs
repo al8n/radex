@@ -11,7 +11,9 @@ use iradix::{
 
 #[cfg(feature = "watch")]
 use crate::Watched;
-use crate::{Bucket, BucketedIter, Error, QueryKey, RowIter, key::cmp_owned_to_key};
+use crate::{
+  Bucket, BucketedIter, Error, ExactBucketIter, QueryKey, RowIter, key::cmp_owned_to_key,
+};
 
 /// Key-count threshold below which [`MultiIndex`] update diffing uses a linear scan over the
 /// collected key buffer; above this threshold, keys are sorted and deduplicated for
@@ -232,7 +234,7 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   const SUPPORTS_CLEAN_VALIDATION: bool = false;
 
   /// Whether row removal requires per-row primary-key extraction and
-  /// [`remove_owned`](Self::remove_owned) maintenance on this index set.
+  /// [`remove`](Self::remove) maintenance on this index set.
   ///
   /// Defaults to `true` so custom implementations always observe every removed row. Built-in `()`
   /// sets this to `false`, and tuples and `#[derive(TableIndex)]` propagate `false` when no
@@ -248,135 +250,85 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   /// Phase 1 (read-only) on an immutable index snapshot: validates inserting a brand-new row
   /// without opening a write transaction.
   ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before secondary key extractors run.
+  ///
   /// Called by [`TableTxn::insert`](crate::TableTxn::insert) only when
   /// [`SUPPORTS_CLEAN_VALIDATION`](Self::SUPPORTS_CLEAN_VALIDATION) is `true`.
   #[inline]
-  fn validate_insert_clean(&self, pk: &Pk::Key, row: &Row) -> Result<(), Error> {
-    let txn = self.begin();
-    Self::validate_insert(&txn, pk, row)
-  }
-
-  /// Phase 1 (read-only) on an immutable index snapshot using an already-materialized owned
-  /// primary-key component path, allowing callers to release `PrimaryKey::extract` guards before
-  /// secondary key extractors run.
-  #[inline]
-  fn validate_insert_clean_owned(
+  fn validate_insert_clean(
     &self,
-    _pk: &[<Pk::Key as RadixKey>::Owned],
+    pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
   ) -> Result<(), Error> {
-    let pk = Pk::extract(row);
-    self.validate_insert_clean(&*pk, row)
+    let txn = self.begin();
+    Self::validate_insert(&txn, pk, row)
   }
 
   /// Phase 1 (read-only) on an immutable index snapshot: validates updating `old` to `new`
   /// without opening a write transaction.
   ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before secondary key extractors run.
+  ///
   /// Called by [`TableTxn::insert`](crate::TableTxn::insert) only when
   /// [`SUPPORTS_CLEAN_VALIDATION`](Self::SUPPORTS_CLEAN_VALIDATION) is `true`.
   #[inline]
-  fn validate_update_clean(&self, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
+  fn validate_update_clean(
+    &self,
+    pk: &[<Pk::Key as RadixKey>::Owned],
+    old: &Row,
+    new: &Row,
+  ) -> Result<(), Error> {
     let txn = self.begin();
     Self::validate_update(&txn, pk, old, new)
   }
 
-  /// Phase 1 (read-only) on an immutable index snapshot using an already-materialized owned
-  /// primary-key component path.
-  #[inline]
-  fn validate_update_clean_owned(
-    &self,
-    _pk: &[<Pk::Key as RadixKey>::Owned],
-    old: &Row,
-    new: &Row,
-  ) -> Result<(), Error> {
-    let pk = Pk::extract(new);
-    self.validate_update_clean(&*pk, old, new)
-  }
-
   /// Phase 1 (read-only): validates inserting a brand-new row without mutating any index.
-  fn validate_insert(txn: &Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error>;
-
-  /// Phase 1 (read-only) using an already-materialized owned primary-key component path, allowing
-  /// callers to release `PrimaryKey::extract` guards before secondary key extractors run.
-  #[inline]
-  fn validate_insert_owned(
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before secondary key extractors run.
+  fn validate_insert(
     txn: &Self::Txn,
-    _pk: &[<Pk::Key as RadixKey>::Owned],
+    pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
-  ) -> Result<(), Error> {
-    let pk = Pk::extract(row);
-    Self::validate_insert(txn, &*pk, row)
-  }
+  ) -> Result<(), Error>;
 
   /// Phase 1 (read-only): validates updating `old` to `new` without mutating any index.
-  fn validate_update(txn: &Self::Txn, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error>;
-
-  /// Phase 1 (read-only) using an already-materialized owned primary-key component path.
-  #[inline]
-  fn validate_update_owned(
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before secondary key extractors run.
+  fn validate_update(
     txn: &Self::Txn,
-    _pk: &[<Pk::Key as RadixKey>::Owned],
+    pk: &[<Pk::Key as RadixKey>::Owned],
     old: &Row,
     new: &Row,
-  ) -> Result<(), Error> {
-    let pk = Pk::extract(new);
-    Self::validate_update(txn, &*pk, old, new)
-  }
+  ) -> Result<(), Error>;
 
   /// Phase 2 (infallible): applies an already-validated insert across every index in this set.
-  fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before bucket comparisons run.
+  fn apply_insert(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
   where
     Row: CheapClone;
-
-  /// Phase 2 (infallible): applies an already-validated insert using an already-materialized owned
-  /// primary-key component path, allowing callers to drop `PrimaryKey::extract` guards before
-  /// bucket comparisons run.
-  #[inline]
-  fn apply_insert_owned(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
-  where
-    Row: CheapClone,
-  {
-    let pk = Pk::extract(row);
-    Self::apply_insert(txn, &*pk, row);
-  }
 
   /// Phase 2 (infallible): applies an already-validated update across every index (diffing old
   /// vs. new keys to avoid unnecessary deletions and spurious watch notifications).
-  fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before bucket comparisons run.
+  fn apply_update(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row, new: &Row)
   where
     Row: CheapClone;
-
-  /// Phase 2 (infallible): applies an already-validated update using an already-materialized owned
-  /// primary-key component path.
-  #[inline]
-  fn apply_update_owned(
-    txn: &mut Self::Txn,
-    _pk: &[<Pk::Key as RadixKey>::Owned],
-    old: &Row,
-    new: &Row,
-  ) where
-    Row: CheapClone,
-  {
-    let pk = Pk::extract(new);
-    Self::apply_update(txn, &*pk, old, new);
-  }
 
   /// Removes an existing row from every index in this set.
-  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before bucket comparisons run.
+  fn remove(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
   where
     Row: CheapClone;
-
-  /// Removes an existing row using an already-materialized owned primary-key component path,
-  /// avoiding nested `PrimaryKey::extract` borrows when bucket entries share the same row
-  /// allocation.
-  #[inline]
-  fn remove_owned(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
-  where
-    Row: CheapClone,
-  {
-    let pk = Pk::extract(old);
-    Self::remove(txn, &*pk, old);
-  }
 
   /// Finalizes staged mutations into the next immutable index set without firing watches.
   fn commit(txn: Self::Txn) -> Self;
@@ -396,12 +348,7 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   fn begin(&self) -> Self::Txn {}
 
   #[inline]
-  fn validate_insert_clean(&self, _pk: &Pk::Key, _row: &Row) -> Result<(), Error> {
-    Ok(())
-  }
-
-  #[inline]
-  fn validate_insert_clean_owned(
+  fn validate_insert_clean(
     &self,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _row: &Row,
@@ -410,12 +357,7 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   }
 
   #[inline]
-  fn validate_update_clean(&self, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error> {
-    Ok(())
-  }
-
-  #[inline]
-  fn validate_update_clean_owned(
+  fn validate_update_clean(
     &self,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _old: &Row,
@@ -425,12 +367,7 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   }
 
   #[inline]
-  fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error> {
-    Ok(())
-  }
-
-  #[inline]
-  fn validate_insert_owned(
+  fn validate_insert(
     _txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _row: &Row,
@@ -439,12 +376,7 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   }
 
   #[inline]
-  fn validate_update(_txn: &Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error> {
-    Ok(())
-  }
-
-  #[inline]
-  fn validate_update_owned(
+  fn validate_update(
     _txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _old: &Row,
@@ -454,28 +386,14 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   }
 
   #[inline]
-  fn apply_insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row)
+  fn apply_insert(_txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], _row: &Row)
   where
     Row: CheapClone,
   {
   }
 
   #[inline]
-  fn apply_insert_owned(_txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], _row: &Row)
-  where
-    Row: CheapClone,
-  {
-  }
-
-  #[inline]
-  fn apply_update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row)
-  where
-    Row: CheapClone,
-  {
-  }
-
-  #[inline]
-  fn apply_update_owned(
+  fn apply_update(
     _txn: &mut Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _old: &Row,
@@ -486,14 +404,7 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   }
 
   #[inline]
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row)
-  where
-    Row: CheapClone,
-  {
-  }
-
-  #[inline]
-  fn remove_owned(_txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], _old: &Row)
+  fn remove(_txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], _old: &Row)
   where
     Row: CheapClone,
   {
@@ -520,58 +431,40 @@ macro_rules! impl_table_index_tuple {
       }
 
       #[inline]
-      fn validate_insert_clean(&self, pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+      fn validate_insert_clean(
+        &self,
+        pk: &[<Pk::Key as RadixKey>::Owned],
+        row: &Row,
+      ) -> Result<(), Error> {
         $(self.$idx.validate_insert_clean(pk, row)?;)+
         Ok(())
       }
 
       #[inline]
-      fn validate_insert_clean_owned(
-        &self,
-        pk: &[<Pk::Key as RadixKey>::Owned],
-        row: &Row,
-      ) -> Result<(), Error> {
-        $(self.$idx.validate_insert_clean_owned(pk, row)?;)+
-        Ok(())
-      }
-
-      #[inline]
-      fn validate_update_clean(&self, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
-        $(self.$idx.validate_update_clean(pk, old, new)?;)+
-        Ok(())
-      }
-
-      #[inline]
-      fn validate_update_clean_owned(
+      fn validate_update_clean(
         &self,
         pk: &[<Pk::Key as RadixKey>::Owned],
         old: &Row,
         new: &Row,
       ) -> Result<(), Error> {
-        $(self.$idx.validate_update_clean_owned(pk, old, new)?;)+
+        $(self.$idx.validate_update_clean(pk, old, new)?;)+
         Ok(())
       }
 
       #[inline]
-      fn validate_insert(txn: &Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error> {
-        $($T::validate_insert(&txn.$idx, pk, row)?;)+
-        Ok(())
-      }
-
-      #[inline]
-      fn validate_insert_owned(
+      fn validate_insert(
         txn: &Self::Txn,
         pk: &[<Pk::Key as RadixKey>::Owned],
         row: &Row,
       ) -> Result<(), Error> {
-        $($T::validate_insert_owned(&txn.$idx, pk, row)?;)+
+        $($T::validate_insert(&txn.$idx, pk, row)?;)+
         Ok(())
       }
 
       #[inline]
       fn validate_update(
         txn: &Self::Txn,
-        pk: &Pk::Key,
+        pk: &[<Pk::Key as RadixKey>::Owned],
         old: &Row,
         new: &Row,
       ) -> Result<(), Error> {
@@ -580,18 +473,7 @@ macro_rules! impl_table_index_tuple {
       }
 
       #[inline]
-      fn validate_update_owned(
-        txn: &Self::Txn,
-        pk: &[<Pk::Key as RadixKey>::Owned],
-        old: &Row,
-        new: &Row,
-      ) -> Result<(), Error> {
-        $($T::validate_update_owned(&txn.$idx, pk, old, new)?;)+
-        Ok(())
-      }
-
-      #[inline]
-      fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
+      fn apply_insert(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
       where
         Row: CheapClone,
       {
@@ -599,26 +481,7 @@ macro_rules! impl_table_index_tuple {
       }
 
       #[inline]
-      fn apply_insert_owned(
-        txn: &mut Self::Txn,
-        pk: &[<Pk::Key as RadixKey>::Owned],
-        row: &Row,
-      ) where
-        Row: CheapClone,
-      {
-        $($T::apply_insert_owned(&mut txn.$idx, pk, row);)+
-      }
-
-      #[inline]
-      fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
-      where
-        Row: CheapClone,
-      {
-        $($T::apply_update(&mut txn.$idx, pk, old, new);)+
-      }
-
-      #[inline]
-      fn apply_update_owned(
+      fn apply_update(
         txn: &mut Self::Txn,
         pk: &[<Pk::Key as RadixKey>::Owned],
         old: &Row,
@@ -626,26 +489,15 @@ macro_rules! impl_table_index_tuple {
       ) where
         Row: CheapClone,
       {
-        $($T::apply_update_owned(&mut txn.$idx, pk, old, new);)+
+        $($T::apply_update(&mut txn.$idx, pk, old, new);)+
       }
 
       #[inline]
-      fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+      fn remove(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
       where
         Row: CheapClone,
       {
         $($T::remove(&mut txn.$idx, pk, old);)+
-      }
-
-      #[inline]
-      fn remove_owned(
-        txn: &mut Self::Txn,
-        pk: &[<Pk::Key as RadixKey>::Owned],
-        old: &Row,
-      ) where
-        Row: CheapClone,
-      {
-        $($T::remove_owned(&mut txn.$idx, pk, old);)+
       }
 
       #[inline]
@@ -915,11 +767,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn validate_insert_clean(&self, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
-    self.validate_insert_clean_owned(&[], row)
-  }
-
-  fn validate_insert_clean_owned(
+  fn validate_insert_clean(
     &self,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
@@ -937,11 +785,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn validate_update_clean(&self, _pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
-    self.validate_update_clean_owned(&[], old, new)
-  }
-
-  fn validate_update_clean_owned(
+  fn validate_update_clean(
     &self,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     old: &Row,
@@ -964,11 +808,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn validate_insert(txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
-    Self::validate_insert_owned(txn, &[], row)
-  }
-
-  fn validate_insert_owned(
+  fn validate_insert(
     txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
@@ -986,11 +826,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn validate_update(txn: &Self::Txn, _pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
-    Self::validate_update_owned(txn, &[], old, new)
-  }
-
-  fn validate_update_owned(
+  fn validate_update(
     txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     old: &Row,
@@ -1013,15 +849,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn apply_insert(txn: &mut Self::Txn, _pk: &Pk::Key, row: &Row)
-  where
-    Row: CheapClone,
-  {
-    Self::apply_insert_owned(txn, &[], row);
-  }
-
   #[inline]
-  fn apply_insert_owned(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
+  fn apply_insert(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
   where
     Row: CheapClone,
   {
@@ -1030,20 +859,9 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn apply_update(txn: &mut Self::Txn, _pk: &Pk::Key, old: &Row, new: &Row)
-  where
-    Row: CheapClone,
-  {
-    Self::apply_update_owned(txn, &[], old, new);
-  }
-
   #[inline]
-  fn apply_update_owned(
-    txn: &mut Self::Txn,
-    _pk: &[<Pk::Key as RadixKey>::Owned],
-    old: &Row,
-    new: &Row,
-  ) where
+  fn apply_update(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], old: &Row, new: &Row)
+  where
     Row: CheapClone,
   {
     let old_key = extract_owned_key::<Row, E>(old);
@@ -1059,15 +877,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn remove(txn: &mut Self::Txn, _pk: &Pk::Key, old: &Row)
-  where
-    Row: CheapClone,
-  {
-    Self::remove_owned(txn, &[], old);
-  }
-
   #[inline]
-  fn remove_owned(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
+  fn remove(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
   where
     Row: CheapClone,
   {
@@ -1093,19 +904,18 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
 
 /// Inserts or replaces `row` inside the bucket at `key` in a staged bucket radix transaction.
 #[inline]
-fn bucket_txn_insert<Row, Pk, K, PkKey>(
+fn bucket_txn_insert<Row, Pk, K>(
   trie: &mut RadixTxn<K::Owned, Bucket<Row>>,
   key: &K,
-  pk: &PkKey,
+  pk: &[<Pk::Key as RadixKey>::Owned],
   row: Row,
 ) where
   Pk: PrimaryKey<Row>,
   K: RadixKey + ?Sized,
-  PkKey: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
   Row: CheapClone,
 {
   let next = match trie.remove(key) {
-    Some(bucket) => bucket.insert_key::<Pk, PkKey>(pk, row),
+    Some(bucket) => bucket.insert_key::<Pk, _>(pk, row),
     None => Bucket::single(row),
   };
   trie.insert(key, next);
@@ -1114,18 +924,17 @@ fn bucket_txn_insert<Row, Pk, K, PkKey>(
 /// Removes `pk` from the bucket at `key` in a staged bucket radix transaction, pruning empty
 /// buckets.
 #[inline]
-fn bucket_txn_remove<Row, Pk, K, PkKey>(
+fn bucket_txn_remove<Row, Pk, K>(
   trie: &mut RadixTxn<K::Owned, Bucket<Row>>,
   key: &K,
-  pk: &PkKey,
+  pk: &[<Pk::Key as RadixKey>::Owned],
 ) where
   Pk: PrimaryKey<Row>,
   K: RadixKey + ?Sized,
-  PkKey: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
   Row: CheapClone,
 {
   if let Some(bucket) = trie.remove(key)
-    && let Some(remaining) = bucket.remove_key::<Pk, PkKey>(pk)
+    && let Some(remaining) = bucket.remove_key::<Pk, _>(pk)
   {
     trie.insert(key, remaining);
   }
@@ -1226,20 +1035,20 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
 
   /// Iterates over all rows matching `key` exactly in ascending primary-key order.
   #[inline]
-  pub fn iter_exact<Q>(&self, key: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::exact(self.trie.get(key.as_query_key()))
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
   }
 
   /// Iterates over all rows matching `key` exactly in descending primary-key order.
   #[inline]
-  pub fn iter_exact_rev<Q>(&self, key: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::exact_rev(self.trie.get(key.as_query_key()))
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
@@ -1313,15 +1122,12 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   #[inline]
-  pub fn iter_exact_watch<Q>(
-    &self,
-    key: &Q,
-  ) -> Watched<BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>>
+  pub fn iter_exact_watch<Q>(&self, key: &Q) -> Watched<ExactBucketIter<'_, Row>>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
     let (bucket, watch) = self.trie.get_watch(key.as_query_key());
-    Watched::new(BucketedIter::exact(bucket), watch)
+    Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
   /// Arms a [`Watch`] on every key starting with `prefix` (inclusive of exact matches).
@@ -1412,11 +1218,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_insert_clean(&self, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
-    self.validate_insert_clean_owned(&[], row)
-  }
-
-  fn validate_insert_clean_owned(
+  fn validate_insert_clean(
     &self,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
@@ -1428,11 +1230,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_update_clean(&self, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
-    self.validate_update_clean_owned(&[], _old, new)
-  }
-
-  fn validate_update_clean_owned(
+  fn validate_update_clean(
     &self,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _old: &Row,
@@ -1445,11 +1243,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_insert(txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
-    Self::validate_insert_owned(txn, &[], row)
-  }
-
-  fn validate_insert_owned(
+  fn validate_insert(
     _txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
@@ -1461,11 +1255,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_update(txn: &Self::Txn, _pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
-    Self::validate_update_owned(txn, &[], old, new)
-  }
-
-  fn validate_update_owned(
+  fn validate_update(
     _txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _old: &Row,
@@ -1478,25 +1268,16 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
+  fn apply_insert(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
   where
     Row: CheapClone,
   {
     if let Some(key) = extract_owned_key::<Row, E>(row) {
-      bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, key.as_slice(), pk, row.cheap_clone());
+      bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, key.as_slice(), pk, row.cheap_clone());
     }
   }
 
-  fn apply_insert_owned(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
-  where
-    Row: CheapClone,
-  {
-    if let Some(key) = extract_owned_key::<Row, E>(row) {
-      bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, key.as_slice(), pk, row.cheap_clone());
-    }
-  }
-
-  fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
+  fn apply_update(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row, new: &Row)
   where
     Row: CheapClone,
   {
@@ -1505,54 +1286,22 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     if let Some(ok) = old_key.as_deref() {
       let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
       if unchanged {
-        bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, ok, pk, new.cheap_clone());
+        bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, ok, pk, new.cheap_clone());
         return;
       }
-      bucket_txn_remove::<Row, Pk, _, _>(&mut txn.trie, ok, pk);
+      bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk);
     }
     if let Some(nk) = new_key.as_deref() {
-      bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, nk, pk, new.cheap_clone());
+      bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, nk, pk, new.cheap_clone());
     }
   }
 
-  fn apply_update_owned(
-    txn: &mut Self::Txn,
-    pk: &[<Pk::Key as RadixKey>::Owned],
-    old: &Row,
-    new: &Row,
-  ) where
-    Row: CheapClone,
-  {
-    let old_key = extract_owned_key::<Row, E>(old);
-    let new_key = extract_owned_key::<Row, E>(new);
-    if let Some(ok) = old_key.as_deref() {
-      let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
-      if unchanged {
-        bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, ok, pk, new.cheap_clone());
-        return;
-      }
-      bucket_txn_remove::<Row, Pk, _, _>(&mut txn.trie, ok, pk);
-    }
-    if let Some(nk) = new_key.as_deref() {
-      bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, nk, pk, new.cheap_clone());
-    }
-  }
-
-  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+  fn remove(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
   where
     Row: CheapClone,
   {
     if let Some(ok) = extract_owned_key::<Row, E>(old) {
-      bucket_txn_remove::<Row, Pk, _, _>(&mut txn.trie, ok.as_slice(), pk);
-    }
-  }
-
-  fn remove_owned(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
-  where
-    Row: CheapClone,
-  {
-    if let Some(ok) = extract_owned_key::<Row, E>(old) {
-      bucket_txn_remove::<Row, Pk, _, _>(&mut txn.trie, ok.as_slice(), pk);
+      bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok.as_slice(), pk);
     }
   }
 
@@ -1667,20 +1416,20 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
 
   /// Iterates over all rows indexed under exact `key` in ascending primary-key order.
   #[inline]
-  pub fn iter_exact<Q>(&self, key: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::exact(self.trie.get(key.as_query_key()))
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
   }
 
   /// Iterates over all rows indexed under exact `key` in descending primary-key order.
   #[inline]
-  pub fn iter_exact_rev<Q>(&self, key: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::exact_rev(self.trie.get(key.as_query_key()))
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
   }
 
   /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in
@@ -1754,15 +1503,12 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   #[inline]
-  pub fn iter_exact_watch<Q>(
-    &self,
-    key: &Q,
-  ) -> Watched<BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>>
+  pub fn iter_exact_watch<Q>(&self, key: &Q) -> Watched<ExactBucketIter<'_, Row>>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
     let (bucket, watch) = self.trie.get_watch(key.as_query_key());
-    Watched::new(BucketedIter::exact(bucket), watch)
+    Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
   /// Arms a [`Watch`] on every key starting with `prefix` (inclusive of exact matches).
@@ -1853,11 +1599,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_insert_clean(&self, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
-    self.validate_insert_clean_owned(&[], row)
-  }
-
-  fn validate_insert_clean_owned(
+  fn validate_insert_clean(
     &self,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
@@ -1869,11 +1611,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_update_clean(&self, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
-    self.validate_update_clean_owned(&[], _old, new)
-  }
-
-  fn validate_update_clean_owned(
+  fn validate_update_clean(
     &self,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _old: &Row,
@@ -1886,11 +1624,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_insert(txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
-    Self::validate_insert_owned(txn, &[], row)
-  }
-
-  fn validate_insert_owned(
+  fn validate_insert(
     _txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
@@ -1902,11 +1636,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_update(txn: &Self::Txn, _pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
-    Self::validate_update_owned(txn, &[], old, new)
-  }
-
-  fn validate_update_owned(
+  fn validate_update(
     _txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _old: &Row,
@@ -1919,71 +1649,35 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
+  fn apply_insert(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
   where
     Row: CheapClone,
   {
     let keys = collect_multi_keys::<Row, E>(row);
     for key in keys.iter() {
-      bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, key, pk, row.cheap_clone());
+      bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, key, pk, row.cheap_clone());
     }
   }
 
-  fn apply_insert_owned(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
-  where
-    Row: CheapClone,
-  {
-    let keys = collect_multi_keys::<Row, E>(row);
-    for key in keys.iter() {
-      bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, key, pk, row.cheap_clone());
-    }
-  }
-
-  fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
+  fn apply_update(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row, new: &Row)
   where
     Row: CheapClone,
   {
     diff_multi_keys::<Row, E>(old, new, |op| match op {
-      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _, _>(&mut txn.trie, ok, pk),
+      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk),
       MultiKeyOp::Insert(nk) => {
-        bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, nk, pk, new.cheap_clone())
+        bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, nk, pk, new.cheap_clone())
       }
     });
   }
 
-  fn apply_update_owned(
-    txn: &mut Self::Txn,
-    pk: &[<Pk::Key as RadixKey>::Owned],
-    old: &Row,
-    new: &Row,
-  ) where
-    Row: CheapClone,
-  {
-    diff_multi_keys::<Row, E>(old, new, |op| match op {
-      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _, _>(&mut txn.trie, ok, pk),
-      MultiKeyOp::Insert(nk) => {
-        bucket_txn_insert::<Row, Pk, _, _>(&mut txn.trie, nk, pk, new.cheap_clone())
-      }
-    });
-  }
-
-  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+  fn remove(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
   where
     Row: CheapClone,
   {
     let keys = collect_multi_keys::<Row, E>(old);
     for ok in keys.iter() {
-      bucket_txn_remove::<Row, Pk, _, _>(&mut txn.trie, ok, pk);
-    }
-  }
-
-  fn remove_owned(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
-  where
-    Row: CheapClone,
-  {
-    let keys = collect_multi_keys::<Row, E>(old);
-    for ok in keys.iter() {
-      bucket_txn_remove::<Row, Pk, _, _>(&mut txn.trie, ok, pk);
+      bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk);
     }
   }
 

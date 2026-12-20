@@ -1213,7 +1213,7 @@ fn multi_index_small_update_never_opens_two_iterators_over_same_row() {
   tx.insert(mk("q-1", 30, 2, false)).unwrap();
   let snap1 = tx.commit();
 
-  // Clean-table aliased-row re-insert exercises validate_update_clean + apply_update_owned.
+  // Clean-table aliased-row re-insert exercises validate_update_clean + apply_update.
   let mut tx_alias = snap1.txn();
   tx_alias.insert(Rc::clone(&row_a)).unwrap();
   let snap2 = tx_alias.commit();
@@ -1318,7 +1318,7 @@ fn custom_index_without_clean_validation_reuses_same_txn_across_validate_and_app
       }
     }
 
-    fn validate_insert(txn: &Self::Txn, _pk: &u64, row: &SimpleRow) -> Result<(), Error> {
+    fn validate_insert(txn: &Self::Txn, _pk: &[u8], row: &SimpleRow) -> Result<(), Error> {
       txn.owner.last_validated.set(Some(txn.txn_id));
       if row.reject {
         Err(Error::missing_key("pinned"))
@@ -1329,7 +1329,7 @@ fn custom_index_without_clean_validation_reuses_same_txn_across_validate_and_app
 
     fn validate_update(
       txn: &Self::Txn,
-      _pk: &u64,
+      _pk: &[u8],
       _old: &SimpleRow,
       new: &SimpleRow,
     ) -> Result<(), Error> {
@@ -1341,7 +1341,7 @@ fn custom_index_without_clean_validation_reuses_same_txn_across_validate_and_app
       }
     }
 
-    fn apply_insert(txn: &mut Self::Txn, _pk: &u64, _row: &SimpleRow) {
+    fn apply_insert(txn: &mut Self::Txn, _pk: &[u8], _row: &SimpleRow) {
       assert_eq!(
         txn.owner.last_validated.get(),
         Some(txn.txn_id),
@@ -1350,7 +1350,7 @@ fn custom_index_without_clean_validation_reuses_same_txn_across_validate_and_app
       txn.owner.last_applied.set(Some(txn.txn_id));
     }
 
-    fn apply_update(txn: &mut Self::Txn, _pk: &u64, _old: &SimpleRow, _new: &SimpleRow) {
+    fn apply_update(txn: &mut Self::Txn, _pk: &[u8], _old: &SimpleRow, _new: &SimpleRow) {
       assert_eq!(
         txn.owner.last_validated.get(),
         Some(txn.txn_id),
@@ -1359,7 +1359,7 @@ fn custom_index_without_clean_validation_reuses_same_txn_across_validate_and_app
       txn.owner.last_applied.set(Some(txn.txn_id));
     }
 
-    fn remove(_txn: &mut Self::Txn, _pk: &u64, _old: &SimpleRow) {}
+    fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &SimpleRow) {}
 
     fn commit(txn: Self::Txn) -> Self {
       txn.owner
@@ -1674,4 +1674,178 @@ fn interrupted_bulk_delete_poisons_table_txn_on_both_backends() {
   }));
   assert!(udrop_res.is_err());
   drop(utx_drop);
+}
+
+#[test]
+fn custom_index_receives_owned_pk_without_holding_extractor_guard() {
+  use core::{
+    cell::{Cell, RefCell, RefMut},
+    ops::Deref,
+  };
+  use radex::TableIndex;
+
+  struct RefMutU64<'a>(RefMut<'a, u64>);
+  impl Deref for RefMutU64<'_> {
+    type Target = u64;
+    fn deref(&self) -> &u64 {
+      &self.0
+    }
+  }
+
+  #[derive(Debug)]
+  struct SharedCellRow(Rc<RefCell<(u64, u64)>>);
+  impl Clone for SharedCellRow {
+    fn clone(&self) -> Self {
+      Self(Rc::clone(&self.0))
+    }
+  }
+  impl CheapClone for SharedCellRow {}
+
+  struct SharedCellPk;
+  impl PrimaryKey<SharedCellRow> for SharedCellPk {
+    type Key = u64;
+    type Ref<'a> = RefMutU64<'a>;
+    fn extract(row: &SharedCellRow) -> Self::Ref<'_> {
+      RefMutU64(RefMut::map(row.0.borrow_mut(), |t| &mut t.0))
+    }
+  }
+
+  // Custom index borrowing the exact same RefCell inside every TableIndex hook (both clean
+  // validation and transaction hooks). If any caller held `Pk::extract`'s guard across a hook,
+  // `borrow_mut()` here would panic with BorrowMutError.
+  #[derive(Clone, Default)]
+  struct CustomGuardIndex<const CLEAN: bool> {
+    calls: Rc<Cell<usize>>,
+  }
+
+  impl<const CLEAN: bool> TableIndex<SharedCellRow, SharedCellPk> for CustomGuardIndex<CLEAN> {
+    type Txn = Self;
+    const SUPPORTS_CLEAN_VALIDATION: bool = CLEAN;
+
+    fn begin(&self) -> Self::Txn {
+      self.clone()
+    }
+
+    fn validate_insert_clean(&self, pk: &[u8], row: &SharedCellRow) -> Result<(), Error> {
+      let guard = row.0.borrow_mut();
+      assert_eq!(pk, guard.0.to_be_bytes().as_slice());
+      self.calls.set(self.calls.get() + 1);
+      Ok(())
+    }
+
+    fn validate_update_clean(
+      &self,
+      pk: &[u8],
+      old: &SharedCellRow,
+      new: &SharedCellRow,
+    ) -> Result<(), Error> {
+      {
+        let g_old = old.0.borrow_mut();
+        assert_eq!(pk, g_old.0.to_be_bytes().as_slice());
+      }
+      {
+        let g_new = new.0.borrow_mut();
+        assert_eq!(pk, g_new.0.to_be_bytes().as_slice());
+      }
+      self.calls.set(self.calls.get() + 1);
+      Ok(())
+    }
+
+    fn validate_insert(txn: &Self::Txn, pk: &[u8], row: &SharedCellRow) -> Result<(), Error> {
+      let guard = row.0.borrow_mut();
+      assert_eq!(pk, guard.0.to_be_bytes().as_slice());
+      txn.calls.set(txn.calls.get() + 1);
+      Ok(())
+    }
+
+    fn validate_update(
+      txn: &Self::Txn,
+      pk: &[u8],
+      old: &SharedCellRow,
+      new: &SharedCellRow,
+    ) -> Result<(), Error> {
+      {
+        let g_old = old.0.borrow_mut();
+        assert_eq!(pk, g_old.0.to_be_bytes().as_slice());
+      }
+      {
+        let g_new = new.0.borrow_mut();
+        assert_eq!(pk, g_new.0.to_be_bytes().as_slice());
+      }
+      txn.calls.set(txn.calls.get() + 1);
+      Ok(())
+    }
+
+    fn apply_insert(txn: &mut Self::Txn, pk: &[u8], row: &SharedCellRow) {
+      let guard = row.0.borrow_mut();
+      assert_eq!(pk, guard.0.to_be_bytes().as_slice());
+      txn.calls.set(txn.calls.get() + 1);
+    }
+
+    fn apply_update(txn: &mut Self::Txn, pk: &[u8], old: &SharedCellRow, new: &SharedCellRow) {
+      {
+        let g_old = old.0.borrow_mut();
+        assert_eq!(pk, g_old.0.to_be_bytes().as_slice());
+      }
+      {
+        let g_new = new.0.borrow_mut();
+        assert_eq!(pk, g_new.0.to_be_bytes().as_slice());
+      }
+      txn.calls.set(txn.calls.get() + 1);
+    }
+
+    fn remove(txn: &mut Self::Txn, pk: &[u8], old: &SharedCellRow) {
+      let guard = old.0.borrow_mut();
+      assert_eq!(pk, guard.0.to_be_bytes().as_slice());
+      txn.calls.set(txn.calls.get() + 1);
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      txn
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  // Test clean-capable custom index in a tuple (exercises validate_insert_clean / validate_update_clean).
+  let clean_calls = Rc::new(Cell::new(0));
+  let tbl_clean = Table::<SharedCellRow, SharedCellPk, (CustomGuardIndex<true>,)>::with_indexes((
+    CustomGuardIndex {
+      calls: Rc::clone(&clean_calls),
+    },
+  ));
+  let row1 = SharedCellRow(Rc::new(RefCell::new((7, 10))));
+  let snap1 = {
+    let mut tx = tbl_clean.txn();
+    tx.insert(row1.clone()).unwrap();
+    tx.commit()
+  };
+  let snap2 = {
+    let mut tx = snap1.txn();
+    // Clean-table aliased-row update exercises validate_update_clean + apply_update.
+    tx.insert(row1.clone()).unwrap();
+    tx.commit()
+  };
+  {
+    let mut tx = snap2.txn();
+    assert!(tx.remove(&7u64).is_some());
+    assert!(tx.commit().is_empty());
+  }
+  assert_eq!(clean_calls.get(), 5);
+
+  // Test non-clean custom index in a tuple on unsync::Table (exercises validate_insert / validate_update).
+  let non_clean_calls = Rc::new(Cell::new(0));
+  let utbl = unsync::Table::<SharedCellRow, SharedCellPk, (CustomGuardIndex<false>,)>::with_indexes(
+    (CustomGuardIndex {
+      calls: Rc::clone(&non_clean_calls),
+    },),
+  );
+  let urow = SharedCellRow(Rc::new(RefCell::new((9, 20))));
+  let mut utx = utbl.txn();
+  utx.insert(urow.clone()).unwrap();
+  utx.insert(urow.clone()).unwrap();
+  assert_eq!(utx.clear(), 1);
+  assert!(utx.commit().is_empty());
+  assert_eq!(non_clean_calls.get(), 5);
 }

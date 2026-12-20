@@ -1,4 +1,4 @@
-use core::iter::FusedIterator;
+use core::{fmt, iter::FusedIterator};
 
 use iradix::unsync::{Descendants, Range, RevDescendants, RevRange, RevValues, Values};
 
@@ -94,8 +94,88 @@ where
 
 impl<C, Row> FusedIterator for RowIter<'_, C, Row> where C: Ord + Clone {}
 
+/// Iterator over borrowed rows matching an exact key in an
+/// [`unsync::SecondaryIndex`](super::SecondaryIndex) or
+/// [`unsync::MultiIndex`](super::MultiIndex).
+///
+/// The cursor borrows only the queried bucket (if present) and retains neither query lifetimes nor
+/// index key-component types.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct ExactBucketIter<'a, Row> {
+  inner: Option<BucketIter<'a, Row>>,
+  reverse: bool,
+}
+
+impl<'a, Row> ExactBucketIter<'a, Row> {
+  #[inline]
+  pub(crate) fn new(bucket: Option<&'a Bucket<Row>>, reverse: bool) -> Self {
+    Self {
+      inner: bucket.map(Bucket::iter),
+      reverse,
+    }
+  }
+}
+
+impl<Row> Clone for ExactBucketIter<'_, Row> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+      reverse: self.reverse,
+    }
+  }
+}
+
+impl<Row: fmt::Debug> fmt::Debug for ExactBucketIter<'_, Row> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_list().entries(self.clone()).finish()
+  }
+}
+
+impl<'a, Row> Iterator for ExactBucketIter<'a, Row> {
+  type Item = &'a Row;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    let iter = self.inner.as_mut()?;
+    if self.reverse {
+      iter.next_back()
+    } else {
+      iter.next()
+    }
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    match &self.inner {
+      Some(iter) => iter.size_hint(),
+      None => (0, Some(0)),
+    }
+  }
+}
+
+impl<Row> DoubleEndedIterator for ExactBucketIter<'_, Row> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    let iter = self.inner.as_mut()?;
+    if self.reverse {
+      iter.next()
+    } else {
+      iter.next_back()
+    }
+  }
+}
+
+impl<Row> ExactSizeIterator for ExactBucketIter<'_, Row> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.inner.as_ref().map_or(0, ExactSizeIterator::len)
+  }
+}
+
+impl<Row> FusedIterator for ExactBucketIter<'_, Row> {}
+
 enum BucketSource<'a, C, Row> {
-  Empty,
   Values(Values<'a, C, Bucket<Row>>),
   RevValues(RevValues<'a, C, Bucket<Row>>),
   Descendants(Descendants<'a, C, Bucket<Row>>),
@@ -114,7 +194,6 @@ where
   #[inline]
   fn next_bucket(&mut self) -> Option<&'a Bucket<Row>> {
     match self {
-      Self::Empty => None,
       Self::Values(iter) => iter.next(),
       Self::RevValues(iter) => iter.next(),
       Self::Descendants(iter) => iter.next(),
@@ -139,24 +218,6 @@ pub struct BucketedIter<'a, C, Row> {
 }
 
 impl<'a, C, Row> BucketedIter<'a, C, Row> {
-  #[inline]
-  pub(crate) fn exact(bucket: Option<&'a Bucket<Row>>) -> Self {
-    Self {
-      source: BucketSource::Empty,
-      current: bucket.map(Bucket::iter),
-      reverse: false,
-    }
-  }
-
-  #[inline]
-  pub(crate) fn exact_rev(bucket: Option<&'a Bucket<Row>>) -> Self {
-    Self {
-      source: BucketSource::Empty,
-      current: bucket.map(Bucket::iter),
-      reverse: true,
-    }
-  }
-
   #[inline]
   pub(crate) const fn values(iter: Values<'a, C, Bucket<Row>>) -> Self {
     Self {

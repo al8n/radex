@@ -539,19 +539,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   let mut clean_support_flags = Vec::with_capacity(fields.len());
   let mut needs_per_row_remove_flags = Vec::with_capacity(fields.len());
   let mut validate_insert_clean_stmts = Vec::with_capacity(fields.len());
-  let mut validate_insert_clean_owned_stmts = Vec::with_capacity(fields.len());
   let mut validate_update_clean_stmts = Vec::with_capacity(fields.len());
-  let mut validate_update_clean_owned_stmts = Vec::with_capacity(fields.len());
   let mut validate_insert_stmts = Vec::with_capacity(fields.len());
-  let mut validate_insert_owned_stmts = Vec::with_capacity(fields.len());
   let mut validate_update_stmts = Vec::with_capacity(fields.len());
-  let mut validate_update_owned_stmts = Vec::with_capacity(fields.len());
   let mut apply_insert_stmts = Vec::with_capacity(fields.len());
-  let mut apply_insert_owned_stmts = Vec::with_capacity(fields.len());
   let mut apply_update_stmts = Vec::with_capacity(fields.len());
-  let mut apply_update_owned_stmts = Vec::with_capacity(fields.len());
   let mut remove_stmts = Vec::with_capacity(fields.len());
-  let mut remove_owned_stmts = Vec::with_capacity(fields.len());
   let mut commit_fields = Vec::with_capacity(fields.len());
   #[cfg(feature = "watch")]
   let mut notify_stmts = Vec::with_capacity(fields.len());
@@ -601,57 +594,29 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert_clean(&self.#fident, pk, row)?;
       });
-      validate_insert_clean_owned_stmts.push(quote! {
-        #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert_clean_owned(&self.#fident, pk, row)?;
-      });
       validate_update_clean_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_update_clean(&self.#fident, pk, old, new)?;
-      });
-      validate_update_clean_owned_stmts.push(quote! {
-        #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_update_clean_owned(&self.#fident, pk, old, new)?;
       });
       validate_insert_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert(&txn.#fident, pk, row)?;
       });
-      validate_insert_owned_stmts.push(quote! {
-        #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert_owned(&txn.#fident, pk, row)?;
-      });
       validate_update_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_update(&txn.#fident, pk, old, new)?;
-      });
-      validate_update_owned_stmts.push(quote! {
-        #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_update_owned(&txn.#fident, pk, old, new)?;
       });
       apply_insert_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_insert(&mut txn.#fident, pk, row);
       });
-      apply_insert_owned_stmts.push(quote! {
-        #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_insert_owned(&mut txn.#fident, pk, row);
-      });
       apply_update_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_update(&mut txn.#fident, pk, old, new);
       });
-      apply_update_owned_stmts.push(quote! {
-        #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::apply_update_owned(&mut txn.#fident, pk, old, new);
-      });
       remove_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::remove(&mut txn.#fident, pk, old);
-      });
-      remove_owned_stmts.push(quote! {
-        #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::remove_owned(&mut txn.#fident, pk, old);
       });
       commit_fields.push(quote! {
         #(#cfgs)*
@@ -748,7 +713,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[allow(unused_variables)]
       fn validate_insert_clean(
         &self,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         row: &#row_ty,
       ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
         #(#validate_insert_clean_stmts)*
@@ -757,20 +722,9 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
-      fn validate_insert_clean_owned(
-        &self,
-        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
-        row: &#row_ty,
-      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
-        #(#validate_insert_clean_owned_stmts)*
-        #priv_mod::core::result::Result::Ok(())
-      }
-
-      #[inline]
-      #[allow(unused_variables)]
       fn validate_update_clean(
         &self,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         old: &#row_ty,
         new: &#row_ty,
       ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
@@ -780,21 +734,9 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
-      fn validate_update_clean_owned(
-        &self,
-        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
-        old: &#row_ty,
-        new: &#row_ty,
-      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
-        #(#validate_update_clean_owned_stmts)*
-        #priv_mod::core::result::Result::Ok(())
-      }
-
-      #[inline]
-      #[allow(unused_variables)]
       fn validate_insert(
         txn: &Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         row: &#row_ty,
       ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
         #(#validate_insert_stmts)*
@@ -803,20 +745,9 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
-      fn validate_insert_owned(
-        txn: &Self::Txn,
-        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
-        row: &#row_ty,
-      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
-        #(#validate_insert_owned_stmts)*
-        #priv_mod::core::result::Result::Ok(())
-      }
-
-      #[inline]
-      #[allow(unused_variables)]
       fn validate_update(
         txn: &Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         old: &#row_ty,
         new: &#row_ty,
       ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
@@ -826,21 +757,9 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
-      fn validate_update_owned(
-        txn: &Self::Txn,
-        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
-        old: &#row_ty,
-        new: &#row_ty,
-      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
-        #(#validate_update_owned_stmts)*
-        #priv_mod::core::result::Result::Ok(())
-      }
-
-      #[inline]
-      #[allow(unused_variables)]
       fn apply_insert(
         txn: &mut Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         row: &#row_ty,
       )
       where
@@ -851,22 +770,9 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
-      fn apply_insert_owned(
-        txn: &mut Self::Txn,
-        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
-        row: &#row_ty,
-      )
-      where
-        #row_ty: #priv_mod::CheapClone,
-      {
-        #(#apply_insert_owned_stmts)*
-      }
-
-      #[inline]
-      #[allow(unused_variables)]
       fn apply_update(
         txn: &mut Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         old: &#row_ty,
         new: &#row_ty,
       )
@@ -878,42 +784,15 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
-      fn apply_update_owned(
-        txn: &mut Self::Txn,
-        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
-        old: &#row_ty,
-        new: &#row_ty,
-      )
-      where
-        #row_ty: #priv_mod::CheapClone,
-      {
-        #(#apply_update_owned_stmts)*
-      }
-
-      #[inline]
-      #[allow(unused_variables)]
       fn remove(
         txn: &mut Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         old: &#row_ty,
       )
       where
         #row_ty: #priv_mod::CheapClone,
       {
         #(#remove_stmts)*
-      }
-
-      #[inline]
-      #[allow(unused_variables)]
-      fn remove_owned(
-        txn: &mut Self::Txn,
-        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
-        old: &#row_ty,
-      )
-      where
-        #row_ty: #priv_mod::CheapClone,
-      {
-        #(#remove_owned_stmts)*
       }
 
       #[inline]

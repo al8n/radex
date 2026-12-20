@@ -5,7 +5,9 @@ use cheap_clone::CheapClone;
 use iradix::{RadixKey, unsync::Radix};
 
 use super::RowIter;
-use crate::{InsertError, PrimaryKey, QueryKey, SchemaTable, TableIndex};
+use crate::{
+  InsertError, PrimaryKey, QueryKey, SchemaTable, TableIndex, table::plan_index_free_removals,
+};
 
 #[cold]
 #[inline(never)]
@@ -375,24 +377,22 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       TxnInner::Clean(table) => {
         if Idx::SUPPORTS_CLEAN_VALIDATION {
           match table.primary.get(pk_owned.as_slice()) {
-            Some(old) => table
-              .indexes
-              .validate_update_clean_owned(&pk_owned, old, &row),
-            None => table.indexes.validate_insert_clean_owned(&pk_owned, &row),
+            Some(old) => table.indexes.validate_update_clean(&pk_owned, old, &row),
+            None => table.indexes.validate_insert_clean(&pk_owned, &row),
           }
           .map(|()| None)
         } else {
           let candidate = table.indexes.begin();
           match table.primary.get(pk_owned.as_slice()) {
-            Some(old) => Idx::validate_update_owned(&candidate, &pk_owned, old, &row),
-            None => Idx::validate_insert_owned(&candidate, &pk_owned, &row),
+            Some(old) => Idx::validate_update(&candidate, &pk_owned, old, &row),
+            None => Idx::validate_insert(&candidate, &pk_owned, &row),
           }
           .map(|()| Some(candidate))
         }
       }
       TxnInner::Dirty { primary, indexes } => match primary.get(pk_owned.as_slice()) {
-        Some(old) => Idx::validate_update_owned(indexes, &pk_owned, old, &row),
-        None => Idx::validate_insert_owned(indexes, &pk_owned, &row),
+        Some(old) => Idx::validate_update(indexes, &pk_owned, old, &row),
+        None => Idx::validate_insert(indexes, &pk_owned, &row),
       }
       .map(|()| None),
       TxnInner::Poisoned => poisoned(),
@@ -409,8 +409,8 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     };
     let prev = primary.insert(pk_owned.as_slice(), row_clone);
     match &prev {
-      Some(old) => Idx::apply_update_owned(&mut indexes, &pk_owned, old, &row),
-      None => Idx::apply_insert_owned(&mut indexes, &pk_owned, &row),
+      Some(old) => Idx::apply_update(&mut indexes, &pk_owned, old, &row),
+      None => Idx::apply_insert(&mut indexes, &pk_owned, &row),
     }
     self.inner = TxnInner::Dirty { primary, indexes };
     Ok(prev)
@@ -445,7 +445,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         let extracted = Pk::extract(old_row);
         extracted.components().map(Pk::Key::to_owned).collect()
       };
-      Idx::remove_owned(&mut indexes, &old_pk, old_row);
+      Idx::remove(&mut indexes, &old_pk, old_row);
     }
     self.inner = TxnInner::Dirty { primary, indexes };
     old
@@ -486,7 +486,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           let extracted = Pk::extract(old);
           pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
         }
-        Idx::remove_owned(&mut indexes, &pk_buf, old);
+        Idx::remove(&mut indexes, &pk_buf, old);
       }
       removed.len()
     };
@@ -503,36 +503,41 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     Row: CheapClone,
   {
     if !Idx::NEEDS_PER_ROW_REMOVE {
-      let keys_to_remove: Vec<Vec<<Pk::Key as RadixKey>::Owned>> = match &self.inner {
-        TxnInner::Clean(table) => table
-          .primary
-          .values()
-          .filter(|row| predicate(row))
-          .map(|row| {
-            let extracted = Pk::extract(row);
-            extracted.components().map(Pk::Key::to_owned).collect()
-          })
-          .collect(),
-        TxnInner::Dirty { primary, .. } => primary
-          .values()
-          .filter(|row| predicate(row))
-          .map(|row| {
-            let extracted = Pk::extract(row);
-            extracted.components().map(Pk::Key::to_owned).collect()
-          })
-          .collect(),
+      let plan = match &self.inner {
+        TxnInner::Clean(table) => {
+          plan_index_free_removals::<Row, Pk>(table.primary.values(), predicate)
+        }
+        TxnInner::Dirty { primary, .. } => {
+          plan_index_free_removals::<Row, Pk>(primary.values(), predicate)
+        }
         TxnInner::Poisoned => poisoned(),
       };
-      if keys_to_remove.is_empty() {
+      if plan.ops.is_empty() {
         return 0;
       }
       let (mut primary, indexes) = self.take_dirty();
-      let mut removed = 0;
-      for key in &keys_to_remove {
-        if primary.remove(key.as_slice()).is_some() {
-          removed += 1;
+      let removed = if plan.remove_all {
+        let count = primary.len();
+        primary.clear();
+        count
+      } else {
+        let mut removed = 0;
+        let mut last_deleted_prefix: Option<&[<Pk::Key as RadixKey>::Owned]> = None;
+        for (key, &has_kept_descendant) in &plan.ops {
+          if last_deleted_prefix.is_some_and(|prefix| key.starts_with(prefix)) {
+            continue;
+          }
+          if !has_kept_descendant {
+            removed += primary.delete_prefix(key.as_slice());
+            last_deleted_prefix = Some(key.as_slice());
+          } else if primary.remove(key.as_slice()).is_some() {
+            // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
+            // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
+            removed += 1;
+          }
         }
-      }
+        removed
+      };
       self.inner = TxnInner::Dirty { primary, indexes };
       return removed;
     }
@@ -569,7 +574,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           let extracted = Pk::extract(&old);
           pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
         }
-        Idx::remove_owned(&mut indexes, &pk_buf, &old);
+        Idx::remove(&mut indexes, &pk_buf, &old);
         removed += 1;
       }
     }
@@ -603,7 +608,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           let extracted = Pk::extract(old);
           pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
         }
-        Idx::remove_owned(&mut indexes, &pk_buf, old);
+        Idx::remove(&mut indexes, &pk_buf, old);
       }
       removed.len()
     };

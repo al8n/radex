@@ -446,29 +446,29 @@ fn derive_table_index_propagates_supports_clean_validation() {
       }
     }
 
-    fn validate_insert(_txn: &Self::Txn, _pk: &u64, row: &Row) -> Result<(), Error> {
+    fn validate_insert(_txn: &Self::Txn, _pk: &[u8], row: &Row) -> Result<(), Error> {
       if row.code == "bad" {
         return Err(Error::missing_key("custom.code"));
       }
       Ok(())
     }
 
-    fn validate_update(_txn: &Self::Txn, _pk: &u64, _old: &Row, row: &Row) -> Result<(), Error> {
+    fn validate_update(_txn: &Self::Txn, _pk: &[u8], _old: &Row, row: &Row) -> Result<(), Error> {
       if row.code == "bad" {
         return Err(Error::missing_key("custom.code"));
       }
       Ok(())
     }
 
-    fn apply_insert(txn: &mut Self::Txn, _pk: &u64, _row: &Row) {
+    fn apply_insert(txn: &mut Self::Txn, _pk: &[u8], _row: &Row) {
       txn.staged += 1;
     }
 
-    fn apply_update(txn: &mut Self::Txn, _pk: &u64, _old: &Row, _new: &Row) {
+    fn apply_update(txn: &mut Self::Txn, _pk: &[u8], _old: &Row, _new: &Row) {
       txn.staged += 1;
     }
 
-    fn remove(_txn: &mut Self::Txn, _pk: &u64, _old: &Row) {}
+    fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &Row) {}
 
     fn commit(txn: Self::Txn) -> Self {
       txn.seen_inserts.set(txn.seen_inserts.get() + txn.staged);
@@ -570,7 +570,7 @@ fn derive_works_under_forbid_deprecated_and_forwards_owned_pk_bulk_delete() {
   }
   assert_eq!(db.snapshot().rows.indexes().code.get("c1").unwrap().id, 1);
 
-  // Verify derived TableIndex forwards remove_owned / apply_*_owned for RefMut PK extractors.
+  // Verify derived TableIndex forwards owned primary keys for RefMut PK extractors.
   use core::{
     cell::{RefCell, RefMut},
     ops::Deref,
@@ -705,8 +705,8 @@ fn derive_table_index_propagates_needs_per_row_remove_and_validate_owned() {
   let asnap = atx.commit();
   assert_eq!(asnap.indexes().code.get("a").unwrap().id, 1);
 
-  // Derived TableIndex must forward validate_*_owned so PK and UniqueIndex sharing a RefCell
-  // never overlap on Phase 1 validation.
+  // Derived TableIndex forwards owned primary keys to both built-in and custom fields so PK and
+  // index hooks sharing a RefCell never overlap on Phase 1 validation or Phase 2 mutation.
   struct RefMutU64<'a>(RefMut<'a, u64>);
   impl Deref for RefMutU64<'_> {
     type Target = u64;
@@ -743,18 +743,67 @@ fn derive_table_index_propagates_needs_per_row_remove_and_validate_owned() {
     }
   }
 
+  #[derive(Clone, Default)]
+  struct SharedCustomIdx;
+
+  impl TableIndex<SharedCellRow, SharedPk> for SharedCustomIdx {
+    type Txn = ();
+
+    fn begin(&self) -> Self::Txn {}
+
+    fn validate_insert(_txn: &Self::Txn, pk: &[u8], row: &SharedCellRow) -> Result<(), Error> {
+      assert_eq!(pk, row.0.borrow_mut().0.to_be_bytes().as_slice());
+      Ok(())
+    }
+
+    fn validate_update(
+      _txn: &Self::Txn,
+      pk: &[u8],
+      old: &SharedCellRow,
+      new: &SharedCellRow,
+    ) -> Result<(), Error> {
+      assert_eq!(pk, old.0.borrow_mut().0.to_be_bytes().as_slice());
+      assert_eq!(pk, new.0.borrow_mut().0.to_be_bytes().as_slice());
+      Ok(())
+    }
+
+    fn apply_insert(_txn: &mut Self::Txn, pk: &[u8], row: &SharedCellRow) {
+      assert_eq!(pk, row.0.borrow_mut().0.to_be_bytes().as_slice());
+    }
+
+    fn apply_update(_txn: &mut Self::Txn, pk: &[u8], old: &SharedCellRow, new: &SharedCellRow) {
+      assert_eq!(pk, old.0.borrow_mut().0.to_be_bytes().as_slice());
+      assert_eq!(pk, new.0.borrow_mut().0.to_be_bytes().as_slice());
+    }
+
+    fn remove(_txn: &mut Self::Txn, pk: &[u8], old: &SharedCellRow) {
+      assert_eq!(pk, old.0.borrow_mut().0.to_be_bytes().as_slice());
+    }
+
+    fn commit(_txn: Self::Txn) -> Self {
+      Self
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
   #[derive(Clone, Default, TableIndex)]
   #[radex(row = SharedCellRow, pk = SharedPk)]
   struct DerivedSharedIdx {
     code: UniqueIndex<SharedCellRow, SharedCode>,
+    custom: SharedCustomIdx,
   }
 
   let table = Table::<SharedCellRow, SharedPk, DerivedSharedIdx>::new();
+  let row = SharedCellRow(Rc::new(RefCell::new((1, 10))));
   let mut tx = table.txn();
-  tx.insert(SharedCellRow(Rc::new(RefCell::new((1, 10)))))
-    .unwrap();
+  tx.insert(row.clone()).unwrap();
   tx.insert(SharedCellRow(Rc::new(RefCell::new((1, 11)))))
     .unwrap();
   let snap = tx.commit();
   assert_eq!(snap.indexes().code.get(&11u64).unwrap().0.borrow().0, 1);
+  let mut tx_del = snap.txn();
+  assert!(tx_del.remove(&1u64).is_some());
+  assert!(tx_del.commit().is_empty());
 }

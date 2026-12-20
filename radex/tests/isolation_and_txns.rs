@@ -728,3 +728,283 @@ fn commit_handles_panicking_next_drop_during_defer_and_pre_commit_unlock_order()
   );
   assert!(acquired.load(Ordering::SeqCst));
 }
+
+#[test]
+fn unsync_stale_commit_rejected_without_corrupting_state_or_deferred() {
+  let db = unsync::Radex::<MultiTableSchema>::default();
+  let mut w1 = db.write();
+  let mut w2 = db.write();
+  let mut w_aborted = db.write();
+
+  w1.primary_tbl.insert(obj("k1", "t", "from-w1")).unwrap();
+  w2.primary_tbl.insert(obj("k2", "t", "from-w2")).unwrap();
+  w_aborted
+    .primary_tbl
+    .insert(obj("k3", "t", "aborted"))
+    .unwrap();
+
+  let stale_defer_ran = RefCell::new(false);
+  w2.defer(|| *stale_defer_ran.borrow_mut() = true);
+
+  w1.commit();
+  // Aborting an overlapping writer after another commits succeeds cleanly.
+  w_aborted.abort();
+
+  // Committing stale w2 panics before modifying db state or running its deferred callbacks.
+  let stale_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    w2.commit();
+  }));
+  assert!(stale_res.is_err());
+  assert!(!*stale_defer_ran.borrow());
+  assert_eq!(db.snapshot().primary_tbl.len(), 1);
+  assert!(db.snapshot().primary_tbl.get("k1").is_some());
+  assert!(db.snapshot().primary_tbl.get("k2").is_none());
+
+  // Fresh writers (including reentrant writes inside defer) continue working normally.
+  let mut w3 = db.write();
+  w3.primary_tbl.insert(obj("k2", "t", "from-w3")).unwrap();
+  w3.defer(|| {
+    let mut follow_up = db.write();
+    follow_up
+      .audit_tbl
+      .insert(obj("a1", "", "reentrant"))
+      .unwrap();
+    follow_up.commit();
+  });
+  w3.commit();
+  assert_eq!(db.snapshot().primary_tbl.len(), 2);
+  assert_eq!(db.snapshot().audit_tbl.len(), 1);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn pre_publication_panic_with_panicking_deferred_drop_does_not_abort() {
+  use core::sync::atomic::{AtomicBool, Ordering};
+
+  struct PanicOnDrop(&'static str);
+  impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+      panic!("{}", self.0);
+    }
+  }
+
+  struct FlagOnDrop(Arc<AtomicBool>);
+  impl Drop for FlagOnDrop {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::SeqCst);
+    }
+  }
+
+  #[derive(Clone)]
+  struct ConfigurablePrePublishSchema {
+    panic_on_commit: bool,
+    panic_on_clone: Arc<AtomicBool>,
+    panic_on_drop: Arc<AtomicBool>,
+    version: u64,
+  }
+
+  impl Default for ConfigurablePrePublishSchema {
+    fn default() -> Self {
+      Self {
+        panic_on_commit: false,
+        panic_on_clone: Arc::new(AtomicBool::new(false)),
+        panic_on_drop: Arc::new(AtomicBool::new(false)),
+        version: 0,
+      }
+    }
+  }
+
+  impl Drop for ConfigurablePrePublishSchema {
+    fn drop(&mut self) {
+      if self.panic_on_drop.swap(false, Ordering::SeqCst) {
+        panic!("schema-drop-boom");
+      }
+    }
+  }
+
+  struct ConfigurableTxn {
+    panic_on_commit: bool,
+    panic_on_clone: Arc<AtomicBool>,
+    panic_on_drop: Arc<AtomicBool>,
+    next_version: u64,
+    panic_txn_drop: bool,
+  }
+
+  impl Drop for ConfigurableTxn {
+    fn drop(&mut self) {
+      if self.panic_txn_drop {
+        panic!("txn-drop-boom");
+      }
+    }
+  }
+
+  impl Schema for ConfigurablePrePublishSchema {
+    type Txn = ConfigurableTxn;
+
+    fn begin(&self) -> Self::Txn {
+      ConfigurableTxn {
+        panic_on_commit: self.panic_on_commit,
+        panic_on_clone: Arc::clone(&self.panic_on_clone),
+        panic_on_drop: Arc::clone(&self.panic_on_drop),
+        next_version: self.version + 1,
+        panic_txn_drop: false,
+      }
+    }
+
+    fn commit(mut txn: Self::Txn) -> Self {
+      txn.panic_txn_drop = false;
+      if txn.panic_on_commit {
+        panic!("pre-pub-commit-boom");
+      }
+      Self {
+        panic_on_commit: false,
+        panic_on_clone: Arc::clone(&txn.panic_on_clone),
+        panic_on_drop: Arc::clone(&txn.panic_on_drop),
+        version: txn.next_version,
+      }
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  // Wrapper whose Clone can panic on demand (for testing `next.clone()` pre-publication panic).
+  #[derive(Default)]
+  struct ClonePanicSchema {
+    inner: ConfigurablePrePublishSchema,
+  }
+
+  impl Clone for ClonePanicSchema {
+    fn clone(&self) -> Self {
+      if self.inner.panic_on_clone.swap(false, Ordering::SeqCst) {
+        self.inner.panic_on_drop.store(true, Ordering::SeqCst);
+        panic!("pre-pub-clone-boom");
+      }
+      Self {
+        inner: self.inner.clone(),
+      }
+    }
+  }
+
+  impl Schema for ClonePanicSchema {
+    type Txn = ConfigurableTxn;
+
+    fn begin(&self) -> Self::Txn {
+      self.inner.begin()
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      Self {
+        inner: ConfigurablePrePublishSchema::commit(txn),
+      }
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  // 1. sync::Radex: S::commit panics while one deferred capture panics in Drop and another
+  //    capture records drop + acquires db.write() (verifying `_guard` was released first).
+  struct SyncWriteAndFlagOnDrop {
+    db: Arc<radex::sync::Radex<ClonePanicSchema>>,
+    flag: Arc<AtomicBool>,
+  }
+  impl Drop for SyncWriteAndFlagOnDrop {
+    fn drop(&mut self) {
+      let tx = self.db.write();
+      tx.abort();
+      self.flag.store(true, Ordering::SeqCst);
+    }
+  }
+
+  let sdb = Arc::new(radex::sync::Radex::<ClonePanicSchema>::default());
+  let sync_other_dropped = Arc::new(AtomicBool::new(false));
+  let sync_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = sdb.write();
+    tx.panic_on_commit = true;
+    let first_cap = SyncWriteAndFlagOnDrop {
+      db: Arc::clone(&sdb),
+      flag: Arc::clone(&sync_other_dropped),
+    };
+    let panic_cap = PanicOnDrop("sync-deferred-drop-boom");
+    tx.defer(move || {
+      let _keep = &first_cap;
+    });
+    tx.defer(move || {
+      let _keep = &panic_cap;
+    });
+    tx.commit();
+  }));
+  assert_eq!(
+    sync_res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"pre-pub-commit-boom")
+  );
+  assert!(sync_other_dropped.load(Ordering::SeqCst));
+  assert_eq!(sdb.read().inner.version, 0);
+
+  // 2a. unsync::Radex: S::commit panics + panicking deferred Drop + normal deferred Drop.
+  let udb = unsync::Radex::<ClonePanicSchema>::default();
+  let unsync_commit_dropped = Arc::new(AtomicBool::new(false));
+  let ures_commit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = udb.write();
+    tx.panic_on_commit = true;
+    let keep_flag = FlagOnDrop(Arc::clone(&unsync_commit_dropped));
+    let panic_cap = PanicOnDrop("unsync-commit-deferred-drop-boom");
+    tx.defer(move || {
+      let _keep = &keep_flag;
+    });
+    tx.defer(move || {
+      let _keep = &panic_cap;
+    });
+    tx.commit();
+  }));
+  assert_eq!(
+    ures_commit.unwrap_err().downcast_ref::<&str>(),
+    Some(&"pre-pub-commit-boom")
+  );
+  assert!(unsync_commit_dropped.load(Ordering::SeqCst));
+  assert_eq!(udb.snapshot().inner.version, 0);
+
+  // 2b. unsync::Radex: next.clone() panics + panicking next Drop + panicking deferred Drop.
+  let unsync_clone_dropped = Arc::new(AtomicBool::new(false));
+  let ures_clone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = udb.write();
+    tx.panic_on_clone.store(true, Ordering::SeqCst);
+    let keep_flag = FlagOnDrop(Arc::clone(&unsync_clone_dropped));
+    let panic_cap = PanicOnDrop("unsync-clone-deferred-drop-boom");
+    tx.defer(move || {
+      let _keep = &keep_flag;
+    });
+    tx.defer(move || {
+      let _keep = &panic_cap;
+    });
+    tx.commit();
+  }));
+  assert_eq!(
+    ures_clone.unwrap_err().downcast_ref::<&str>(),
+    Some(&"pre-pub-clone-boom")
+  );
+  assert!(unsync_clone_dropped.load(Ordering::SeqCst));
+  assert_eq!(udb.snapshot().inner.version, 0);
+
+  // 2c. unsync::Radex: stale-generation panic + panicking txn Drop + panicking deferred Drop.
+  let unsync_stale_dropped = Arc::new(AtomicBool::new(false));
+  let w1 = udb.write();
+  let mut w2 = udb.write();
+  w1.commit();
+  let ures_stale = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    w2.panic_txn_drop = true;
+    let keep_flag = FlagOnDrop(Arc::clone(&unsync_stale_dropped));
+    let panic_cap = PanicOnDrop("unsync-stale-deferred-drop-boom");
+    w2.defer(move || {
+      let _keep = &keep_flag;
+    });
+    w2.defer(move || {
+      let _keep = &panic_cap;
+    });
+    w2.commit();
+  }));
+  assert!(ures_stale.is_err());
+  assert!(unsync_stale_dropped.load(Ordering::SeqCst));
+  assert_eq!(udb.snapshot().inner.version, 1);
+}

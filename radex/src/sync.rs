@@ -11,8 +11,8 @@ use arc_swap::ArcSwap;
 
 use crate::Schema;
 pub use crate::{
-  Bucket, BucketIter, BucketedIter, MultiIndex, MultiIndexTxn, RowIter, SecondaryIndex,
-  SecondaryIndexTxn, Table, TableTxn, UniqueIndex, UniqueIndexTxn,
+  Bucket, BucketIter, BucketedIter, ExactBucketIter, MultiIndex, MultiIndexTxn, RowIter,
+  SecondaryIndex, SecondaryIndexTxn, Table, TableTxn, UniqueIndex, UniqueIndexTxn,
 };
 
 /// A lock-free MVCC in-memory database parameterized over a typed database state `S`.
@@ -116,15 +116,27 @@ impl<'a, S: Schema> Txn<'a, S> {
   /// can observe the new snapshot, and deferred callbacks run in LIFO order after the writer lock
   /// has been released.
   pub fn commit(self) -> Arc<S> {
-    // Bind in explicit reverse-drop order so if `S::commit(txn)` panics before publication,
-    // `_guard` drops first (releasing the writer mutex) before `base` and `deferred` captures
-    // are destroyed.
-    let deferred = self.deferred;
-    let base = self.base;
-    let db = self.db;
-    let _guard = self._guard;
-    let txn = self.txn;
-    let next = Arc::new(S::commit(txn));
+    let Self {
+      db,
+      _guard,
+      base,
+      txn,
+      deferred,
+    } = self;
+    let next =
+      match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Arc::new(S::commit(txn)))) {
+        Ok(next) => next,
+        Err(payload) => {
+          // Release the writer mutex before dropping `base` and uninvoked deferred captures so
+          // capture destructors cannot deadlock on `db.write()` and panicking destructors cannot
+          // abort the unwind.
+          drop(_guard);
+          let mut first_panic = Some(payload);
+          crate::catch_first_panic(&mut first_panic, || drop(base));
+          crate::drop_deferred_lifo(deferred, &mut first_panic);
+          std::panic::resume_unwind(first_panic.expect("pre-publication panic payload preserved"));
+        }
+      };
     let prev = db.state.swap(Arc::clone(&next));
     let mut first_panic = None;
     #[cfg(feature = "watch")]

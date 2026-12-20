@@ -251,8 +251,28 @@ macro_rules! define_bucket_core {
       Tree(TreeIter<'a, Row>),
     }
 
+    impl<Row> Clone for BucketIterInner<'_, Row> {
+      #[inline]
+      fn clone(&self) -> Self {
+        match self {
+          Self::Single(slot) => Self::Single(*slot),
+          Self::Small(iter) => Self::Small(iter.clone()),
+          Self::Tree(iter) => Self::Tree(iter.clone()),
+        }
+      }
+    }
+
     pub(crate) struct BucketIterCore<'a, Row> {
       inner: BucketIterInner<'a, Row>,
+    }
+
+    impl<Row> Clone for BucketIterCore<'_, Row> {
+      #[inline]
+      fn clone(&self) -> Self {
+        Self {
+          inner: self.inner.clone(),
+        }
+      }
     }
 
     impl<'a, Row> Iterator for BucketIterCore<'a, Row> {

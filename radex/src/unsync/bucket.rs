@@ -1,4 +1,4 @@
-use core::iter::FusedIterator;
+use core::{fmt, iter::FusedIterator};
 
 use cheap_clone::CheapClone;
 use iradix::RadixKey;
@@ -139,6 +139,21 @@ impl<'a, Row> IntoIterator for &'a Bucket<Row> {
 /// Iterator over rows stored in an [`unsync::Bucket`](Bucket).
 pub struct BucketIter<'a, Row> {
   core: unsync_core::BucketIterCore<'a, Row>,
+}
+
+impl<Row> Clone for BucketIter<'_, Row> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      core: self.core.clone(),
+    }
+  }
+}
+
+impl<Row: fmt::Debug> fmt::Debug for BucketIter<'_, Row> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_list().entries(self.clone()).finish()
+  }
 }
 
 impl<'a, Row> Iterator for BucketIter<'a, Row> {

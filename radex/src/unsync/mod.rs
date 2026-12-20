@@ -10,7 +10,7 @@ mod iter;
 mod table;
 
 use core::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   ops::{Deref, DerefMut},
 };
 use std::{boxed::Box, vec::Vec};
@@ -19,10 +19,16 @@ pub use bucket::{Bucket, BucketIter};
 pub use index::{
   MultiIndex, MultiIndexTxn, SecondaryIndex, SecondaryIndexTxn, UniqueIndex, UniqueIndexTxn,
 };
-pub use iter::{BucketedIter, RowIter};
+pub use iter::{BucketedIter, ExactBucketIter, RowIter};
 pub use table::{Table, TableTxn};
 
 use crate::Schema;
+
+#[cold]
+#[inline(never)]
+const fn stale_commit() -> ! {
+  panic!("cannot commit stale unsync transaction: database was modified since transaction began")
+}
 
 /// A single-threaded MVCC in-memory database usable in `no_std + alloc`, WASM, and
 /// thread-per-core architectures without atomic synchronization overhead.
@@ -31,6 +37,7 @@ use crate::Schema;
 /// operations that clone snapshots or execute transactions.
 pub struct Radex<S> {
   state: RefCell<S>,
+  generation: Cell<u64>,
 }
 
 impl<S> Radex<S> {
@@ -38,6 +45,7 @@ impl<S> Radex<S> {
   pub const fn new(initial: S) -> Self {
     Self {
       state: RefCell::new(initial),
+      generation: Cell::new(0),
     }
   }
 }
@@ -54,12 +62,18 @@ impl<S: Schema + Clone> Radex<S> {
   /// Begins a write transaction against the current snapshot.
   ///
   /// Dropping the returned [`Txn`] without calling [`commit`](Txn::commit) aborts
-  /// all staged mutations and discards deferred callbacks.
+  /// all staged mutations and discards deferred callbacks. Overlapping transactions may be opened
+  /// and aborted freely, but committing a transaction after another transaction has already
+  /// committed panics without modifying the database state.
   pub fn write(&self) -> Txn<'_, S> {
-    let base = self.snapshot();
+    let (base_gen, base) = {
+      let state = self.state.borrow();
+      (self.generation.get(), state.clone())
+    };
     let txn = base.begin();
     Txn {
       db: self,
+      base_gen,
       base,
       txn,
       deferred: Vec::new(),
@@ -73,12 +87,15 @@ impl<S: Default> Default for Radex<S> {
   }
 }
 
+type DeferredCallback<'a> = Box<dyn FnOnce() + 'a>;
+
 /// An active single-threaded write transaction on [`unsync::Radex`](Radex).
 pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
+  base_gen: u64,
   base: S,
   txn: S::Txn,
-  deferred: Vec<Box<dyn FnOnce() + 'a>>,
+  deferred: Vec<DeferredCallback<'a>>,
 }
 
 impl<'a, S: Schema> Txn<'a, S> {
@@ -107,23 +124,84 @@ impl<'a, S: Schema> Txn<'a, S> {
   }
 }
 
-impl<S: Schema + Clone> Txn<'_, S> {
+impl<'a, S: Schema + Clone> Txn<'a, S> {
   /// Commits and publishes the transaction, returning the new snapshot.
   ///
   /// Follows **commit -> publish -> notify -> defer**: deferred callbacks run in LIFO order after
   /// the new snapshot is published and the internal `RefCell` borrow is released.
+  ///
+  /// # Panics
+  ///
+  /// Panics before modifying the database state if another transaction has already committed since
+  /// this transaction began.
   pub fn commit(self) -> S {
     let Self {
       db,
+      base_gen,
       base,
       txn,
       deferred,
     } = self;
-    let next = S::commit(txn);
-    let published = next.clone();
-    let prev = core::mem::replace(&mut *db.state.borrow_mut(), published);
     #[cfg(feature = "std")]
     {
+      let abort_pre_publish = |mut first_panic: Option<crate::PanicPayload>,
+                               txn: Option<S::Txn>,
+                               published: Option<S>,
+                               next: Option<S>,
+                               base: S,
+                               deferred: Vec<DeferredCallback<'a>>|
+       -> ! {
+        crate::catch_first_panic(&mut first_panic, || drop(txn));
+        crate::catch_first_panic(&mut first_panic, || drop(published));
+        crate::catch_first_panic(&mut first_panic, || drop(next));
+        crate::catch_first_panic(&mut first_panic, || drop(base));
+        crate::drop_deferred_lifo(deferred, &mut first_panic);
+        std::panic::resume_unwind(first_panic.expect("pre-publication panic payload preserved"));
+      };
+
+      let next_gen = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if db.generation.get() != base_gen {
+          stale_commit();
+        }
+        base_gen
+          .checked_add(1)
+          .expect("unsync transaction generation overflow")
+      })) {
+        Ok(next_gen) => next_gen,
+        Err(payload) => abort_pre_publish(Some(payload), Some(txn), None, None, base, deferred),
+      };
+
+      let next = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(txn))) {
+        Ok(next) => next,
+        Err(payload) => abort_pre_publish(Some(payload), None, None, None, base, deferred),
+      };
+
+      let mut published =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| next.clone())) {
+          Ok(published) => Some(published),
+          Err(payload) => abort_pre_publish(Some(payload), None, None, Some(next), base, deferred),
+        };
+
+      let prev = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut state = db.state.borrow_mut();
+        if db.generation.get() != base_gen {
+          drop(state);
+          stale_commit();
+        }
+        let prev = core::mem::replace(
+          &mut *state,
+          published.take().expect("published snapshot present"),
+        );
+        db.generation.set(next_gen);
+        drop(state);
+        prev
+      })) {
+        Ok(prev) => prev,
+        Err(payload) => {
+          abort_pre_publish(Some(payload), None, published, Some(next), base, deferred)
+        }
+      };
+
       let mut first_panic = None;
       #[cfg(feature = "watch")]
       crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));
@@ -134,9 +212,28 @@ impl<S: Schema + Clone> Txn<'_, S> {
         crate::catch_first_panic(&mut resume, || drop(next));
         std::panic::resume_unwind(resume.expect("first panic payload preserved"));
       }
+      next
     }
     #[cfg(not(feature = "std"))]
     {
+      if db.generation.get() != base_gen {
+        stale_commit();
+      }
+      let next_gen = base_gen
+        .checked_add(1)
+        .expect("unsync transaction generation overflow");
+      let next = S::commit(txn);
+      let published = next.clone();
+      let prev = {
+        let mut state = db.state.borrow_mut();
+        if db.generation.get() != base_gen {
+          drop(state);
+          stale_commit();
+        }
+        let prev = core::mem::replace(&mut *state, published);
+        db.generation.set(next_gen);
+        prev
+      };
       // Construct the guard before moving `prev` and `base` into the inner block so both old
       // snapshots finish dropping before deferred callbacks drain on unwind.
       let deferred_guard = crate::DeferredLifoGuard::new(deferred, |f| f());
@@ -148,8 +245,8 @@ impl<S: Schema + Clone> Txn<'_, S> {
         drop(old_base);
       }
       deferred_guard.run();
+      next
     }
-    next
   }
 }
 
