@@ -9,6 +9,15 @@ use radex::{
 #[cfg(feature = "std")]
 use radex::{MultiIndex, MultiKeyExtractor};
 
+#[cfg(feature = "std")]
+const fn deadlock_timeout() -> std::time::Duration {
+  if cfg!(miri) {
+    std::time::Duration::from_secs(600)
+  } else {
+    std::time::Duration::from_secs(60)
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Obj {
   id: String,
@@ -1814,7 +1823,6 @@ fn unsync_table_phase2_panic_retains_staged_rows_until_abort() {
 #[test]
 fn sync_bulk_deletions_defer_reentrant_row_drops_until_after_unlock() {
   use core::sync::atomic::{AtomicUsize, Ordering};
-  use std::time::Duration;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -1966,7 +1974,7 @@ fn sync_bulk_deletions_defer_reentrant_row_drops_until_after_unlock() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("reentrant bulk-delete destructors deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -1975,7 +1983,6 @@ fn sync_bulk_deletions_defer_reentrant_row_drops_until_after_unlock() {
 #[test]
 fn sync_replacement_update_panic_retains_displaced_row_until_after_unlock() {
   use core::sync::atomic::{AtomicBool, Ordering};
-  use std::time::Duration;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -2102,7 +2109,7 @@ fn sync_replacement_update_panic_retains_displaced_row_until_after_unlock() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("displaced replacement row deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -2111,7 +2118,6 @@ fn sync_replacement_update_panic_retains_displaced_row_until_after_unlock() {
 #[test]
 fn derived_schema_invalidated_commit_unlocks_before_dropping_other_tables() {
   use core::sync::atomic::{AtomicBool, Ordering};
-  use std::time::Duration;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -2201,7 +2207,7 @@ fn derived_schema_invalidated_commit_unlocks_before_dropping_other_tables() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("derived invalidated commit deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -2429,7 +2435,7 @@ fn implicit_txn_drop_isolates_panicking_staged_row_during_active_unwind() {
 #[test]
 fn sync_panicking_index_or_second_table_commit_unlocks_before_dropping_rows() {
   use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::{sync::Weak, time::Duration};
+  use std::sync::Weak;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -2606,7 +2612,7 @@ fn sync_panicking_index_or_second_table_commit_unlocks_before_dropping_rows() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("panicking index/table commit deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -2615,7 +2621,7 @@ fn sync_panicking_index_or_second_table_commit_unlocks_before_dropping_rows() {
 #[test]
 fn minimal_manual_schema_without_extra_hooks_defers_drops_past_unlock() {
   use core::sync::atomic::{AtomicUsize, Ordering};
-  use std::{sync::Weak, time::Duration};
+  use std::sync::Weak;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -2736,7 +2742,7 @@ fn minimal_manual_schema_without_extra_hooks_defers_drops_past_unlock() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("minimal manual schema deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -2745,7 +2751,7 @@ fn minimal_manual_schema_without_extra_hooks_defers_drops_past_unlock() {
 #[test]
 fn inline_cheap_clone_rows_never_drop_under_writer_lock_across_all_indexes() {
   use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::{sync::Weak, time::Duration};
+  use std::sync::Weak;
 
   use radex::UniqueIndex;
 
@@ -3016,7 +3022,7 @@ fn inline_cheap_clone_rows_never_drop_under_writer_lock_across_all_indexes() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("inline CheapClone row destructor deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -3229,7 +3235,7 @@ fn committed_table_and_index_txns_panic_cleanly_on_reuse() {
 #[test]
 fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
   use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::{sync::Weak, time::Duration};
+  use std::sync::Weak;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -3399,7 +3405,7 @@ fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("panicking index clone during commit deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -3408,7 +3414,7 @@ fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
 #[test]
 fn sync_bucket_comparison_and_clone_panics_keep_inline_rows_alive_until_unlock() {
   use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::{sync::Weak, time::Duration};
+  use std::sync::Weak;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -3660,7 +3666,7 @@ fn sync_bucket_comparison_and_clone_panics_keep_inline_rows_alive_until_unlock()
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("bucket comparison/clone panic deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -3669,7 +3675,7 @@ fn sync_bucket_comparison_and_clone_panics_keep_inline_rows_alive_until_unlock()
 #[test]
 fn sync_indexed_remove_prefix_panic_drops_zero_rows_under_writer_lock() {
   use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::{sync::Weak, time::Duration};
+  use std::sync::Weak;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -3838,7 +3844,7 @@ fn sync_indexed_remove_prefix_panic_drops_zero_rows_under_writer_lock() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("indexed remove_prefix panic deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -3847,7 +3853,7 @@ fn sync_indexed_remove_prefix_panic_drops_zero_rows_under_writer_lock() {
 #[test]
 fn sync_clean_validation_rejection_and_panic_defer_candidate_txn_until_unlock() {
   use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::{sync::Weak, time::Duration};
+  use std::sync::Weak;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -4068,7 +4074,7 @@ fn sync_clean_validation_rejection_and_panic_defer_candidate_txn_until_unlock() 
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("clean-validation candidate drop deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -4077,7 +4083,7 @@ fn sync_clean_validation_rejection_and_panic_defer_candidate_txn_until_unlock() 
 #[test]
 fn sync_phase1_key_and_validation_panics_defer_incoming_row_until_unlock() {
   use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::{sync::Weak, time::Duration};
+  use std::sync::Weak;
 
   let (done_tx, done_rx) = std::sync::mpsc::channel();
   let handle = std::thread::spawn(move || {
@@ -4298,7 +4304,7 @@ fn sync_phase1_key_and_validation_panics_defer_incoming_row_until_unlock() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(60))
+    .recv_timeout(deadlock_timeout())
     .expect("phase-1 incoming row drop deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
