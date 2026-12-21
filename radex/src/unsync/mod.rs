@@ -322,11 +322,17 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
         prev
       };
       let guard = crate::DeferredLifoGuard::new(deferred.into_vec(), |f| f());
-      #[cfg(feature = "watch")]
-      next.notify_changes_since(&prev);
-      drop(prev);
-      drop(txn);
-      drop(base);
+      {
+        // Bind `prev_snap`, `committed_txn`, and `base_snap` inside an inner scope after `guard`
+        // so that even if `notify_changes_since` unwinds, all three drop before `guard` runs
+        // deferred callbacks.
+        let (base_snap, committed_txn, prev_snap) = (base, txn, prev);
+        #[cfg(feature = "watch")]
+        next.notify_changes_since(&prev_snap);
+        drop(prev_snap);
+        drop(committed_txn);
+        drop(base_snap);
+      }
       guard.run();
       next
     }
