@@ -1614,8 +1614,37 @@ fn interrupted_bulk_delete_invalidates_table_txn_on_both_backends() {
     }
   }
 
-  // Sync Table: hold a mutable borrow on `sec` so `clear()` panics mid-removal;
-  // catching the panic must leave the transaction invalidated and uncommittable.
+  // Custom index lacking bulk-clear exercises per-row `clear()` removal panic invalidation.
+  #[derive(Clone, Default)]
+  struct CustomGuardIndex;
+  impl radex::TableIndex<GuardRow, GuardPk> for CustomGuardIndex {
+    type Txn = ();
+    fn begin(&self) -> Self::Txn {}
+    fn validate_insert(_txn: &Self::Txn, _pk: &[u8], _row: &GuardRow) -> Result<(), Error> {
+      Ok(())
+    }
+    fn validate_update(
+      _txn: &Self::Txn,
+      _pk: &[u8],
+      _old: &GuardRow,
+      _new: &GuardRow,
+    ) -> Result<(), Error> {
+      Ok(())
+    }
+    fn apply_insert(_txn: &mut Self::Txn, _pk: &[u8], _row: &GuardRow) {}
+    fn apply_update(_txn: &mut Self::Txn, _pk: &[u8], _old: &GuardRow, _new: &GuardRow) {}
+    fn remove(_txn: &mut Self::Txn, _pk: &[u8], old: &GuardRow) {
+      let _ = old.sec.borrow_mut();
+    }
+    fn commit(_txn: &mut Self::Txn) -> Self {
+      Self
+    }
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  // Sync Table with built-in SecondaryIndex: `clear()` clears in O(1) without calling extractors,
+  // while `remove_prefix()` panics mid-removal and leaves the transaction invalidated.
   let sec = Rc::new(RefCell::new(77));
   let table = Table::<GuardRow, GuardPk, SecondaryIndex<GuardRow, GuardSec>>::new();
   let mut tx = table.txn();
@@ -1626,10 +1655,20 @@ fn interrupted_bulk_delete_invalidates_table_txn_on_both_backends() {
   .unwrap();
   let snap = tx.commit();
 
+  {
+    let mut tx_clear = snap.txn();
+    let _held = sec.borrow_mut();
+    assert_eq!(tx_clear.clear(), 1);
+    drop(_held);
+    let cleared = tx_clear.commit();
+    assert!(cleared.is_empty());
+    assert!(cleared.indexes().is_empty());
+  }
+
   let mut tx = snap.txn();
   let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let _held = sec.borrow_mut();
-    tx.clear();
+    tx.remove_prefix("a-");
   }));
   assert!(panic_res.is_err());
   assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.len())).is_err());
@@ -1637,16 +1676,38 @@ fn interrupted_bulk_delete_invalidates_table_txn_on_both_backends() {
   assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.get("a-1"))).is_err());
   assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.commit())).is_err());
 
-  // Dropping an invalidated transaction without committing must abort cleanly (no double panic).
-  let mut tx_drop = snap.txn();
+  // Sync Table with custom index: `clear()` panics mid-removal and leaves the transaction
+  // invalidated; dropping an invalidated transaction without committing aborts cleanly.
+  let ctable = Table::<GuardRow, GuardPk, CustomGuardIndex>::new();
+  let mut ctx = ctable.txn();
+  ctx
+    .insert(GuardRow {
+      id: "a-1",
+      sec: Rc::clone(&sec),
+    })
+    .unwrap();
+  let csnap = ctx.commit();
+
+  let mut tx_clear_panic = csnap.txn();
+  let clear_panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _held = sec.borrow_mut();
+    tx_clear_panic.clear();
+  }));
+  assert!(clear_panic_res.is_err());
+  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx_clear_panic.len())).is_err());
+  assert!(
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx_clear_panic.commit())).is_err()
+  );
+
+  let mut tx_drop = csnap.txn();
   let drop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let _held = sec.borrow_mut();
-    tx_drop.remove_prefix("a-");
+    tx_drop.clear();
   }));
   assert!(drop_res.is_err());
   drop(tx_drop);
 
-  // Unsync Table: same guarantee for `remove_prefix()` and `clear()`.
+  // Unsync Table: same guarantees for built-in `clear()` / `remove_prefix()` and custom `clear()`.
   let utable =
     unsync::Table::<GuardRow, GuardPk, unsync::SecondaryIndex<GuardRow, GuardSec>>::new();
   let mut utx = utable.txn();
@@ -1658,6 +1719,16 @@ fn interrupted_bulk_delete_invalidates_table_txn_on_both_backends() {
     .unwrap();
   let usnap = utx.commit();
 
+  {
+    let mut utx_clear = usnap.txn();
+    let _held = sec.borrow_mut();
+    assert_eq!(utx_clear.clear(), 1);
+    drop(_held);
+    let cleared = utx_clear.commit();
+    assert!(cleared.is_empty());
+    assert!(cleared.indexes().is_empty());
+  }
+
   let mut utx = usnap.txn();
   let upanic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let _held = sec.borrow_mut();
@@ -1667,7 +1738,17 @@ fn interrupted_bulk_delete_invalidates_table_txn_on_both_backends() {
   assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| utx.len())).is_err());
   assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| utx.commit())).is_err());
 
-  let mut utx_drop = usnap.txn();
+  let uctable = unsync::Table::<GuardRow, GuardPk, CustomGuardIndex>::new();
+  let mut uctx = uctable.txn();
+  uctx
+    .insert(GuardRow {
+      id: "a-1",
+      sec: Rc::clone(&sec),
+    })
+    .unwrap();
+  let ucsnap = uctx.commit();
+
+  let mut utx_drop = ucsnap.txn();
   let udrop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let _held = sec.borrow_mut();
     utx_drop.clear();
