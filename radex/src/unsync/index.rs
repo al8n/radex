@@ -1153,7 +1153,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
           let extracted = Pk::extract(old);
           pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
         }
-        Self::remove(txn, &pk_buf, old);
+        <Self as TableIndex<Row, Pk>>::remove(txn, &pk_buf, old);
       }
       pk_buf.drop_now();
       return;
@@ -1625,7 +1625,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
           let extracted = Pk::extract(old);
           pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
         }
-        Self::remove(txn, &pk_buf, old);
+        <Self as TableIndex<Row, Pk>>::remove(txn, &pk_buf, old);
       }
       pk_buf.drop_now();
       return;
