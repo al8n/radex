@@ -1620,20 +1620,20 @@ fn interrupted_bulk_delete_invalidates_table_txn_on_both_backends() {
   impl radex::TableIndex<GuardRow, GuardPk> for CustomGuardIndex {
     type Txn = ();
     fn begin(&self) -> Self::Txn {}
-    fn validate_insert(_txn: &Self::Txn, _pk: &[u8], _row: &GuardRow) -> Result<(), Error> {
+    fn validate_insert(_txn: &Self::Txn, _pk: &[char], _row: &GuardRow) -> Result<(), Error> {
       Ok(())
     }
     fn validate_update(
       _txn: &Self::Txn,
-      _pk: &[u8],
+      _pk: &[char],
       _old: &GuardRow,
       _new: &GuardRow,
     ) -> Result<(), Error> {
       Ok(())
     }
-    fn apply_insert(_txn: &mut Self::Txn, _pk: &[u8], _row: &GuardRow) {}
-    fn apply_update(_txn: &mut Self::Txn, _pk: &[u8], _old: &GuardRow, _new: &GuardRow) {}
-    fn remove(_txn: &mut Self::Txn, _pk: &[u8], old: &GuardRow) {
+    fn apply_insert(_txn: &mut Self::Txn, _pk: &[char], _row: &GuardRow) {}
+    fn apply_update(_txn: &mut Self::Txn, _pk: &[char], _old: &GuardRow, _new: &GuardRow) {}
+    fn remove(_txn: &mut Self::Txn, _pk: &[char], old: &GuardRow) {
       let _ = old.sec.borrow_mut();
     }
     fn commit(_txn: &mut Self::Txn) -> Self {
