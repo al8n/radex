@@ -228,18 +228,20 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
         Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
       };
 
-      let next = match {
+      let next = {
         let _pause = crate::DropScopePauseGuard::enter();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn)))
-      } {
+      };
+      let next = match next {
         Ok(next) => next,
         Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
       };
 
-      let mut published = match {
+      let published = {
         let _pause = crate::DropScopePauseGuard::enter();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| next.clone()))
-      } {
+      };
+      let mut published = match published {
         Ok(published) => Some(published),
         Err(payload) => {
           let mut first_panic = Some(payload);

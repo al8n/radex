@@ -167,10 +167,11 @@ impl<'a, S: Schema> Txn<'a, S> {
 
     // Commit by mutable reference so `txn` stays owned here across both normal commits and panics;
     // the writer mutex is always released before `txn`, `prev`, `base`, or deferred captures drop.
-    let committed = match {
+    let committed = {
       let _pause = crate::DropScopePauseGuard::enter();
       std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn)))
-    } {
+    };
+    let committed = match committed {
       Ok(committed) => committed,
       Err(payload) => {
         drop(guard);

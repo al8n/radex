@@ -2353,7 +2353,7 @@ fn run_nested_derived_teardown_mode(mode: &str) {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
           let mut tx = db.write();
           tx.defer(move || {
-            let _ = snap;
+            drop(snap);
           });
           armed_id.store(target_id, Ordering::SeqCst);
           if use_explicit_abort {
@@ -2419,7 +2419,7 @@ fn run_nested_derived_teardown_mode(mode: &str) {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
           let mut tx = db.write();
           tx.defer(move || {
-            let _ = snap;
+            drop(snap);
           });
           armed_id.store(target_id, Ordering::SeqCst);
           if use_explicit_abort {
@@ -2933,7 +2933,7 @@ fn nested_derived_schema_and_table_index_teardown_isolated() {
           let mut tx2 = other_sync.write();
           let cap = PanicCapture;
           tx2.defer(move || {
-            let _ = cap;
+            drop(cap);
           });
           tx2.abort();
         }));
@@ -2950,7 +2950,7 @@ fn nested_derived_schema_and_table_index_teardown_isolated() {
           let mut tx2 = other_unsync.write();
           let cap = PanicCapture;
           tx2.defer(move || {
-            let _ = cap;
+            drop(cap);
           });
           tx2.abort();
         }));
