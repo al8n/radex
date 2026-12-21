@@ -951,6 +951,7 @@ fn unsync_deferred_drop_preserves_lifo_order_after_capture_panic() {
 fn sync_table_phase2_panic_invalidates_txn_and_preserves_committed_state() {
   use core::sync::atomic::{AtomicBool, Ordering};
 
+  #[derive(Debug)]
   struct TrackedRow {
     id: u64,
     panic_on_extract: bool,
@@ -1101,6 +1102,7 @@ fn sync_table_phase2_panic_invalidates_txn_and_preserves_committed_state() {
 fn unsync_table_phase2_panic_invalidates_txn_and_preserves_committed_state() {
   use core::cell::Cell;
 
+  #[derive(Debug)]
   struct UnsyncTrackedRow {
     id: u64,
     panic_on_extract: bool,
@@ -1281,13 +1283,13 @@ fn standalone_builtin_index_txn_invalidates_after_mid_mutation_panic() {
   let pk2 = 2u64.to_be_bytes();
 
   macro_rules! check_index_invalidation {
-    ($idx:expr) => {{
-      let idx = $idx;
-      let mut txn = TableIndex::<PanicRow, PanicRowPk>::begin(&idx);
-      TableIndex::<PanicRow, PanicRowPk>::apply_insert(&mut txn, &pk1, &ok_row);
+    ($ty:ty, $idx:expr) => {{
+      let idx: $ty = $idx;
+      let mut txn = <$ty as TableIndex<PanicRow, PanicRowPk>>::begin(&idx);
+      <$ty as TableIndex<PanicRow, PanicRowPk>>::apply_insert(&mut txn, &pk1, &ok_row);
       assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-          TableIndex::<PanicRow, PanicRowPk>::apply_insert(&mut txn, &pk2, &bad_row);
+          <$ty as TableIndex<PanicRow, PanicRowPk>>::apply_insert(&mut txn, &pk2, &bad_row);
         }))
         .is_err()
       );
@@ -1299,35 +1301,55 @@ fn standalone_builtin_index_txn_invalidates_after_mid_mutation_panic() {
       );
       assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-          let _ = TableIndex::<PanicRow, PanicRowPk>::validate_insert(&txn, &pk1, &ok_row);
+          let _ = <$ty as TableIndex<PanicRow, PanicRowPk>>::validate_insert(&txn, &pk1, &ok_row);
         }))
         .is_err()
       );
       assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-          let _ = TableIndex::<PanicRow, PanicRowPk>::validate_update(&txn, &pk1, &ok_row, &ok_row);
+          let _ = <$ty as TableIndex<PanicRow, PanicRowPk>>::validate_update(
+            &txn, &pk1, &ok_row, &ok_row,
+          );
         }))
         .is_err()
       );
       assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-          TableIndex::<PanicRow, PanicRowPk>::remove(&mut txn, &pk1, &ok_row);
+          <$ty as TableIndex<PanicRow, PanicRowPk>>::remove(&mut txn, &pk1, &ok_row);
         }))
         .is_err()
       );
       assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-          let _ = TableIndex::<PanicRow, PanicRowPk>::commit(txn);
+          let _ = <$ty as TableIndex<PanicRow, PanicRowPk>>::commit(txn);
         }))
         .is_err()
       );
     }};
   }
 
-  check_index_invalidation!(UniqueIndex::<PanicRow, PanicSingleKey>::new());
-  check_index_invalidation!(SecondaryIndex::<PanicRow, PanicSingleKey>::new());
-  check_index_invalidation!(MultiIndex::<PanicRow, PanicMultiKey>::new());
-  check_index_invalidation!(unsync::UniqueIndex::<PanicRow, PanicSingleKey>::new());
-  check_index_invalidation!(unsync::SecondaryIndex::<PanicRow, PanicSingleKey>::new());
-  check_index_invalidation!(unsync::MultiIndex::<PanicRow, PanicMultiKey>::new());
+  check_index_invalidation!(
+    UniqueIndex<PanicRow, PanicSingleKey>,
+    UniqueIndex::<PanicRow, PanicSingleKey>::new()
+  );
+  check_index_invalidation!(
+    SecondaryIndex<PanicRow, PanicSingleKey>,
+    SecondaryIndex::<PanicRow, PanicSingleKey>::new()
+  );
+  check_index_invalidation!(
+    MultiIndex<PanicRow, PanicMultiKey>,
+    MultiIndex::<PanicRow, PanicMultiKey>::new()
+  );
+  check_index_invalidation!(
+    unsync::UniqueIndex<PanicRow, PanicSingleKey>,
+    unsync::UniqueIndex::<PanicRow, PanicSingleKey>::new()
+  );
+  check_index_invalidation!(
+    unsync::SecondaryIndex<PanicRow, PanicSingleKey>,
+    unsync::SecondaryIndex::<PanicRow, PanicSingleKey>::new()
+  );
+  check_index_invalidation!(
+    unsync::MultiIndex<PanicRow, PanicMultiKey>,
+    unsync::MultiIndex::<PanicRow, PanicMultiKey>::new()
+  );
 }
