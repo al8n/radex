@@ -216,7 +216,7 @@ impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
 /// Active write transaction handle for an [`unsync::UniqueIndex`](UniqueIndex).
 pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
   state: UnsyncIndexState<<E::Key as RadixKey>::Owned, Row>,
-  roots: RetainedIndexRoots<Radix<<E::Key as RadixKey>::Owned, Row>>,
+  pub(crate) roots: RetainedIndexRoots<Radix<<E::Key as RadixKey>::Owned, Row>>,
   deferred_rows: DeferredRows<Row>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
@@ -436,6 +436,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
       unreachable!()
     };
     txn.state = Some(IndexTxnState::Committed {
+      #[cfg(feature = "watch")]
+      _dropped_txn: None,
       _snapshot: trie.clone(),
     });
     Self {
@@ -464,11 +466,11 @@ fn unique_txn_remove<K, Row>(
       return;
     };
     if trie.descendants_inclusive(key).nth(1).is_none() {
-      let unchanged = roots
-        .base()
-        .and_then(|base| base.get(key))
+      let retained = roots
+        .latest_snapshot()
+        .and_then(|snap| snap.get(key))
         .is_some_and(|orig| core::ptr::eq(orig, cur));
-      if !unchanged {
+      if !retained {
         roots.push_deferred(trie.clone());
       }
       let _ = trie.delete_prefix(key);
@@ -496,9 +498,10 @@ fn bucket_txn_insert<Row, Pk, K>(
 {
   let next = if let Some(cur) = trie.get(key) {
     let clone_without_remove = cur.len() == 1
+      || core::mem::needs_drop::<K::Owned>()
       || roots
-        .base()
-        .and_then(|base| base.get(key))
+        .latest_snapshot()
+        .and_then(|snap| snap.get(key))
         .is_some_and(|orig| core::ptr::eq(orig, cur));
     if clone_without_remove {
       let cloned = cur.clone();
@@ -522,10 +525,8 @@ fn bucket_txn_insert<Row, Pk, K>(
   } else {
     Bucket::single(row.cheap_clone())
   };
-  if let Some(replaced) = trie.insert(key, next)
-    && let Some(single_row) = replaced.into_single()
-  {
-    deferred_rows.push(single_row);
+  if let Some(replaced) = trie.insert(key, next) {
+    scratch.push_deferred_bucket(replaced);
   }
 }
 
@@ -549,27 +550,29 @@ fn bucket_txn_remove<Row, Pk, K>(
   if is_singleton && !cur.contains_pk::<Pk>(pk) {
     return;
   }
-  let unchanged = roots
-    .base()
-    .and_then(|base| base.get(key))
+  let retained = roots
+    .latest_snapshot()
+    .and_then(|snap| snap.get(key))
     .is_some_and(|orig| core::ptr::eq(orig, cur));
   if is_singleton {
     if trie.descendants_inclusive(key).nth(1).is_none() {
       let needs_root_defer = core::mem::needs_drop::<Row>() || core::mem::needs_drop::<K::Owned>();
-      if needs_root_defer && !unchanged {
+      if needs_root_defer && !retained {
         roots.push_deferred(trie.clone());
       }
       let _ = trie.delete_prefix(key);
       return;
     }
-  } else if unchanged {
+  } else if retained || core::mem::needs_drop::<K::Owned>() {
     let cloned = cur.clone();
     scratch.set_bucket(cloned);
     if let Some(old) = scratch.remove_in_place::<Pk, _>(pk) {
       deferred_rows.push(old);
     }
-    if let Some(remaining) = scratch.take_bucket() {
-      let _ = trie.insert(key, remaining);
+    if let Some(remaining) = scratch.take_bucket()
+      && let Some(replaced) = trie.insert(key, remaining)
+    {
+      scratch.push_deferred_bucket(replaced);
     }
     return;
   }
@@ -578,8 +581,10 @@ fn bucket_txn_remove<Row, Pk, K>(
     if let Some(old) = scratch.remove_in_place::<Pk, _>(pk) {
       deferred_rows.push(old);
     }
-    if let Some(remaining) = scratch.take_bucket() {
-      let _ = trie.insert(key, remaining);
+    if let Some(remaining) = scratch.take_bucket()
+      && let Some(replaced) = trie.insert(key, remaining)
+    {
+      scratch.push_deferred_bucket(replaced);
     }
   }
 }
@@ -1006,6 +1011,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
       unreachable!()
     };
     txn.state = Some(IndexTxnState::Committed {
+      #[cfg(feature = "watch")]
+      _dropped_txn: None,
       _snapshot: trie.clone(),
     });
     Self {
@@ -1232,7 +1239,7 @@ impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
 pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
   state: UnsyncIndexState<<E::Key as RadixKey>::Owned, Bucket<Row>>,
   scratch: BucketScratch<Row>,
-  roots: RetainedIndexRoots<Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>>,
+  pub(crate) roots: RetainedIndexRoots<Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>>,
   pub(crate) deferred_rows: DeferredRows<Row>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
@@ -1425,6 +1432,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
       unreachable!()
     };
     txn.state = Some(IndexTxnState::Committed {
+      #[cfg(feature = "watch")]
+      _dropped_txn: None,
       _snapshot: trie.clone(),
     });
     Self {

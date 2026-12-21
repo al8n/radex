@@ -78,7 +78,7 @@ impl<Row> Bucket<Row> {
     Row: CheapClone,
   {
     Self {
-      core: self.core.insert::<Pk, _>(pk.as_query_key(), row),
+      core: self.core.insert::<Pk, Q>(pk, row),
     }
   }
 
@@ -91,10 +91,7 @@ impl<Row> Bucket<Row> {
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    self
-      .core
-      .remove::<Pk, _>(pk.as_query_key())
-      .map(|core| Self { core })
+    self.core.remove::<Pk, Q>(pk).map(|core| Self { core })
   }
 
   #[inline]
@@ -103,11 +100,6 @@ impl<Row> Bucket<Row> {
     Pk: PrimaryKey<Row>,
   {
     self.core.get::<Pk, _>(pk).is_some()
-  }
-
-  #[inline]
-  pub(crate) fn into_single(self) -> Option<Row> {
-    self.core.into_single()
   }
 }
 
@@ -131,6 +123,11 @@ impl<Row> BucketScratch<Row> {
   #[inline]
   pub(crate) fn take_bucket(&mut self) -> Option<Bucket<Row>> {
     self.core.take_bucket().map(|core| Bucket { core })
+  }
+
+  #[inline]
+  pub(crate) fn push_deferred_bucket(&mut self, bucket: Bucket<Row>) {
+    self.core.push_deferred_bucket(bucket.core);
   }
 
   #[inline]

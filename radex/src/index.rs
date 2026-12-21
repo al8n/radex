@@ -109,14 +109,26 @@ impl<R> RetainedIndexRoots<R> {
     }
   }
 
+  #[cfg(feature = "watch")]
   #[inline]
   pub(crate) fn base(&self) -> Option<&R> {
     self.base.as_ref()
   }
 
   #[inline]
+  pub(crate) fn latest_snapshot(&self) -> Option<&R> {
+    self.deferred_roots.last().or(self.base.as_ref())
+  }
+
+  #[inline]
   pub(crate) fn push_deferred(&mut self, root: R) {
     self.deferred_roots.push(root);
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn deferred_len(&self) -> usize {
+    self.deferred_roots.len()
   }
 
   #[cfg(feature = "std")]
@@ -140,7 +152,38 @@ impl<R> RetainedIndexRoots<R> {
 
 pub(crate) enum IndexTxnState<T, S> {
   Active(T),
-  Committed { _snapshot: S },
+  Committed {
+    #[cfg(feature = "watch")]
+    _dropped_txn: Option<T>,
+    _snapshot: S,
+  },
+}
+
+#[inline]
+fn commit_sync_index_trie<C, V>(
+  trie: RadixTxn<C, V>,
+  roots: &RetainedIndexRoots<Radix<C, V>>,
+) -> (Radix<C, V>, IndexTxnState<RadixTxn<C, V>, Radix<C, V>>) {
+  #[cfg(feature = "watch")]
+  let (committed, dropped_txn) = if trie.is_empty()
+    && let Some(base) = roots.base()
+    && base.is_empty()
+  {
+    (base.clone(), Some(trie))
+  } else {
+    (trie.commit(), None)
+  };
+  #[cfg(not(feature = "watch"))]
+  let committed = {
+    let _ = roots;
+    trie.commit()
+  };
+  let state = IndexTxnState::Committed {
+    #[cfg(feature = "watch")]
+    _dropped_txn: dropped_txn,
+    _snapshot: committed.clone(),
+  };
+  (committed, state)
 }
 
 type SyncIndexState<C, V> = Option<IndexTxnState<RadixTxn<C, V>, Radix<C, V>>>;
@@ -1073,12 +1116,14 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
 
   #[inline]
   fn begin(&self) -> Self::Txn {
-    let roots =
-      if core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<E::Key as RadixKey>::Owned>() {
-        RetainedIndexRoots::with_base(self.trie_ref().clone())
-      } else {
-        RetainedIndexRoots::empty()
-      };
+    let roots = if cfg!(feature = "watch")
+      || core::mem::needs_drop::<Row>()
+      || core::mem::needs_drop::<<E::Key as RadixKey>::Owned>()
+    {
+      RetainedIndexRoots::with_base(self.trie_ref().clone())
+    } else {
+      RetainedIndexRoots::empty()
+    };
     UniqueIndexTxn {
       state: Some(IndexTxnState::Active(self.trie_ref().txn())),
       roots,
@@ -1237,10 +1282,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     let Some(IndexTxnState::Active(trie)) = txn.state.take() else {
       unreachable!()
     };
-    let trie = trie.commit();
-    txn.state = Some(IndexTxnState::Committed {
-      _snapshot: trie.clone(),
-    });
+    let (trie, state) = commit_sync_index_trie(trie, &txn.roots);
+    txn.state = Some(state);
     Self {
       trie: Some(trie),
       _marker: PhantomData,
@@ -1272,11 +1315,11 @@ fn unique_txn_remove<K, Row>(
       return;
     };
     if trie.descendants_inclusive(key).nth(1).is_none() {
-      let unchanged = roots
-        .base()
-        .and_then(|base| base.get(key))
+      let retained = roots
+        .latest_snapshot()
+        .and_then(|snap| snap.get(key))
         .is_some_and(|orig| core::ptr::eq(orig, cur));
-      if !unchanged {
+      if !retained {
         #[cfg(feature = "watch")]
         let placeholder = roots.base().expect("base index snapshot present").txn();
         #[cfg(not(feature = "watch"))]
@@ -1313,9 +1356,10 @@ fn bucket_txn_insert<Row, Pk, K>(
 {
   let next = if let Some(cur) = trie.get(key) {
     let clone_without_remove = cur.len() == 1
+      || core::mem::needs_drop::<K::Owned>()
       || roots
-        .base()
-        .and_then(|base| base.get(key))
+        .latest_snapshot()
+        .and_then(|snap| snap.get(key))
         .is_some_and(|orig| core::ptr::eq(orig, cur));
     if clone_without_remove {
       let cloned = cur.clone();
@@ -1339,10 +1383,8 @@ fn bucket_txn_insert<Row, Pk, K>(
   } else {
     Bucket::single(row.cheap_clone())
   };
-  if let Some(replaced) = trie.insert(key, next)
-    && let Some(single_row) = replaced.into_single()
-  {
-    deferred_rows.push(single_row);
+  if let Some(replaced) = trie.insert(key, next) {
+    scratch.push_deferred_bucket(replaced);
   }
 }
 
@@ -1369,14 +1411,14 @@ fn bucket_txn_remove<Row, Pk, K>(
   if is_singleton && !cur.contains_pk::<Pk>(pk) {
     return;
   }
-  let unchanged = roots
-    .base()
-    .and_then(|base| base.get(key))
+  let retained = roots
+    .latest_snapshot()
+    .and_then(|snap| snap.get(key))
     .is_some_and(|orig| core::ptr::eq(orig, cur));
   if is_singleton {
     if trie.descendants_inclusive(key).nth(1).is_none() {
       let needs_root_defer = core::mem::needs_drop::<Row>() || core::mem::needs_drop::<K::Owned>();
-      if needs_root_defer && !unchanged {
+      if needs_root_defer && !retained {
         #[cfg(feature = "watch")]
         let placeholder = roots.base().expect("base index snapshot present").txn();
         #[cfg(not(feature = "watch"))]
@@ -1388,14 +1430,16 @@ fn bucket_txn_remove<Row, Pk, K>(
       let _ = trie.delete_prefix(key);
       return;
     }
-  } else if unchanged {
+  } else if retained || core::mem::needs_drop::<K::Owned>() {
     let cloned = cur.clone();
     scratch.set_bucket(cloned);
     if let Some(old) = scratch.remove_in_place::<Pk, _>(pk) {
       deferred_rows.push(old);
     }
-    if let Some(remaining) = scratch.take_bucket() {
-      let _ = trie.insert(key, remaining);
+    if let Some(remaining) = scratch.take_bucket()
+      && let Some(replaced) = trie.insert(key, remaining)
+    {
+      scratch.push_deferred_bucket(replaced);
     }
     return;
   }
@@ -1404,8 +1448,10 @@ fn bucket_txn_remove<Row, Pk, K>(
     if let Some(old) = scratch.remove_in_place::<Pk, _>(pk) {
       deferred_rows.push(old);
     }
-    if let Some(remaining) = scratch.take_bucket() {
-      let _ = trie.insert(key, remaining);
+    if let Some(remaining) = scratch.take_bucket()
+      && let Some(replaced) = trie.insert(key, remaining)
+    {
+      scratch.push_deferred_bucket(replaced);
     }
   }
 }
@@ -1767,12 +1813,14 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
 
   #[inline]
   fn begin(&self) -> Self::Txn {
-    let roots =
-      if core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<E::Key as RadixKey>::Owned>() {
-        RetainedIndexRoots::with_base(self.trie_ref().clone())
-      } else {
-        RetainedIndexRoots::empty()
-      };
+    let roots = if cfg!(feature = "watch")
+      || core::mem::needs_drop::<Row>()
+      || core::mem::needs_drop::<<E::Key as RadixKey>::Owned>()
+    {
+      RetainedIndexRoots::with_base(self.trie_ref().clone())
+    } else {
+      RetainedIndexRoots::empty()
+    };
     SecondaryIndexTxn {
       state: Some(IndexTxnState::Active(self.trie_ref().txn())),
       scratch: BucketScratch::new(),
@@ -1905,10 +1953,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     let Some(IndexTxnState::Active(trie)) = txn.state.take() else {
       unreachable!()
     };
-    let trie = trie.commit();
-    txn.state = Some(IndexTxnState::Committed {
-      _snapshot: trie.clone(),
-    });
+    let (trie, state) = commit_sync_index_trie(trie, &txn.roots);
+    txn.state = Some(state);
     Self {
       trie: Some(trie),
       _marker: PhantomData,
@@ -2280,12 +2326,14 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
 
   #[inline]
   fn begin(&self) -> Self::Txn {
-    let roots =
-      if core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<E::Key as RadixKey>::Owned>() {
-        RetainedIndexRoots::with_base(self.trie_ref().clone())
-      } else {
-        RetainedIndexRoots::empty()
-      };
+    let roots = if cfg!(feature = "watch")
+      || core::mem::needs_drop::<Row>()
+      || core::mem::needs_drop::<<E::Key as RadixKey>::Owned>()
+    {
+      RetainedIndexRoots::with_base(self.trie_ref().clone())
+    } else {
+      RetainedIndexRoots::empty()
+    };
     MultiIndexTxn {
       state: Some(IndexTxnState::Active(self.trie_ref().txn())),
       scratch: BucketScratch::new(),
@@ -2405,10 +2453,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     let Some(IndexTxnState::Active(trie)) = txn.state.take() else {
       unreachable!()
     };
-    let trie = trie.commit();
-    txn.state = Some(IndexTxnState::Committed {
-      _snapshot: trie.clone(),
-    });
+    let (trie, state) = commit_sync_index_trie(trie, &txn.roots);
+    txn.state = Some(state);
     Self {
       trie: Some(trie),
       _marker: PhantomData,
@@ -2424,11 +2470,13 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
 
 #[cfg(test)]
 mod deferred_rows_tests {
-  use std::{string::String, vec, vec::Vec};
+  use std::{format, string::String, sync::Arc, vec, vec::Vec};
 
   use cheap_clone::CheapClone;
 
-  use super::{DeferredRows, MultiIndex, MultiKeyExtractor, PrimaryKey, TableIndex};
+  use super::{
+    DeferredRows, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, TableIndex, UniqueIndex,
+  };
 
   #[test]
   fn deferred_rows_skips_drop_free_types_and_retains_drop_types() {
@@ -2503,6 +2551,199 @@ mod deferred_rows_tests {
         );
       assert_eq!(ucommitted.len(), 1);
       assert_eq!(ucommitted.count_exact("same"), 1);
+    }
+  }
+
+  #[test]
+  fn repeated_intra_txn_terminal_removals_reuse_latest_deferred_snapshot() {
+    #[cfg(miri)]
+    const COUNT: u32 = 32;
+    #[cfg(not(miri))]
+    const COUNT: u32 = 256;
+
+    struct MultiU32Row {
+      id: u64,
+      keys: Vec<[u32; 1]>,
+      prefixed: Vec<String>,
+    }
+
+    struct MultiU32Pk;
+    impl PrimaryKey<Arc<MultiU32Row>> for MultiU32Pk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &Arc<MultiU32Row>) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct U32Keys;
+    impl MultiKeyExtractor<Arc<MultiU32Row>> for U32Keys {
+      const NAME: &'static str = "multi.u32";
+      type Key = [u32];
+      type Ref<'a> = &'a [u32];
+      type Iter<'a> =
+        core::iter::Map<core::slice::Iter<'a, [u32; 1]>, fn(&'a [u32; 1]) -> &'a [u32]>;
+      fn extract(row: &Arc<MultiU32Row>) -> Self::Iter<'_> {
+        row
+          .keys
+          .iter()
+          .map((|k: &[u32; 1]| k.as_slice()) as fn(&[u32; 1]) -> &[u32])
+      }
+    }
+
+    struct PrefixedKeys;
+    impl MultiKeyExtractor<Arc<MultiU32Row>> for PrefixedKeys {
+      const NAME: &'static str = "multi.prefixed";
+      type Key = str;
+      type Ref<'a> = &'a str;
+      type Iter<'a> = core::iter::Map<core::slice::Iter<'a, String>, fn(&'a String) -> &'a str>;
+      fn extract(row: &Arc<MultiU32Row>) -> Self::Iter<'_> {
+        row
+          .prefixed
+          .iter()
+          .map(String::as_str as fn(&String) -> &str)
+      }
+    }
+
+    let row = Arc::new(MultiU32Row {
+      id: 1,
+      keys: (0..COUNT).map(|k| [k]).collect(),
+      prefixed: (0..COUNT).map(|k| format!("p/{k:04}")).collect(),
+    });
+    let pk = 1u64.to_be_bytes();
+
+    // Sync & unsync MultiIndex with single-component `[u32]` keys.
+    {
+      let idx = MultiIndex::<Arc<MultiU32Row>, U32Keys>::new();
+      let mut txn = <MultiIndex<Arc<MultiU32Row>, U32Keys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::begin(&idx);
+      <MultiIndex<Arc<MultiU32Row>, U32Keys> as TableIndex<Arc<MultiU32Row>, MultiU32Pk>>::apply_insert(
+        &mut txn, &pk, &row,
+      );
+      <MultiIndex<Arc<MultiU32Row>, U32Keys> as TableIndex<Arc<MultiU32Row>, MultiU32Pk>>::remove(
+        &mut txn, &pk, &row,
+      );
+      assert!(txn.trie().is_empty());
+      assert_eq!(txn.roots.deferred_len(), 1);
+    }
+    {
+      let idx = crate::unsync::MultiIndex::<Arc<MultiU32Row>, U32Keys>::new();
+      let mut txn = <crate::unsync::MultiIndex<Arc<MultiU32Row>, U32Keys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::begin(&idx);
+      <crate::unsync::MultiIndex<Arc<MultiU32Row>, U32Keys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::apply_insert(&mut txn, &pk, &row);
+      <crate::unsync::MultiIndex<Arc<MultiU32Row>, U32Keys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::remove(&mut txn, &pk, &row);
+      assert!(txn.trie().is_empty());
+      assert_eq!(txn.roots.deferred_len(), 1);
+    }
+
+    // Sync & unsync MultiIndex with prefix-sharing `str` keys exercising path compression.
+    {
+      let idx = MultiIndex::<Arc<MultiU32Row>, PrefixedKeys>::new();
+      let mut txn = <MultiIndex<Arc<MultiU32Row>, PrefixedKeys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::begin(&idx);
+      <MultiIndex<Arc<MultiU32Row>, PrefixedKeys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::apply_insert(&mut txn, &pk, &row);
+      <MultiIndex<Arc<MultiU32Row>, PrefixedKeys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::remove(&mut txn, &pk, &row);
+      assert!(txn.trie().is_empty());
+      assert_eq!(txn.roots.deferred_len(), 1);
+    }
+    {
+      let idx = crate::unsync::MultiIndex::<Arc<MultiU32Row>, PrefixedKeys>::new();
+      let mut txn = <crate::unsync::MultiIndex<Arc<MultiU32Row>, PrefixedKeys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::begin(&idx);
+      <crate::unsync::MultiIndex<Arc<MultiU32Row>, PrefixedKeys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::apply_insert(&mut txn, &pk, &row);
+      <crate::unsync::MultiIndex<Arc<MultiU32Row>, PrefixedKeys> as TableIndex<
+        Arc<MultiU32Row>,
+        MultiU32Pk,
+      >>::remove(&mut txn, &pk, &row);
+      assert!(txn.trie().is_empty());
+      assert_eq!(txn.roots.deferred_len(), 1);
+    }
+
+    // Sync & unsync UniqueIndex with repeated intra-txn terminal removals.
+    struct UniqueRowPk;
+    impl PrimaryKey<Arc<u32>> for UniqueRowPk {
+      type Key = u32;
+      type Ref<'a> = &'a u32;
+      fn extract(row: &Arc<u32>) -> Self::Ref<'_> {
+        row
+      }
+    }
+
+    struct UniqueRowKey;
+    impl KeyExtractor<Arc<u32>> for UniqueRowKey {
+      const NAME: &'static str = "unique.u32";
+      type Key = u32;
+      type Ref<'a> = &'a u32;
+      fn extract(row: &Arc<u32>) -> Option<Self::Ref<'_>> {
+        Some(row)
+      }
+    }
+
+    let rows: Vec<Arc<u32>> = (0..COUNT).map(Arc::new).collect();
+    {
+      let idx = UniqueIndex::<Arc<u32>, UniqueRowKey>::new();
+      let mut txn =
+        <UniqueIndex<Arc<u32>, UniqueRowKey> as TableIndex<Arc<u32>, UniqueRowPk>>::begin(&idx);
+      for r in &rows {
+        let rpk = r.to_be_bytes();
+        <UniqueIndex<Arc<u32>, UniqueRowKey> as TableIndex<Arc<u32>, UniqueRowPk>>::apply_insert(
+          &mut txn, &rpk, r,
+        );
+      }
+      for r in &rows {
+        let rpk = r.to_be_bytes();
+        <UniqueIndex<Arc<u32>, UniqueRowKey> as TableIndex<Arc<u32>, UniqueRowPk>>::remove(
+          &mut txn, &rpk, r,
+        );
+      }
+      assert!(txn.trie().is_empty());
+      assert_eq!(txn.roots.deferred_len(), 1);
+    }
+    {
+      let idx = crate::unsync::UniqueIndex::<Arc<u32>, UniqueRowKey>::new();
+      let mut txn = <crate::unsync::UniqueIndex<Arc<u32>, UniqueRowKey> as TableIndex<
+        Arc<u32>,
+        UniqueRowPk,
+      >>::begin(&idx);
+      for r in &rows {
+        let rpk = r.to_be_bytes();
+        <crate::unsync::UniqueIndex<Arc<u32>, UniqueRowKey> as TableIndex<
+          Arc<u32>,
+          UniqueRowPk,
+        >>::apply_insert(&mut txn, &rpk, r);
+      }
+      for r in &rows {
+        let rpk = r.to_be_bytes();
+        <crate::unsync::UniqueIndex<Arc<u32>, UniqueRowKey> as TableIndex<
+          Arc<u32>,
+          UniqueRowPk,
+        >>::remove(&mut txn, &rpk, r);
+      }
+      assert!(txn.trie().is_empty());
+      assert_eq!(txn.roots.deferred_len(), 1);
     }
   }
 }

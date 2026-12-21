@@ -6226,6 +6226,21 @@ fn standalone_bucket_insert_and_remove_isolate_scratch_teardown_on_extract_or_dr
     }
   }
 
+  struct PanicQueryKey;
+  impl radex::QueryKey<u64> for PanicQueryKey {
+    type Key = u64;
+    fn as_query_key(&self) -> &Self::Key {
+      panic!("bucket-query-key-boom");
+    }
+  }
+
+  struct PanicBorrowKey;
+  impl core::borrow::Borrow<u64> for PanicBorrowKey {
+    fn borrow(&self) -> &u64 {
+      panic!("bucket-borrow-key-boom");
+    }
+  }
+
   macro_rules! verify_bucket_scratch_isolation {
     ($bucket_ty:ty) => {{
       let panic_extract = Arc::new(AtomicBool::new(true));
@@ -6270,6 +6285,68 @@ fn standalone_bucket_insert_and_remove_isolate_scratch_teardown_on_extract_or_dr
         Some("bucket-pk-extract-boom")
       );
       assert_eq!(drops_rm.load(Ordering::SeqCst), 1);
+
+      // Panicking `QueryKey::as_query_key` (direct and via blanket `Borrow`) must unwind only
+      // after `BucketScratchCore` owns both the bucket and incoming row.
+      panic_extract.store(false, Ordering::SeqCst);
+      for use_borrow in [false, true] {
+        let expected = if use_borrow {
+          "bucket-borrow-key-boom"
+        } else {
+          "bucket-query-key-boom"
+        };
+        let drops_qk_ins = Arc::new(AtomicUsize::new(0));
+        let existing_qk = BombBucketRow {
+          id: 1,
+          panic_extract: Arc::clone(&panic_extract),
+          panic_drop: true,
+          drop_count: Arc::clone(&drops_qk_ins),
+        };
+        let incoming_qk = BombBucketRow {
+          id: 2,
+          panic_extract: Arc::clone(&panic_extract),
+          panic_drop: true,
+          drop_count: Arc::clone(&drops_qk_ins),
+        };
+        let bucket_qk = <$bucket_ty>::single(existing_qk);
+        let res_qk_ins = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          if use_borrow {
+            let _ = bucket_qk.insert::<BombBucketPk, _>(&PanicBorrowKey, incoming_qk);
+          } else {
+            let _ = bucket_qk.insert::<BombBucketPk, _>(&PanicQueryKey, incoming_qk);
+          }
+        }));
+        assert_eq!(
+          res_qk_ins
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some(expected)
+        );
+        assert_eq!(drops_qk_ins.load(Ordering::SeqCst), 2);
+
+        let drops_qk_rm = Arc::new(AtomicUsize::new(0));
+        let existing_qk_rm = BombBucketRow {
+          id: 1,
+          panic_extract: Arc::clone(&panic_extract),
+          panic_drop: true,
+          drop_count: Arc::clone(&drops_qk_rm),
+        };
+        let bucket_qk_rm = <$bucket_ty>::single(existing_qk_rm);
+        let res_qk_rm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          if use_borrow {
+            let _ = bucket_qk_rm.remove::<BombBucketPk, _>(&PanicBorrowKey);
+          } else {
+            let _ = bucket_qk_rm.remove::<BombBucketPk, _>(&PanicQueryKey);
+          }
+        }));
+        assert_eq!(
+          res_qk_rm
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some(expected)
+        );
+        assert_eq!(drops_qk_rm.load(Ordering::SeqCst), 1);
+      }
 
       // Replacing a Single row when both displaced and replacement rows panic on drop.
       panic_extract.store(false, Ordering::SeqCst);
@@ -6735,5 +6812,420 @@ fn owned_key_drop_panic_after_mutation_keeps_index_and_table_txns_invalidated() 
       EXPECTED_TBL_INVALIDATED,
     );
     drop(uttx);
+  }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn non_singleton_bucket_mutation_with_panicking_key_drop_defers_bucket_teardown() {
+  use core::{
+    cmp::Ordering as CmpOrd,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  };
+
+  struct DropKeyComp {
+    val: u8,
+    is_owned_copy: bool,
+    panic_on_drop: Arc<AtomicBool>,
+  }
+
+  impl Clone for DropKeyComp {
+    fn clone(&self) -> Self {
+      Self {
+        val: self.val,
+        is_owned_copy: true,
+        panic_on_drop: Arc::clone(&self.panic_on_drop),
+      }
+    }
+  }
+
+  impl PartialEq for DropKeyComp {
+    fn eq(&self, other: &Self) -> bool {
+      self.val == other.val
+    }
+  }
+  impl Eq for DropKeyComp {}
+  impl PartialOrd for DropKeyComp {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+      Some(self.cmp(other))
+    }
+  }
+  impl Ord for DropKeyComp {
+    fn cmp(&self, other: &Self) -> CmpOrd {
+      self.val.cmp(&other.val)
+    }
+  }
+
+  impl Drop for DropKeyComp {
+    fn drop(&mut self) {
+      if self.is_owned_copy && self.panic_on_drop.swap(false, Ordering::SeqCst) {
+        panic!("bucket-key-drop-boom");
+      }
+    }
+  }
+
+  struct BucketDropRow {
+    id: u64,
+    key: [DropKeyComp; 1],
+    tags: [[DropKeyComp; 1]; 1],
+    mutating_under_lock: Arc<AtomicBool>,
+    dropped_under_lock: Arc<AtomicUsize>,
+    total_drops: Arc<AtomicUsize>,
+    panic_this_row: bool,
+    panic_on_drop: Arc<AtomicBool>,
+  }
+
+  impl Clone for BucketDropRow {
+    fn clone(&self) -> Self {
+      Self {
+        id: self.id,
+        key: self.key.clone(),
+        tags: self.tags.clone(),
+        mutating_under_lock: Arc::clone(&self.mutating_under_lock),
+        dropped_under_lock: Arc::clone(&self.dropped_under_lock),
+        total_drops: Arc::clone(&self.total_drops),
+        panic_this_row: self.panic_this_row,
+        panic_on_drop: Arc::clone(&self.panic_on_drop),
+      }
+    }
+  }
+  impl CheapClone for BucketDropRow {}
+
+  impl core::fmt::Debug for BucketDropRow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.debug_struct("BucketDropRow")
+        .field("id", &self.id)
+        .field("key", &self.key[0].val)
+        .finish()
+    }
+  }
+
+  impl Drop for BucketDropRow {
+    fn drop(&mut self) {
+      self.total_drops.fetch_add(1, Ordering::SeqCst);
+      if self.mutating_under_lock.load(Ordering::SeqCst) {
+        self.dropped_under_lock.fetch_add(1, Ordering::SeqCst);
+      }
+      if self.panic_this_row && self.panic_on_drop.load(Ordering::SeqCst) {
+        panic!("bucket-row-drop-boom");
+      }
+    }
+  }
+
+  struct BucketDropPk;
+  impl PrimaryKey<BucketDropRow> for BucketDropPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &BucketDropRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct BucketDropSecKey;
+  impl KeyExtractor<BucketDropRow> for BucketDropSecKey {
+    const NAME: &'static str = "bucket_drop.sec";
+    type Key = [DropKeyComp];
+    type Ref<'a> = &'a [DropKeyComp];
+    fn extract(row: &BucketDropRow) -> Option<Self::Ref<'_>> {
+      Some(&row.key)
+    }
+  }
+
+  struct BucketDropMultiKey;
+  impl MultiKeyExtractor<BucketDropRow> for BucketDropMultiKey {
+    const NAME: &'static str = "bucket_drop.multi";
+    type Key = [DropKeyComp];
+    type Ref<'a> = &'a [DropKeyComp];
+    type Iter<'a> = core::iter::Map<
+      core::slice::Iter<'a, [DropKeyComp; 1]>,
+      fn(&'a [DropKeyComp; 1]) -> &'a [DropKeyComp],
+    >;
+    fn extract(row: &BucketDropRow) -> Self::Iter<'_> {
+      row
+        .tags
+        .iter()
+        .map((|a: &[DropKeyComp; 1]| a.as_slice()) as fn(&[DropKeyComp; 1]) -> &[DropKeyComp])
+    }
+  }
+
+  let mk_row = |id: u64,
+                key_val: u8,
+                panic_this_row: bool,
+                key_arm: &Arc<AtomicBool>,
+                under_lock: &Arc<AtomicBool>,
+                dropped_lock: &Arc<AtomicUsize>,
+                total_drops: &Arc<AtomicUsize>,
+                row_arm: &Arc<AtomicBool>| BucketDropRow {
+    id,
+    key: [DropKeyComp {
+      val: key_val,
+      is_owned_copy: false,
+      panic_on_drop: Arc::clone(key_arm),
+    }],
+    tags: [[DropKeyComp {
+      val: key_val,
+      is_owned_copy: false,
+      panic_on_drop: Arc::clone(key_arm),
+    }]],
+    mutating_under_lock: Arc::clone(under_lock),
+    dropped_under_lock: Arc::clone(dropped_lock),
+    total_drops: Arc::clone(total_drops),
+    panic_this_row,
+    panic_on_drop: Arc::clone(row_arm),
+  };
+
+  #[derive(Clone, Default)]
+  struct SyncBucketDropSchema {
+    sec: Table<BucketDropRow, BucketDropPk, SecondaryIndex<BucketDropRow, BucketDropSecKey>>,
+    multi: Table<BucketDropRow, BucketDropPk, MultiIndex<BucketDropRow, BucketDropMultiKey>>,
+  }
+
+  struct SyncBucketDropTxn {
+    sec:
+      radex::TableTxn<BucketDropRow, BucketDropPk, SecondaryIndex<BucketDropRow, BucketDropSecKey>>,
+    multi:
+      radex::TableTxn<BucketDropRow, BucketDropPk, MultiIndex<BucketDropRow, BucketDropMultiKey>>,
+  }
+
+  impl Schema for SyncBucketDropSchema {
+    type Txn = SyncBucketDropTxn;
+    fn begin(&self) -> Self::Txn {
+      SyncBucketDropTxn {
+        sec: self.sec.begin_table(),
+        multi: self.multi.begin_table(),
+      }
+    }
+    fn commit(txn: &mut Self::Txn) -> Self {
+      Self {
+        sec: Table::commit_table(&mut txn.sec),
+        multi: Table::commit_table(&mut txn.multi),
+      }
+    }
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, old: &Self) {
+      self.sec.notify_table_changes_since(&old.sec);
+      self.multi.notify_table_changes_since(&old.multi);
+    }
+  }
+
+  #[derive(Clone, Default)]
+  struct UnsyncBucketDropSchema {
+    sec: unsync::Table<
+      BucketDropRow,
+      BucketDropPk,
+      unsync::SecondaryIndex<BucketDropRow, BucketDropSecKey>,
+    >,
+    multi: unsync::Table<
+      BucketDropRow,
+      BucketDropPk,
+      unsync::MultiIndex<BucketDropRow, BucketDropMultiKey>,
+    >,
+  }
+
+  struct UnsyncBucketDropTxn {
+    sec: unsync::TableTxn<
+      BucketDropRow,
+      BucketDropPk,
+      unsync::SecondaryIndex<BucketDropRow, BucketDropSecKey>,
+    >,
+    multi: unsync::TableTxn<
+      BucketDropRow,
+      BucketDropPk,
+      unsync::MultiIndex<BucketDropRow, BucketDropMultiKey>,
+    >,
+  }
+
+  impl Schema for UnsyncBucketDropSchema {
+    type Txn = UnsyncBucketDropTxn;
+    fn begin(&self) -> Self::Txn {
+      UnsyncBucketDropTxn {
+        sec: self.sec.begin_table(),
+        multi: self.multi.begin_table(),
+      }
+    }
+    fn commit(txn: &mut Self::Txn) -> Self {
+      Self {
+        sec: unsync::Table::commit_table(&mut txn.sec),
+        multi: unsync::Table::commit_table(&mut txn.multi),
+      }
+    }
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, old: &Self) {
+      self.sec.notify_table_changes_since(&old.sec);
+      self.multi.notify_table_changes_since(&old.multi);
+    }
+  }
+
+  // Test all 8 combinations: {sync, unsync} x {SecondaryIndex, MultiIndex} x {remove, insert}
+  // on a freshly created 2-row bucket (absent from base) with panicking key & row destructors.
+  for is_multi in [false, true] {
+    for is_insert in [false, true] {
+      // 1. Sync backend.
+      {
+        let db = radex::sync::Radex::<SyncBucketDropSchema>::default();
+        let key_arm = Arc::new(AtomicBool::new(false));
+        let under_lock = Arc::new(AtomicBool::new(false));
+        let dropped_lock = Arc::new(AtomicUsize::new(0));
+        let total_drops = Arc::new(AtomicUsize::new(0));
+        let row_arm = Arc::new(AtomicBool::new(false));
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let mut tx = db.write();
+          let r1 = mk_row(
+            1,
+            7,
+            true,
+            &key_arm,
+            &under_lock,
+            &dropped_lock,
+            &total_drops,
+            &row_arm,
+          );
+          let r2 = mk_row(
+            2,
+            7,
+            false,
+            &key_arm,
+            &under_lock,
+            &dropped_lock,
+            &total_drops,
+            &row_arm,
+          );
+          if is_multi {
+            tx.multi.insert(r1).unwrap();
+            tx.multi.insert(r2).unwrap();
+          } else {
+            tx.sec.insert(r1).unwrap();
+            tx.sec.insert(r2).unwrap();
+          }
+          // Stage an optional 3rd row outside the catch_unwind closure so a remove-path unwind
+          // never drops an unused local row while already unwinding.
+          let mut r3_opt = is_insert.then(|| {
+            mk_row(
+              3,
+              7,
+              false,
+              &key_arm,
+              &under_lock,
+              &dropped_lock,
+              &total_drops,
+              &row_arm,
+            )
+          });
+          under_lock.store(true, Ordering::SeqCst);
+          row_arm.store(true, Ordering::SeqCst);
+          key_arm.store(true, Ordering::SeqCst);
+          let op_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if is_multi {
+              if is_insert {
+                let _ = tx.multi.insert(r3_opt.take().unwrap());
+              } else {
+                let _ = tx.multi.remove(&1u64);
+              }
+            } else if is_insert {
+              let _ = tx.sec.insert(r3_opt.take().unwrap());
+            } else {
+              let _ = tx.sec.remove(&1u64);
+            }
+          }));
+          assert_eq!(
+            op_res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+            Some("bucket-key-drop-boom")
+          );
+          // Zero rows may drop while the writer lock is still held.
+          assert_eq!(dropped_lock.load(Ordering::SeqCst), 0);
+          under_lock.store(false, Ordering::SeqCst);
+          tx.abort();
+        }));
+        assert_eq!(
+          res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some("bucket-row-drop-boom")
+        );
+        assert_eq!(dropped_lock.load(Ordering::SeqCst), 0);
+        assert!(total_drops.load(Ordering::SeqCst) >= 2);
+      }
+
+      // 2. Unsync backend.
+      {
+        let db = unsync::Radex::<UnsyncBucketDropSchema>::default();
+        let key_arm = Arc::new(AtomicBool::new(false));
+        let under_lock = Arc::new(AtomicBool::new(false));
+        let dropped_lock = Arc::new(AtomicUsize::new(0));
+        let total_drops = Arc::new(AtomicUsize::new(0));
+        let row_arm = Arc::new(AtomicBool::new(false));
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let mut tx = db.write();
+          let r1 = mk_row(
+            1,
+            7,
+            true,
+            &key_arm,
+            &under_lock,
+            &dropped_lock,
+            &total_drops,
+            &row_arm,
+          );
+          let r2 = mk_row(
+            2,
+            7,
+            false,
+            &key_arm,
+            &under_lock,
+            &dropped_lock,
+            &total_drops,
+            &row_arm,
+          );
+          if is_multi {
+            tx.multi.insert(r1).unwrap();
+            tx.multi.insert(r2).unwrap();
+          } else {
+            tx.sec.insert(r1).unwrap();
+            tx.sec.insert(r2).unwrap();
+          }
+          let mut r3_opt = is_insert.then(|| {
+            mk_row(
+              3,
+              7,
+              false,
+              &key_arm,
+              &under_lock,
+              &dropped_lock,
+              &total_drops,
+              &row_arm,
+            )
+          });
+          under_lock.store(true, Ordering::SeqCst);
+          row_arm.store(true, Ordering::SeqCst);
+          key_arm.store(true, Ordering::SeqCst);
+          let op_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if is_multi {
+              if is_insert {
+                let _ = tx.multi.insert(r3_opt.take().unwrap());
+              } else {
+                let _ = tx.multi.remove(&1u64);
+              }
+            } else if is_insert {
+              let _ = tx.sec.insert(r3_opt.take().unwrap());
+            } else {
+              let _ = tx.sec.remove(&1u64);
+            }
+          }));
+          assert_eq!(
+            op_res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+            Some("bucket-key-drop-boom")
+          );
+          assert_eq!(dropped_lock.load(Ordering::SeqCst), 0);
+          under_lock.store(false, Ordering::SeqCst);
+          tx.abort();
+        }));
+        assert_eq!(
+          res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some("bucket-row-drop-boom")
+        );
+        assert_eq!(dropped_lock.load(Ordering::SeqCst), 0);
+        assert!(total_drops.load(Ordering::SeqCst) >= 2);
+      }
+    }
   }
 }

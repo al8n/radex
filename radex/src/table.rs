@@ -1200,13 +1200,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       && let Some(cur) = primary.get(pk)
       && primary.descendants_inclusive(pk).nth(1).is_none()
     {
-      let unchanged = cleanup
-        .base_primary()
+      let retained = cleanup
+        .deferred_roots
+        .last()
+        .unwrap_or_else(|| cleanup.base_primary())
         .get(pk)
         .is_some_and(|orig| core::ptr::eq(orig, cur));
       let old_row = cur.cheap_clone();
       self.staging.stage_row(old_row);
-      if !unchanged {
+      if !retained {
         #[cfg(feature = "watch")]
         let placeholder = cleanup.base_primary().txn();
         #[cfg(not(feature = "watch"))]
@@ -1918,6 +1920,39 @@ mod planner_tests {
         }
       }
       assert_eq!(state, expected_kept, "mask={mask:#b}: final state mismatch");
+    }
+  }
+
+  #[test]
+  fn repeated_intra_txn_terminal_table_removals_reuse_latest_deferred_snapshot() {
+    #[cfg(miri)]
+    const COUNT: u64 = 32;
+    #[cfg(not(miri))]
+    const COUNT: u64 = 128;
+
+    struct ArcU64Pk;
+    impl PrimaryKey<std::sync::Arc<u64>> for ArcU64Pk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &std::sync::Arc<u64>) -> Self::Ref<'_> {
+        row
+      }
+    }
+
+    let tbl = Table::<std::sync::Arc<u64>, ArcU64Pk>::new();
+    let mut txn = tbl.txn();
+    for i in 0..COUNT {
+      assert!(txn.insert(std::sync::Arc::new(i)).unwrap().is_none());
+    }
+    for i in 0..COUNT {
+      assert!(txn.remove(&i).is_some());
+    }
+    match txn.inner.as_ref() {
+      Some(TxnInner::Dirty(dirty)) => {
+        assert!(dirty.primary.is_empty());
+        assert_eq!(dirty.cleanup.deferred_roots.len(), 1);
+      }
+      _ => panic!("expected dirty table transaction"),
     }
   }
 }

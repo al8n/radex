@@ -871,3 +871,161 @@ fn sync_watch_empty_epoch_preserved_after_same_txn_bulk_deletions() {
     );
   }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_watch_index_empty_epoch_preserved_after_net_empty_commit() {
+  for mode in [
+    "remove",
+    "clear",
+    "remove_prefix",
+    "remove_where_all",
+    "remove_where_ops",
+  ] {
+    let db = radex::sync::Radex::<WatchSchema>::default();
+    let snap0 = db.read();
+    let mut tbl_all = snap0.entries.watch_all().changed();
+    let mut uniq_exact = snap0.entries.indexes().0.watch("cz").changed();
+    let mut uniq_all = snap0.entries.indexes().0.watch_all().changed();
+    let mut sec_exact = snap0
+      .entries
+      .indexes()
+      .1
+      .get_bucket_watch("gz")
+      .into_watch()
+      .changed();
+    let mut sec_all = snap0.entries.indexes().1.watch_all().changed();
+    let mut multi_exact = snap0
+      .entries
+      .indexes()
+      .2
+      .get_bucket_watch("tz")
+      .into_watch()
+      .changed();
+    let mut multi_prefix = snap0.entries.indexes().2.watch_prefix("t").changed();
+    let mut multi_all = snap0.entries.indexes().2.watch_all().changed();
+
+    // Insert and remove back to empty within one transaction on Arc-backed rows so every index
+    // rebounds through its retained-root path and commits empty -> empty.
+    {
+      let mut tx = db.write();
+      tx.entries
+        .insert(entry("p/1", "c1", "g1", &["t1"]))
+        .unwrap();
+      match mode {
+        "remove" => {
+          assert!(tx.entries.remove("p/1").is_some());
+        }
+        "clear" => {
+          assert_eq!(tx.entries.clear(), 1);
+        }
+        "remove_prefix" => {
+          assert_eq!(tx.entries.remove_prefix("p/"), 1);
+        }
+        "remove_where_all" => {
+          assert_eq!(tx.entries.remove_where(|_| true), 1);
+        }
+        "remove_where_ops" => {
+          tx.entries
+            .insert(entry("p/2", "c2", "g1", &["t2"]))
+            .unwrap();
+          assert_eq!(tx.entries.remove_where(|e| e.id == "p/1"), 1);
+          assert_eq!(tx.entries.remove_where(|e| e.id == "p/2"), 1);
+        }
+        _ => unreachable!(),
+      }
+      tx.commit();
+    }
+
+    assert!(
+      !is_ready(&mut tbl_all),
+      "mode={mode}: tbl_all spuriously fired"
+    );
+    assert!(
+      !is_ready(&mut uniq_exact),
+      "mode={mode}: uniq_exact spuriously fired"
+    );
+    assert!(
+      !is_ready(&mut uniq_all),
+      "mode={mode}: uniq_all spuriously fired"
+    );
+    assert!(
+      !is_ready(&mut sec_exact),
+      "mode={mode}: sec_exact spuriously fired"
+    );
+    assert!(
+      !is_ready(&mut sec_all),
+      "mode={mode}: sec_all spuriously fired"
+    );
+    assert!(
+      !is_ready(&mut multi_exact),
+      "mode={mode}: multi_exact spuriously fired"
+    );
+    assert!(
+      !is_ready(&mut multi_prefix),
+      "mode={mode}: multi_prefix spuriously fired"
+    );
+    assert!(
+      !is_ready(&mut multi_all),
+      "mode={mode}: multi_all spuriously fired"
+    );
+
+    // Next insertion must wake every watch armed on the initially empty indexes.
+    {
+      let mut tx = db.write();
+      tx.entries
+        .insert(entry("z/1", "cz", "gz", &["tz"]))
+        .unwrap();
+      tx.commit();
+    }
+
+    assert!(is_ready(&mut tbl_all), "mode={mode}: tbl_all stranded");
+    assert!(
+      is_ready(&mut uniq_exact),
+      "mode={mode}: uniq_exact stranded"
+    );
+    assert!(is_ready(&mut uniq_all), "mode={mode}: uniq_all stranded");
+    assert!(is_ready(&mut sec_exact), "mode={mode}: sec_exact stranded");
+    assert!(is_ready(&mut sec_all), "mode={mode}: sec_all stranded");
+    assert!(
+      is_ready(&mut multi_exact),
+      "mode={mode}: multi_exact stranded"
+    );
+    assert!(
+      is_ready(&mut multi_prefix),
+      "mode={mode}: multi_prefix stranded"
+    );
+    assert!(is_ready(&mut multi_all), "mode={mode}: multi_all stranded");
+  }
+
+  // Secondary and multi indexes starting empty on a non-empty table also preserve their empty
+  // epoch across net-empty index mutations.
+  let db = radex::sync::Radex::<WatchSchema>::default();
+  {
+    let mut tx = db.write();
+    tx.entries.insert(entry("keep/1", "ck", "", &[])).unwrap();
+    tx.commit();
+  }
+  let snap = db.read();
+  let mut sec_all = snap.entries.indexes().1.watch_all().changed();
+  let mut multi_all = snap.entries.indexes().2.watch_all().changed();
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("tmp/1", "ct", "g1", &["t1"]))
+      .unwrap();
+    assert!(tx.entries.remove("tmp/1").is_some());
+    tx.commit();
+  }
+  assert!(!is_ready(&mut sec_all));
+  assert!(!is_ready(&mut multi_all));
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("z/1", "cz", "g1", &["t1"]))
+      .unwrap();
+    tx.commit();
+  }
+  assert!(is_ready(&mut sec_all));
+  assert!(is_ready(&mut multi_all));
+}

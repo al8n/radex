@@ -40,14 +40,6 @@ macro_rules! define_bucket_core {
       }
 
       #[inline]
-      pub(crate) fn into_single(self) -> Option<Row> {
-        match self.inner {
-          BucketInner::Single(row) => Some(row),
-          BucketInner::Small(_) | BucketInner::Tree(_) => None,
-        }
-      }
-
-      #[inline]
       pub(crate) fn len(&self) -> usize {
         match &self.inner {
           BucketInner::Single(_) => 1,
@@ -115,31 +107,33 @@ macro_rules! define_bucket_core {
         }
       }
 
-      pub(crate) fn insert<Pk, K>(self, pk: &K, row: Row) -> Self
+      pub(crate) fn insert<Pk, Q>(self, pk: &Q, row: Row) -> Self
       where
         Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        Q: crate::QueryKey<Pk::Key> + ?Sized,
         Row: CheapClone,
       {
         let mut scratch = BucketScratchCore::new();
         scratch.set_bucket(self);
         scratch.btree.pending_row = Some(row);
-        let displaced = scratch.insert_pending_in_place::<Pk, K>(pk);
+        let pk = pk.as_query_key();
+        let displaced = scratch.insert_pending_in_place::<Pk, _>(pk);
         drop(displaced);
         scratch
           .take_bucket()
           .expect("insert always leaves a bucket")
       }
 
-      pub(crate) fn remove<Pk, K>(self, pk: &K) -> Option<Self>
+      pub(crate) fn remove<Pk, Q>(self, pk: &Q) -> Option<Self>
       where
         Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        Q: crate::QueryKey<Pk::Key> + ?Sized,
         Row: CheapClone,
       {
         let mut scratch = BucketScratchCore::new();
         scratch.set_bucket(self);
-        let removed = scratch.remove_in_place::<Pk, K>(pk);
+        let pk = pk.as_query_key();
+        let removed = scratch.remove_in_place::<Pk, _>(pk);
         drop(removed);
         scratch.take_bucket()
       }
@@ -149,6 +143,7 @@ macro_rules! define_bucket_core {
     /// incoming/displaced rows, and partial COW clones stay owned by the transaction on unwind.
     pub(crate) struct BucketScratchCore<Row> {
       bucket: Option<BucketCore<Row>>,
+      _deferred_buckets: Vec<BucketCore<Row>>,
       btree: BTreeScratch<Row>,
     }
 
@@ -172,6 +167,7 @@ macro_rules! define_bucket_core {
       pub(crate) const fn new() -> Self {
         Self {
           bucket: None,
+          _deferred_buckets: Vec::new(),
           btree: BTreeScratch::new(),
         }
       }
@@ -186,10 +182,17 @@ macro_rules! define_bucket_core {
         self.bucket.take()
       }
 
+      #[inline]
+      pub(crate) fn push_deferred_bucket(&mut self, bucket: BucketCore<Row>) {
+        if core::mem::needs_drop::<Row>() {
+          self._deferred_buckets.push(bucket);
+        }
+      }
+
       #[cfg(feature = "std")]
       #[inline]
       pub(crate) fn is_empty(&self) -> bool {
-        self.bucket.is_none() && self.btree.is_empty()
+        self.bucket.is_none() && self._deferred_buckets.is_empty() && self.btree.is_empty()
       }
 
       #[cfg(feature = "std")]
@@ -198,6 +201,9 @@ macro_rules! define_bucket_core {
       pub(crate) fn drop_isolated(&mut self, first_panic: &mut Option<crate::PanicPayload>) {
         self.btree.drop_isolated(first_panic);
         if let Some(bucket) = self.bucket.take() {
+          crate::catch_first_panic_leaf(first_panic, || drop(bucket));
+        }
+        while let Some(bucket) = self._deferred_buckets.pop() {
           crate::catch_first_panic_leaf(first_panic, || drop(bucket));
         }
       }
