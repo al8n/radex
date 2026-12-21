@@ -2113,9 +2113,11 @@ fn multi_index_incremental_dedup_handles_heavy_duplicates_and_oversized_keys() {
   let many_keys_1: Vec<Vec<u8>> = (0..distinct_count)
     .map(|i| alloc::vec![1u8, i as u8])
     .collect();
-  let many_keys_2: Vec<Vec<u8>> = (distinct_count / 2..distinct_count + 4)
+  let many_keys_2: Vec<Vec<u8>> = (distinct_count / 2..distinct_count + 8)
     .map(|i| alloc::vec![1u8, i as u8])
     .collect();
+  let expected_len2 = 1 + many_keys_2.len();
+  assert!(many_keys_2.len() > 16);
 
   // Sync Table + MultiIndex
   let tbl = Table::<HeavyDupArc, HeavyDupPk, MultiIndex<HeavyDupArc, HeavyDupKeys>>::new();
@@ -2152,7 +2154,7 @@ fn multi_index_incremental_dedup_handles_heavy_duplicates_and_oversized_keys() {
   let snap2 = tx.commit();
   assert_eq!(snap2.indexes().count_exact(big_key_a.as_slice()), 0);
   assert_eq!(snap2.indexes().count_exact(big_key_b.as_slice()), 1);
-  assert_eq!(snap2.indexes().len(), 1 + many_keys_2.len());
+  assert_eq!(snap2.indexes().len(), expected_len2);
 
   let mut tx = snap2.txn();
   assert!(tx.remove(&1u64).is_some());
@@ -2199,7 +2201,7 @@ fn multi_index_incremental_dedup_handles_heavy_duplicates_and_oversized_keys() {
   let usnap2 = utx.commit();
   assert_eq!(usnap2.indexes().count_exact(big_key_a.as_slice()), 0);
   assert_eq!(usnap2.indexes().count_exact(big_key_b.as_slice()), 1);
-  assert!(usnap2.indexes().len() > 16);
+  assert_eq!(usnap2.indexes().len(), expected_len2);
 
   let mut utx = usnap2.txn();
   assert!(utx.remove(&1u64).is_some());
