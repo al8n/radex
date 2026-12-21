@@ -155,7 +155,12 @@ impl<'a, S: Schema> Txn<'a, S> {
   /// Follows **commit -> publish -> notify -> unlock -> defer**: watchers wake only after readers
   /// can observe the new snapshot, and deferred callbacks run in LIFO order after the writer lock
   /// has been released.
-  pub fn commit(mut self) -> Arc<S> {
+  pub fn commit(self) -> Arc<S> {
+    let _pause = crate::DropScopePauseGuard::enter();
+    self.commit_inner()
+  }
+
+  fn commit_inner(mut self) -> Arc<S> {
     let TxnState {
       db,
       guard,
@@ -167,21 +172,18 @@ impl<'a, S: Schema> Txn<'a, S> {
 
     // Commit by mutable reference so `txn` stays owned here across both normal commits and panics;
     // the writer mutex is always released before `txn`, `prev`, `base`, or deferred captures drop.
-    let committed = {
-      let _pause = crate::DropScopePauseGuard::enter();
-      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn)))
-    };
-    let committed = match committed {
-      Ok(committed) => committed,
-      Err(payload) => {
-        drop(guard);
-        let mut first_panic = Some(payload);
-        crate::catch_first_panic_scoped(&mut first_panic, || S::__drop_txn_isolated(txn));
-        crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
-        crate::drop_deferred_lifo(deferred, &mut first_panic, false);
-        std::panic::resume_unwind(first_panic.expect("pre-publication panic payload preserved"));
-      }
-    };
+    let committed =
+      match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn))) {
+        Ok(committed) => committed,
+        Err(payload) => {
+          drop(guard);
+          let mut first_panic = Some(payload);
+          crate::catch_first_panic_scoped(&mut first_panic, || S::__drop_txn_isolated(txn));
+          crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
+          crate::drop_deferred_lifo(deferred, &mut first_panic, false);
+          std::panic::resume_unwind(first_panic.expect("pre-publication panic payload preserved"));
+        }
+      };
 
     let next = Arc::new(committed);
     let prev = db.state.swap(Arc::clone(&next));
@@ -203,7 +205,13 @@ impl<'a, S: Schema> Txn<'a, S> {
 
   /// Explicitly aborts the transaction, discarding all staged mutations and deferred callbacks.
   #[inline]
-  pub fn abort(mut self) {
+  pub fn abort(self) {
+    let _pause = crate::DropScopePauseGuard::enter();
+    self.abort_inner();
+  }
+
+  #[inline]
+  fn abort_inner(mut self) {
     if let Some(state) = self.state.take()
       && let Some(payload) = abort_state(state, true)
     {

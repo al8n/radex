@@ -160,7 +160,14 @@ impl<'a, S: Schema> Txn<'a, S> {
 
   /// Explicitly aborts the transaction, discarding all staged mutations and deferred callbacks.
   #[inline]
-  pub fn abort(mut self) {
+  pub fn abort(self) {
+    #[cfg(feature = "std")]
+    let _pause = crate::DropScopePauseGuard::enter();
+    self.abort_inner();
+  }
+
+  #[inline]
+  fn abort_inner(mut self) {
     #[cfg(feature = "std")]
     if let Some(state) = self.state.take()
       && let Some(payload) = abort_state(state, true)
@@ -194,7 +201,13 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
   ///
   /// Panics before modifying the database state if another transaction has already committed since
   /// this transaction began.
-  pub fn commit(mut self) -> S {
+  pub fn commit(self) -> S {
+    #[cfg(feature = "std")]
+    let _pause = crate::DropScopePauseGuard::enter();
+    self.commit_inner()
+  }
+
+  fn commit_inner(mut self) -> S {
     let TxnState {
       db,
       base_gen,
@@ -228,27 +241,21 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
         Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
       };
 
-      let next = {
-        let _pause = crate::DropScopePauseGuard::enter();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn)))
-      };
-      let next = match next {
-        Ok(next) => next,
-        Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
-      };
+      let next =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn))) {
+          Ok(next) => next,
+          Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
+        };
 
-      let published = {
-        let _pause = crate::DropScopePauseGuard::enter();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| next.clone()))
-      };
-      let mut published = match published {
-        Ok(published) => Some(published),
-        Err(payload) => {
-          let mut first_panic = Some(payload);
-          crate::catch_first_panic_scoped(&mut first_panic, || drop(next));
-          abort_pre_publish(first_panic, txn, base, deferred);
-        }
-      };
+      let mut published =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| next.clone())) {
+          Ok(published) => Some(published),
+          Err(payload) => {
+            let mut first_panic = Some(payload);
+            crate::catch_first_panic_scoped(&mut first_panic, || drop(next));
+            abort_pre_publish(first_panic, txn, base, deferred);
+          }
+        };
 
       let prev = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut state = db.state.borrow_mut();

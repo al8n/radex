@@ -1458,7 +1458,14 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   /// Commits staged mutations into the next immutable [`Table`], returning the original untouched
   /// if no writes occurred.
   #[inline]
-  pub fn commit(mut self) -> Table<Row, Pk, Idx> {
+  pub fn commit(self) -> Table<Row, Pk, Idx> {
+    #[cfg(feature = "std")]
+    let _pause = crate::DropScopePauseGuard::enter();
+    self.commit_inner()
+  }
+
+  #[inline]
+  fn commit_inner(mut self) -> Table<Row, Pk, Idx> {
     if self.invalidated {
       txn_invalidated();
     }
@@ -1483,12 +1490,6 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       }
       Some(TxnInner::Dirty(dirty)) => {
         self.invalidated = true;
-        #[cfg(feature = "std")]
-        let committed_indexes = {
-          let _pause = crate::DropScopePauseGuard::enter();
-          Idx::commit(&mut dirty.indexes)
-        };
-        #[cfg(not(feature = "std"))]
         let committed_indexes = Idx::commit(&mut dirty.indexes);
         let Some(TxnInner::Dirty(DirtyState {
           primary,

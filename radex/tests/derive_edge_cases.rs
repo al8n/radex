@@ -3570,6 +3570,237 @@ fn run_nested_derived_teardown_mode(mode: &str) {
       );
       assert!(passed.load(Ordering::SeqCst));
     }
+    "failed-table-commit-isolated-from-outer-abort-sync" => {
+      struct ClonePanicMeta {
+        armed: Arc<AtomicBool>,
+      }
+
+      impl Clone for ClonePanicMeta {
+        fn clone(&self) -> Self {
+          if self.armed.load(Ordering::SeqCst) {
+            panic!("idx-commit-clone-boom");
+          }
+          Self {
+            armed: Arc::clone(&self.armed),
+          }
+        }
+      }
+
+      #[derive(Clone, TableIndex)]
+      #[radex(row = NestedRow, pk = NestedRowPk)]
+      struct CommitClonePanicSyncIdx {
+        #[radex(skip)]
+        meta: ClonePanicMeta,
+        by_code: UniqueIndex<NestedRow, NestedRowCode>,
+      }
+
+      #[derive(Clone, Default, Schema)]
+      struct EmptyHostSyncSchema {
+        rows: Table<Row, RowId>,
+      }
+
+      struct InnerCommitCapture {
+        row_dropped: Arc<AtomicBool>,
+        inner_commit_ok: Arc<AtomicBool>,
+      }
+
+      impl Drop for InnerCommitCapture {
+        fn drop(&mut self) {
+          let clone_armed = Arc::new(AtomicBool::new(false));
+          let tbl = Table::<NestedRow, NestedRowPk, CommitClonePanicSyncIdx>::with_indexes(
+            CommitClonePanicSyncIdx {
+              meta: ClonePanicMeta {
+                armed: Arc::clone(&clone_armed),
+              },
+              by_code: UniqueIndex::new(),
+            },
+          );
+          let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ttx = tbl.txn();
+            assert!(
+              ttx
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            clone_armed.store(true, Ordering::SeqCst);
+            let _ = ttx.commit();
+          }));
+          if res.err().and_then(|p| p.downcast_ref::<&str>().copied())
+            == Some("idx-commit-clone-boom")
+          {
+            self.inner_commit_ok.store(true, Ordering::SeqCst);
+          }
+        }
+      }
+
+      struct ProbeOnUnwind {
+        row_dropped: Arc<AtomicBool>,
+        inner_commit_ok: Arc<AtomicBool>,
+        outer_abort_ok: Arc<AtomicBool>,
+      }
+
+      impl Drop for ProbeOnUnwind {
+        fn drop(&mut self) {
+          assert!(std::thread::panicking());
+          let db = radex::sync::Radex::<EmptyHostSyncSchema>::default();
+          let cap = InnerCommitCapture {
+            row_dropped: Arc::clone(&self.row_dropped),
+            inner_commit_ok: Arc::clone(&self.inner_commit_ok),
+          };
+          let outer_abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db.write();
+            tx.defer(move || {
+              drop(cap);
+            });
+            tx.abort();
+          }));
+          if outer_abort.is_ok() {
+            self.outer_abort_ok.store(true, Ordering::SeqCst);
+          }
+        }
+      }
+
+      let inner_row_dropped = Arc::new(AtomicBool::new(false));
+      let inner_commit_ok = Arc::new(AtomicBool::new(false));
+      let outer_abort_ok = Arc::new(AtomicBool::new(false));
+      let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _probe = ProbeOnUnwind {
+          row_dropped: Arc::clone(&inner_row_dropped),
+          inner_commit_ok: Arc::clone(&inner_commit_ok),
+          outer_abort_ok: Arc::clone(&outer_abort_ok),
+        };
+        panic!("outer-unwind");
+      }));
+      assert_eq!(
+        outer.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("outer-unwind")
+      );
+      assert!(inner_commit_ok.load(Ordering::SeqCst));
+      assert!(inner_row_dropped.load(Ordering::SeqCst));
+      assert!(outer_abort_ok.load(Ordering::SeqCst));
+    }
+    "failed-table-commit-isolated-from-outer-abort-unsync" => {
+      struct ClonePanicMeta {
+        armed: Arc<AtomicBool>,
+      }
+
+      impl Clone for ClonePanicMeta {
+        fn clone(&self) -> Self {
+          if self.armed.load(Ordering::SeqCst) {
+            panic!("idx-commit-clone-boom");
+          }
+          Self {
+            armed: Arc::clone(&self.armed),
+          }
+        }
+      }
+
+      #[derive(Clone, TableIndex)]
+      #[radex(row = NestedRow, pk = NestedRowPk)]
+      struct CommitClonePanicUnsyncIdx {
+        #[radex(skip)]
+        meta: ClonePanicMeta,
+        by_code: unsync::UniqueIndex<NestedRow, NestedRowCode>,
+      }
+
+      #[derive(Clone, Default, Schema)]
+      struct EmptyHostUnsyncSchema {
+        rows: unsync::Table<Row, RowId>,
+      }
+
+      struct InnerCommitCapture {
+        row_dropped: Arc<AtomicBool>,
+        inner_commit_ok: Arc<AtomicBool>,
+      }
+
+      impl Drop for InnerCommitCapture {
+        fn drop(&mut self) {
+          let clone_armed = Arc::new(AtomicBool::new(false));
+          let tbl =
+            unsync::Table::<NestedRow, NestedRowPk, CommitClonePanicUnsyncIdx>::with_indexes(
+              CommitClonePanicUnsyncIdx {
+                meta: ClonePanicMeta {
+                  armed: Arc::clone(&clone_armed),
+                },
+                by_code: unsync::UniqueIndex::new(),
+              },
+            );
+          let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ttx = tbl.txn();
+            assert!(
+              ttx
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            clone_armed.store(true, Ordering::SeqCst);
+            let _ = ttx.commit();
+          }));
+          if res.err().and_then(|p| p.downcast_ref::<&str>().copied())
+            == Some("idx-commit-clone-boom")
+          {
+            self.inner_commit_ok.store(true, Ordering::SeqCst);
+          }
+        }
+      }
+
+      struct ProbeOnUnwind {
+        row_dropped: Arc<AtomicBool>,
+        inner_commit_ok: Arc<AtomicBool>,
+        outer_abort_ok: Arc<AtomicBool>,
+      }
+
+      impl Drop for ProbeOnUnwind {
+        fn drop(&mut self) {
+          assert!(std::thread::panicking());
+          let db = unsync::Radex::<EmptyHostUnsyncSchema>::default();
+          let cap = InnerCommitCapture {
+            row_dropped: Arc::clone(&self.row_dropped),
+            inner_commit_ok: Arc::clone(&self.inner_commit_ok),
+          };
+          let outer_abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db.write();
+            tx.defer(move || {
+              drop(cap);
+            });
+            tx.abort();
+          }));
+          if outer_abort.is_ok() {
+            self.outer_abort_ok.store(true, Ordering::SeqCst);
+          }
+        }
+      }
+
+      let inner_row_dropped = Arc::new(AtomicBool::new(false));
+      let inner_commit_ok = Arc::new(AtomicBool::new(false));
+      let outer_abort_ok = Arc::new(AtomicBool::new(false));
+      let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _probe = ProbeOnUnwind {
+          row_dropped: Arc::clone(&inner_row_dropped),
+          inner_commit_ok: Arc::clone(&inner_commit_ok),
+          outer_abort_ok: Arc::clone(&outer_abort_ok),
+        };
+        panic!("outer-unwind");
+      }));
+      assert_eq!(
+        outer.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("outer-unwind")
+      );
+      assert!(inner_commit_ok.load(Ordering::SeqCst));
+      assert!(inner_row_dropped.load(Ordering::SeqCst));
+      assert!(outer_abort_ok.load(Ordering::SeqCst));
+    }
     other => panic!("unexpected nested teardown mode: {other}"),
   }
 }
@@ -3605,6 +3836,8 @@ fn nested_derived_schema_and_table_index_teardown_isolated() {
     "explicit-unwind-deferred-index-rows-unsync",
     "explicit-unwind-derived-field-order-sync",
     "explicit-unwind-derived-field-order-unsync",
+    "failed-table-commit-isolated-from-outer-abort-sync",
+    "failed-table-commit-isolated-from-outer-abort-unsync",
   ] {
     run_nested_derived_teardown_mode(mode);
   }
@@ -3948,6 +4181,8 @@ fn nested_derived_schema_and_table_index_teardown_subprocess() {
     "explicit-unwind-deferred-index-rows-unsync",
     "explicit-unwind-derived-field-order-sync",
     "explicit-unwind-derived-field-order-unsync",
+    "failed-table-commit-isolated-from-outer-abort-sync",
+    "failed-table-commit-isolated-from-outer-abort-unsync",
   ] {
     let output = std::process::Command::new(&exe)
       .arg("--exact")
