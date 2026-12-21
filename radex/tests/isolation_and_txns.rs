@@ -1489,3 +1489,285 @@ fn unsync_deferred_drop_preserves_lifo_order_after_capture_panic() {
     }
   }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_table_phase2_panic_retains_staged_rows_until_after_writer_unlock() {
+  use core::sync::atomic::{AtomicBool, Ordering};
+
+  struct DropWritesRow {
+    id: u64,
+    panic_on_extract: bool,
+    db: Option<Arc<radex::sync::Radex<Phase2Schema>>>,
+    dropped: Arc<AtomicBool>,
+  }
+
+  impl Drop for DropWritesRow {
+    fn drop(&mut self) {
+      if let Some(db) = self.db.take() {
+        // Must not deadlock: previously staged rows must stay alive inside `TableTxn`
+        // until the outer `sync::Txn` releases its writer mutex on abort/drop.
+        let tx = db.write();
+        tx.abort();
+      }
+      self.dropped.store(true, Ordering::SeqCst);
+    }
+  }
+
+  type RowArc = Arc<DropWritesRow>;
+
+  struct RowPk;
+  impl PrimaryKey<RowArc> for RowPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &RowArc) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct OptionalPanicIdx;
+  impl KeyExtractor<RowArc> for OptionalPanicIdx {
+    const NAME: &'static str = "rows.opt_panic";
+    const ALLOW_MISSING: bool = true;
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &RowArc) -> Option<Self::Ref<'_>> {
+      if row.panic_on_extract {
+        panic!("phase2-extractor-boom");
+      }
+      None
+    }
+  }
+
+  struct Phase2Schema {
+    rows: Table<RowArc, RowPk, SecondaryIndex<RowArc, OptionalPanicIdx>>,
+  }
+
+  impl Default for Phase2Schema {
+    fn default() -> Self {
+      Self { rows: Table::new() }
+    }
+  }
+
+  struct Phase2Txn {
+    rows: radex::TableTxn<RowArc, RowPk, SecondaryIndex<RowArc, OptionalPanicIdx>>,
+  }
+
+  impl Schema for Phase2Schema {
+    type Txn = Phase2Txn;
+
+    fn begin(&self) -> Self::Txn {
+      Phase2Txn {
+        rows: self.rows.begin_table(),
+      }
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      Self {
+        rows: Table::commit_table(txn.rows),
+      }
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, old: &Self) {
+      self.rows.notify_table_changes_since(&old.rows);
+    }
+  }
+
+  // Case 1: Catch Phase 2 panic while `tx` is still held; verify row 1 stays alive until `abort()`
+  // unlocks the writer mutex, and poisoned reads still panic.
+  let db = Arc::new(radex::sync::Radex::<Phase2Schema>::default());
+  let row1_dropped = Arc::new(AtomicBool::new(false));
+  let row2_dropped = Arc::new(AtomicBool::new(false));
+
+  let mut tx = db.write();
+  tx.rows
+    .insert(Arc::new(DropWritesRow {
+      id: 1,
+      panic_on_extract: false,
+      db: Some(Arc::clone(&db)),
+      dropped: Arc::clone(&row1_dropped),
+    }))
+    .unwrap();
+  assert!(!row1_dropped.load(Ordering::SeqCst));
+
+  let row2 = Arc::new(DropWritesRow {
+    id: 2,
+    panic_on_extract: true,
+    db: Some(Arc::clone(&db)),
+    dropped: Arc::clone(&row2_dropped),
+  });
+  let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _ = tx.rows.insert(row2);
+  }));
+  assert_eq!(
+    panic_res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"phase2-extractor-boom")
+  );
+  // Both staged rows remain retained inside `TableTxn` while the writer mutex is still held.
+  assert!(!row1_dropped.load(Ordering::SeqCst));
+  assert!(!row2_dropped.load(Ordering::SeqCst));
+  // Poisoned table rejects further reads and mutations.
+  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.rows.len())).is_err());
+
+  tx.abort();
+  assert!(row1_dropped.load(Ordering::SeqCst));
+  assert!(row2_dropped.load(Ordering::SeqCst));
+  assert!(db.read().rows.is_empty());
+
+  // Case 2: Uncaught Phase 2 panic unwinds `tx` directly; `_guard` drops before `txn`, so row 1's
+  // destructor acquires `db.write()` without deadlocking.
+  let unwind_dropped = Arc::new(AtomicBool::new(false));
+  let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = db.write();
+    tx.rows
+      .insert(Arc::new(DropWritesRow {
+        id: 10,
+        panic_on_extract: false,
+        db: Some(Arc::clone(&db)),
+        dropped: Arc::clone(&unwind_dropped),
+      }))
+      .unwrap();
+    let _ = tx.rows.insert(Arc::new(DropWritesRow {
+      id: 20,
+      panic_on_extract: true,
+      db: None,
+      dropped: Arc::new(AtomicBool::new(false)),
+    }));
+  }));
+  assert_eq!(
+    unwind_res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"phase2-extractor-boom")
+  );
+  assert!(unwind_dropped.load(Ordering::SeqCst));
+  assert!(db.read().rows.is_empty());
+}
+
+#[test]
+fn unsync_table_phase2_panic_retains_staged_rows_until_abort() {
+  use core::cell::Cell;
+
+  struct UnsyncDropRow {
+    id: u64,
+    panic_on_extract: bool,
+    db: Option<Rc<unsync::Radex<UnsyncPhase2Schema>>>,
+    dropped: Rc<Cell<bool>>,
+  }
+
+  impl Drop for UnsyncDropRow {
+    fn drop(&mut self) {
+      if let Some(db) = self.db.take() {
+        let tx = db.write();
+        tx.abort();
+      }
+      self.dropped.set(true);
+    }
+  }
+
+  type RowRc = Rc<UnsyncDropRow>;
+
+  struct RowPk;
+  impl PrimaryKey<RowRc> for RowPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &RowRc) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct OptionalPanicIdx;
+  impl KeyExtractor<RowRc> for OptionalPanicIdx {
+    const NAME: &'static str = "unsync_rows.opt_panic";
+    const ALLOW_MISSING: bool = true;
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &RowRc) -> Option<Self::Ref<'_>> {
+      if row.panic_on_extract {
+        panic!("unsync-phase2-extractor-boom");
+      }
+      None
+    }
+  }
+
+  struct UnsyncPhase2Schema {
+    rows: unsync::Table<RowRc, RowPk, unsync::SecondaryIndex<RowRc, OptionalPanicIdx>>,
+  }
+
+  impl Clone for UnsyncPhase2Schema {
+    fn clone(&self) -> Self {
+      Self {
+        rows: self.rows.clone(),
+      }
+    }
+  }
+
+  impl Default for UnsyncPhase2Schema {
+    fn default() -> Self {
+      Self {
+        rows: unsync::Table::new(),
+      }
+    }
+  }
+
+  struct UnsyncPhase2Txn {
+    rows: unsync::TableTxn<RowRc, RowPk, unsync::SecondaryIndex<RowRc, OptionalPanicIdx>>,
+  }
+
+  impl Schema for UnsyncPhase2Schema {
+    type Txn = UnsyncPhase2Txn;
+
+    fn begin(&self) -> Self::Txn {
+      UnsyncPhase2Txn {
+        rows: self.rows.begin_table(),
+      }
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      Self {
+        rows: unsync::Table::commit_table(txn.rows),
+      }
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, old: &Self) {
+      self.rows.notify_table_changes_since(&old.rows);
+    }
+  }
+
+  let db = Rc::new(unsync::Radex::<UnsyncPhase2Schema>::default());
+  let row1_dropped = Rc::new(Cell::new(false));
+  let row2_dropped = Rc::new(Cell::new(false));
+
+  let mut tx = db.write();
+  tx.rows
+    .insert(Rc::new(UnsyncDropRow {
+      id: 1,
+      panic_on_extract: false,
+      db: Some(Rc::clone(&db)),
+      dropped: Rc::clone(&row1_dropped),
+    }))
+    .unwrap();
+  assert!(!row1_dropped.get());
+
+  let row2 = Rc::new(UnsyncDropRow {
+    id: 2,
+    panic_on_extract: true,
+    db: Some(Rc::clone(&db)),
+    dropped: Rc::clone(&row2_dropped),
+  });
+  let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _ = tx.rows.insert(row2);
+  }));
+  assert_eq!(
+    panic_res.unwrap_err().downcast_ref::<&str>(),
+    Some(&"unsync-phase2-extractor-boom")
+  );
+  assert!(!row1_dropped.get());
+  assert!(!row2_dropped.get());
+  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.rows.len())).is_err());
+
+  tx.abort();
+  assert!(row1_dropped.get());
+  assert!(row2_dropped.get());
+  assert!(db.snapshot().rows.is_empty());
+}
