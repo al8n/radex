@@ -83,6 +83,12 @@ type DeferredCallback<'a> = Box<dyn FnOnce() + Send + Sync + 'a>;
 /// Access the schema's working transaction state through [`Deref`] / [`DerefMut`].
 /// Call [`commit`](Self::commit) to atomically publish all mutations; dropping without
 /// committing aborts cleanly with zero side effects.
+///
+/// Preserves conditional [`RefUnwindSafe`](core::panic::RefUnwindSafe) whenever `S` and `S::Txn`
+/// are `RefUnwindSafe`. Intentionally does not implement by-value
+/// [`UnwindSafe`](core::panic::UnwindSafe) because [`defer`](Self::defer) accepts arbitrary
+/// `FnOnce() + Send + Sync + 'a` callbacks without an `UnwindSafe` bound; wrap by-value
+/// `catch_unwind` calls with [`AssertUnwindSafe`](core::panic::AssertUnwindSafe).
 pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
   _guard: MutexGuard<'a, ()>,

@@ -1209,3 +1209,178 @@ fn uncommitted_txn_drop_and_abort_do_not_abort_on_panicking_deferred_captures() 
   );
   assert!(unsync_drop_flag.load(Ordering::SeqCst));
 }
+
+#[test]
+fn unsync_stale_commit_drops_staged_txn_and_base_before_deferred_captures() {
+  use core::cell::{Cell, RefMut};
+
+  struct BorrowOnDrop<'a> {
+    cell: &'a RefCell<u32>,
+    log: &'a RefCell<Vec<&'static str>>,
+    label: &'static str,
+  }
+
+  impl Drop for BorrowOnDrop<'_> {
+    fn drop(&mut self) {
+      let mut v = self.cell.borrow_mut();
+      *v += 1;
+      self.log.borrow_mut().push(self.label);
+    }
+  }
+
+  struct HoldBorrowTxn<'a> {
+    cell: &'a RefCell<u32>,
+    log: &'a RefCell<Vec<&'static str>>,
+    hold_next: &'a Cell<bool>,
+    _borrow: Option<RefMut<'a, u32>>,
+    commit_other: Option<Rc<unsync::Radex<BorrowCellSchema<'a>>>>,
+  }
+
+  impl Drop for HoldBorrowTxn<'_> {
+    fn drop(&mut self) {
+      self.log.borrow_mut().push("txn-drop");
+    }
+  }
+
+  #[derive(Clone)]
+  struct BorrowCellSchema<'a> {
+    cell: &'a RefCell<u32>,
+    log: &'a RefCell<Vec<&'static str>>,
+    hold_next: &'a Cell<bool>,
+  }
+
+  impl<'a> Schema for BorrowCellSchema<'a> {
+    type Txn = HoldBorrowTxn<'a>;
+
+    fn begin(&self) -> Self::Txn {
+      let _borrow = self
+        .hold_next
+        .replace(false)
+        .then(|| self.cell.borrow_mut());
+      HoldBorrowTxn {
+        cell: self.cell,
+        log: self.log,
+        hold_next: self.hold_next,
+        _borrow,
+        commit_other: None,
+      }
+    }
+
+    fn commit(mut txn: Self::Txn) -> Self {
+      // Drop any held borrow before reentrantly committing another writer (for Case 2).
+      txn._borrow = None;
+      if let Some(other_db) = txn.commit_other.take() {
+        other_db.write().commit();
+      }
+      Self {
+        cell: txn.cell,
+        log: txn.log,
+        hold_next: txn.hold_next,
+      }
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  // Case 1: Pre-S::commit stale check drops staged `txn` (releasing its `RefMut`) before
+  // dropping deferred captures (which mutably borrow the same `RefCell`), in LIFO order.
+  let cell = RefCell::new(0u32);
+  let log = RefCell::new(Vec::new());
+  let hold_next = Cell::new(true);
+  let db = Rc::new(unsync::Radex::new(BorrowCellSchema {
+    cell: &cell,
+    log: &log,
+    hold_next: &hold_next,
+  }));
+
+  let mut older = db.write();
+  let cap1 = BorrowOnDrop {
+    cell: &cell,
+    log: &log,
+    label: "cap1",
+  };
+  let cap2 = BorrowOnDrop {
+    cell: &cell,
+    log: &log,
+    label: "cap2",
+  };
+  older.defer(move || {
+    let _keep = &cap1;
+  });
+  older.defer(move || {
+    let _keep = &cap2;
+  });
+
+  // Newer writer commits without borrowing `cell`, advancing generation.
+  db.write().commit();
+  log.borrow_mut().clear();
+
+  // Older stale writer's commit must drop `txn` (releasing `RefMut`) before dropping `cap2`/`cap1`,
+  // avoiding a nested borrow panic (and process abort on alloc-only hosts).
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    older.commit();
+  }));
+  assert!(res.is_err());
+  assert_eq!(*cell.borrow(), 2);
+  assert_eq!(&*log.borrow(), &["txn-drop", "cap2", "cap1"]);
+
+  // Case 2: Post-S::commit reentrant stale check also drops `published`/`next`/`base` before
+  // draining deferred captures in LIFO order.
+  log.borrow_mut().clear();
+  let mut reentrant = db.write();
+  reentrant.commit_other = Some(Rc::clone(&db));
+  let cap_a = BorrowOnDrop {
+    cell: &cell,
+    log: &log,
+    label: "cap_a",
+  };
+  let cap_b = BorrowOnDrop {
+    cell: &cell,
+    log: &log,
+    label: "cap_b",
+  };
+  reentrant.defer(move || {
+    let _keep = &cap_a;
+  });
+  reentrant.defer(move || {
+    let _keep = &cap_b;
+  });
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    reentrant.commit();
+  }));
+  assert!(res.is_err());
+  assert_eq!(*cell.borrow(), 4);
+  assert_eq!(&*log.borrow(), &["txn-drop", "txn-drop", "cap_b", "cap_a"]);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_txn_preserves_ref_unwind_safe() {
+  #[derive(Default)]
+  struct SimpleSchema(u64);
+
+  impl Schema for SimpleSchema {
+    type Txn = u64;
+
+    fn begin(&self) -> Self::Txn {
+      self.0
+    }
+
+    fn commit(txn: Self::Txn) -> Self {
+      Self(txn)
+    }
+
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  fn assert_ref_unwind_safe<T: core::panic::RefUnwindSafe>() {}
+  assert_ref_unwind_safe::<radex::sync::Txn<'_, SimpleSchema>>();
+
+  let db = radex::sync::Radex::<SimpleSchema>::default();
+  let tx = db.write();
+  let v = std::panic::catch_unwind(|| tx.base().0).unwrap();
+  assert_eq!(v, 0);
+  tx.abort();
+}

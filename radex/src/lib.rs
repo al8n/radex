@@ -110,6 +110,10 @@ pub(crate) fn catch_first_panic(first_panic: &mut Option<PanicPayload>, f: impl 
 /// aborts an active unwind or prevents remaining captures from being destroyed.
 pub(crate) struct DeferredList<F>(std::vec::Vec<F>);
 
+// `DeferredList<F>` exposes no `&self` accessors to its stored callbacks, so holding a shared
+// reference across an unwind boundary cannot observe or invoke any captured state.
+impl<F> core::panic::RefUnwindSafe for DeferredList<F> {}
+
 impl<F> DeferredList<F> {
   #[inline]
   pub(crate) const fn new() -> Self {
@@ -142,6 +146,15 @@ impl<F> Drop for DeferredList<F> {
       } else {
         std::panic::resume_unwind(payload);
       }
+    }
+  }
+}
+
+#[cfg(not(feature = "std"))]
+impl<F> Drop for DeferredList<F> {
+  fn drop(&mut self) {
+    while let Some(f) = self.0.pop() {
+      drop(f);
     }
   }
 }

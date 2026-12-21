@@ -163,13 +163,13 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
     let Self {
       db,
       base_gen,
-      txn,
-      base,
       deferred,
+      base,
+      txn,
     } = self;
-    let deferred = deferred.into_vec();
     #[cfg(feature = "std")]
     {
+      let deferred = deferred.into_vec();
       let abort_pre_publish = |mut first_panic: Option<crate::PanicPayload>,
                                txn: Option<S::Txn>,
                                published: Option<S>,
@@ -242,18 +242,35 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
     }
     #[cfg(not(feature = "std"))]
     {
+      // `deferred` is bound before `base` and `txn` so any unwind drops staged state and `base`
+      // before `DeferredList` drains uninvoked captures in LIFO order. Before deliberate panics,
+      // explicitly release any `RefCell` borrow and drop staged values + `deferred` first so
+      // capture destructors cannot cause a nested panic during unwinding.
       if db.generation.get() != base_gen {
+        drop(txn);
+        drop(base);
+        drop(deferred);
         stale_commit();
       }
-      let next_gen = base_gen
-        .checked_add(1)
-        .expect("unsync transaction generation overflow");
+      let next_gen = match base_gen.checked_add(1) {
+        Some(next_gen) => next_gen,
+        None => {
+          drop(txn);
+          drop(base);
+          drop(deferred);
+          panic!("unsync transaction generation overflow");
+        }
+      };
       let next = S::commit(txn);
       let published = next.clone();
       let prev = {
         let mut state = db.state.borrow_mut();
         if db.generation.get() != base_gen {
           drop(state);
+          drop(published);
+          drop(next);
+          drop(base);
+          drop(deferred);
           stale_commit();
         }
         let prev = core::mem::replace(&mut *state, published);
@@ -262,7 +279,7 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
       };
       // Construct the guard before moving `prev` and `base` into the inner block so both old
       // snapshots finish dropping before deferred callbacks drain on unwind.
-      let deferred_guard = crate::DeferredLifoGuard::new(deferred, |f| f());
+      let deferred_guard = crate::DeferredLifoGuard::new(deferred.into_vec(), |f| f());
       {
         let (old_state, old_base) = (prev, base);
         #[cfg(feature = "watch")]
