@@ -246,9 +246,10 @@ fn with_drop_scopes<R>(
   create_if_missing: bool,
   f: impl FnOnce(&mut std::vec::Vec<DropScopeFrame>) -> R,
 ) -> Option<R> {
+  let mut f = Some(f);
   if let Ok(res) = DROP_SCOPES.try_with(|scopes| {
     let mut s = scopes.try_borrow_mut().ok()?;
-    Some(f(&mut s))
+    Some(f.take().expect("drop scope callback")(&mut s))
   }) {
     return res;
   }
@@ -273,14 +274,14 @@ fn with_drop_scopes<R>(
       THREAD_SCOPE_ID.with(|cell| cell.set(tid));
     }
     if let Some(pos) = guard.entries.iter().position(|(id, _)| *id == tid) {
-      let res = f(&mut guard.entries[pos].1);
+      let res = f.take().expect("drop scope callback")(&mut guard.entries[pos].1);
       if guard.entries[pos].1.is_empty() {
         released = Some(guard.entries.swap_remove(pos).1);
       }
       Some(res)
     } else if create_if_missing {
       let mut vec = std::vec::Vec::new();
-      let res = f(&mut vec);
+      let res = f.take().expect("drop scope callback")(&mut vec);
       if !vec.is_empty() {
         guard.entries.push((tid, vec));
       } else {
