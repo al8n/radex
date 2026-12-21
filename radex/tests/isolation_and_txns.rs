@@ -3268,7 +3268,7 @@ fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
 
     impl Clone for PanicOnCloneIndex {
       fn clone(&self) -> Self {
-        if self.panic_on_clone.load(Ordering::SeqCst) {
+        if self.panic_on_clone.swap(false, Ordering::SeqCst) {
           panic!("index-clone-commit-boom");
         }
         Self {
@@ -3588,10 +3588,28 @@ fn sync_bucket_comparison_and_clone_panics_keep_inline_rows_alive_until_unlock()
     }
     assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
 
+    {
+      let mut tx = db.write();
+      mutating_under_lock.store(true, Ordering::SeqCst);
+      // Clones rows[0..2] into scratch, then panics on row[2] while copying shared Small bucket.
+      panic_clone_countdown.store(3, Ordering::SeqCst);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.remove(&5u64);
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"flaky-inline-clone-boom")
+      );
+      panic_clone_countdown.store(0, Ordering::SeqCst);
+      mutating_under_lock.store(false, Ordering::SeqCst);
+      tx.abort();
+    }
+    assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+
     // Case 3: Shared Tree (> 64 rows) mid-copy CheapClone panic on insert & remove.
     {
       let mut tx = db.write();
-      for id in 1..=66u64 {
+      for id in 101..=166u64 {
         assert!(tx.rows.insert(mk(id, "tree")).unwrap().is_none());
       }
       tx.commit();
@@ -3618,7 +3636,7 @@ fn sync_bucket_comparison_and_clone_panics_keep_inline_rows_alive_until_unlock()
       mutating_under_lock.store(true, Ordering::SeqCst);
       panic_clone_countdown.store(4, Ordering::SeqCst);
       let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = tx.rows.remove(&33u64);
+        let _ = tx.rows.remove(&133u64);
       }));
       assert_eq!(
         res.unwrap_err().downcast_ref::<&str>(),
