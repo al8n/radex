@@ -6316,7 +6316,7 @@ fn owned_key_drop_panic_after_mutation_keeps_index_and_table_txns_invalidated() 
   const EXPECTED_IDX_INVALIDATED: &str =
     "index transaction was invalidated by a panic during a previous mutation";
   const EXPECTED_TBL_INVALIDATED: &str =
-    "table transaction was invalidated by a panic during a previous mutation";
+    "table transaction was invalidated by an earlier panic during mutation";
 
   struct OwnedDropComp {
     val: u8,
@@ -6623,13 +6623,12 @@ fn owned_key_drop_panic_after_mutation_keeps_index_and_table_txns_invalidated() 
     impl Drop for CountdownComp {
       fn drop(&mut self) {
         if self.is_owned_copy {
-          let prev = self
-            .drops_until_panic
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-              if v > 0 { Some(v - 1) } else { None }
-            });
-          if prev == Ok(1) {
-            panic!("removal-ops-key-drop-boom");
+          let cur = self.drops_until_panic.load(Ordering::SeqCst);
+          if cur > 0 {
+            self.drops_until_panic.store(cur - 1, Ordering::SeqCst);
+            if cur == 1 {
+              panic!("removal-ops-key-drop-boom");
+            }
           }
         }
       }

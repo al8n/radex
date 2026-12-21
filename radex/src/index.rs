@@ -143,13 +143,13 @@ pub(crate) enum IndexTxnState<T, S> {
   Committed { _snapshot: S },
 }
 
-pub(crate) type ActiveIndexParts<'a, T, S, Row> = (
-  &'a mut T,
-  &'a mut RetainedIndexRoots<S>,
+type SyncIndexState<C, V> = Option<IndexTxnState<RadixTxn<C, V>, Radix<C, V>>>;
+
+type SyncUniqueIndexParts<'a, C, Row> = (
+  &'a mut RadixTxn<C, Row>,
+  &'a mut RetainedIndexRoots<Radix<C, Row>>,
   &'a mut DeferredRows<Row>,
 );
-
-type SyncIndexState<C, V> = Option<IndexTxnState<RadixTxn<C, V>, Radix<C, V>>>;
 
 type SyncBucketIndexParts<'a, C, Row> = (
   &'a mut RadixTxn<C, Bucket<Row>>,
@@ -1052,14 +1052,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
   }
 
   #[inline]
-  fn begin_mutation_mut(
-    &mut self,
-  ) -> ActiveIndexParts<
-    '_,
-    RadixTxn<<E::Key as RadixKey>::Owned, Row>,
-    Radix<<E::Key as RadixKey>::Owned, Row>,
-    Row,
-  > {
+  fn begin_mutation_mut(&mut self) -> SyncUniqueIndexParts<'_, <E::Key as RadixKey>::Owned, Row> {
     if self.invalidated {
       index_txn_invalidated();
     }

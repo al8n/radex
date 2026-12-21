@@ -9,14 +9,19 @@ use crate::index::drop_index_txn_parts;
 use crate::{
   Error, KeyExtractor, MultiKeyExtractor, PrimaryKey, QueryKey, TableIndex,
   index::{
-    ActiveIndexParts, DeferredRows, IndexTxnState, MultiKeyOp, RetainedIndexRoots,
-    collect_multi_keys, diff_multi_keys, extract_owned_key, index_txn_committed,
-    index_txn_invalidated,
+    DeferredRows, IndexTxnState, MultiKeyOp, RetainedIndexRoots, collect_multi_keys,
+    diff_multi_keys, extract_owned_key, index_txn_committed, index_txn_invalidated,
   },
   key::cmp_owned_to_key,
 };
 
 type UnsyncIndexState<C, V> = Option<IndexTxnState<Radix<C, V>, Radix<C, V>>>;
+
+type UnsyncUniqueIndexParts<'a, C, Row> = (
+  &'a mut Radix<C, Row>,
+  &'a mut RetainedIndexRoots<Radix<C, Row>>,
+  &'a mut DeferredRows<Row>,
+);
 
 type UnsyncBucketIndexParts<'a, C, Row> = (
   &'a mut Radix<C, Bucket<Row>>,
@@ -245,14 +250,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
   }
 
   #[inline]
-  fn begin_mutation_mut(
-    &mut self,
-  ) -> ActiveIndexParts<
-    '_,
-    Radix<<E::Key as RadixKey>::Owned, Row>,
-    Radix<<E::Key as RadixKey>::Owned, Row>,
-    Row,
-  > {
+  fn begin_mutation_mut(&mut self) -> UnsyncUniqueIndexParts<'_, <E::Key as RadixKey>::Owned, Row> {
     if self.invalidated {
       index_txn_invalidated();
     }
