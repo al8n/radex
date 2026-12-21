@@ -48,13 +48,13 @@ macro_rules! define_btree {
       #[inline(never)]
       pub(super) fn drop_isolated(&mut self, first_panic: &mut Option<crate::PanicPayload>) {
         if let Some(row) = self.pending_row.take() {
-          crate::catch_first_panic(first_panic, || drop(row));
+          crate::catch_first_panic_leaf(first_panic, || drop(row));
         }
         while let Some(row) = self.scratch_rows.pop() {
-          crate::catch_first_panic(first_panic, || drop(row));
+          crate::catch_first_panic_leaf(first_panic, || drop(row));
         }
         if let Some(node) = self.pending_node.take() {
-          crate::catch_first_panic(first_panic, || drop(node));
+          crate::catch_first_panic_leaf(first_panic, || drop(node));
         }
       }
     }

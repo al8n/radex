@@ -3801,6 +3801,499 @@ fn run_nested_derived_teardown_mode(mode: &str) {
       assert!(inner_row_dropped.load(Ordering::SeqCst));
       assert!(outer_abort_ok.load(Ordering::SeqCst));
     }
+    "nested-table-in-table-explicit-abort-during-unwind-sync" => {
+      #[derive(Debug)]
+      struct BombRow {
+        id: u64,
+        armed: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+      }
+
+      impl Clone for BombRow {
+        fn clone(&self) -> Self {
+          Self {
+            id: self.id,
+            armed: Arc::clone(&self.armed),
+            dropped: Arc::clone(&self.dropped),
+          }
+        }
+      }
+      impl CheapClone for BombRow {}
+      impl Drop for BombRow {
+        fn drop(&mut self) {
+          self.dropped.store(true, Ordering::SeqCst);
+          if self.armed.load(Ordering::SeqCst) {
+            panic!("nested-table-bomb");
+          }
+        }
+      }
+
+      struct BombPk;
+      impl PrimaryKey<BombRow> for BombPk {
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        fn extract(row: &BombRow) -> Self::Ref<'_> {
+          &row.id
+        }
+      }
+
+      #[derive(Clone)]
+      struct OuterRow {
+        id: u64,
+        _inner: Table<BombRow, BombPk>,
+      }
+      impl CheapClone for OuterRow {}
+
+      struct OuterPk;
+      impl PrimaryKey<OuterRow> for OuterPk {
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        fn extract(row: &OuterRow) -> Self::Ref<'_> {
+          &row.id
+        }
+      }
+
+      #[derive(Clone, Default, Schema)]
+      struct HostSyncSchema {
+        rows: Table<Row, RowId>,
+      }
+
+      #[derive(Clone, Default, Schema)]
+      struct NestedHostSyncSchema {
+        nested: Table<OuterRow, OuterPk>,
+      }
+
+      struct ProbeOnUnwind {
+        passed: Arc<AtomicBool>,
+      }
+
+      impl Drop for ProbeOnUnwind {
+        fn drop(&mut self) {
+          assert!(std::thread::panicking());
+          let mut all_ok = true;
+          let make_outer_table = |armed: &Arc<AtomicBool>, dropped: &Arc<AtomicBool>| {
+            let inner = Table::<BombRow, BombPk>::new();
+            let mut itx = inner.txn();
+            assert!(
+              itx
+                .insert(BombRow {
+                  id: 1,
+                  armed: Arc::clone(armed),
+                  dropped: Arc::clone(dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            let inner = itx.commit();
+            let outer = Table::<OuterRow, OuterPk>::new();
+            let mut otx = outer.txn();
+            assert!(
+              otx
+                .insert(OuterRow {
+                  id: 1,
+                  _inner: inner
+                })
+                .unwrap()
+                .is_none()
+            );
+            otx.commit()
+          };
+
+          // 1. Explicit `Txn::abort()` with sole `Table<Table<Bomb, _>, _>` in uninvoked defer.
+          let armed = Arc::new(AtomicBool::new(false));
+          let dropped = Arc::new(AtomicBool::new(false));
+          let outer_table = make_outer_table(&armed, &dropped);
+          let db = radex::sync::Radex::<HostSyncSchema>::default();
+          armed.store(true, Ordering::SeqCst);
+          let res_abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db.write();
+            tx.defer(move || {
+              drop(outer_table);
+            });
+            tx.abort();
+          }));
+          if res_abort
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("nested-table-bomb")
+            || !dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          // 2. Implicit `Drop` of `Txn` during outer unwind suppresses without aborting.
+          let armed2 = Arc::new(AtomicBool::new(false));
+          let dropped2 = Arc::new(AtomicBool::new(false));
+          let outer_table2 = make_outer_table(&armed2, &dropped2);
+          armed2.store(true, Ordering::SeqCst);
+          {
+            let mut tx = db.write();
+            tx.defer(move || {
+              drop(outer_table2);
+            });
+            drop(tx);
+          }
+          if !dropped2.load(Ordering::SeqCst) {
+            all_ok = false;
+          }
+
+          // 3. Explicit `TableTxn::commit()` clearing sole `Table<Table<Bomb, _>, _>` during unwind.
+          let armed3 = Arc::new(AtomicBool::new(false));
+          let dropped3 = Arc::new(AtomicBool::new(false));
+          let outer_table3 = make_outer_table(&armed3, &dropped3);
+          let mut ttx = outer_table3.txn();
+          assert_eq!(ttx.clear(), 1);
+          drop(outer_table3);
+          armed3.store(true, Ordering::SeqCst);
+          let res_tcommit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ttx.commit();
+          }));
+          if res_tcommit
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("nested-table-bomb")
+            || !dropped3.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          // 4. Explicit `Txn::commit()` clearing nested table schema during unwind.
+          let armed4 = Arc::new(AtomicBool::new(false));
+          let dropped4 = Arc::new(AtomicBool::new(false));
+          let inner4 = {
+            let inner = Table::<BombRow, BombPk>::new();
+            let mut itx = inner.txn();
+            assert!(
+              itx
+                .insert(BombRow {
+                  id: 1,
+                  armed: Arc::clone(&armed4),
+                  dropped: Arc::clone(&dropped4),
+                })
+                .unwrap()
+                .is_none()
+            );
+            itx.commit()
+          };
+          let ndb = radex::sync::Radex::<NestedHostSyncSchema>::default();
+          {
+            let mut tx = ndb.write();
+            assert!(
+              tx.nested
+                .insert(OuterRow {
+                  id: 1,
+                  _inner: inner4,
+                })
+                .unwrap()
+                .is_none()
+            );
+            let _ = tx.commit();
+          }
+          armed4.store(true, Ordering::SeqCst);
+          let res_commit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = ndb.write();
+            assert_eq!(tx.nested.clear(), 1);
+            let _ = tx.commit();
+          }));
+          if res_commit
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("nested-table-bomb")
+            || !dropped4.load(Ordering::SeqCst)
+            || !ndb.read().nested.is_empty()
+          {
+            all_ok = false;
+          }
+
+          self.passed.store(all_ok, Ordering::SeqCst);
+        }
+      }
+
+      let passed = Arc::new(AtomicBool::new(false));
+      let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _probe = ProbeOnUnwind {
+          passed: Arc::clone(&passed),
+        };
+        panic!("outer-unwind");
+      }));
+      assert_eq!(
+        outer.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("outer-unwind")
+      );
+      assert!(passed.load(Ordering::SeqCst));
+    }
+    "nested-table-in-table-explicit-abort-during-unwind-unsync" => {
+      #[derive(Debug)]
+      struct BombRow {
+        id: u64,
+        armed: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+      }
+
+      impl Clone for BombRow {
+        fn clone(&self) -> Self {
+          Self {
+            id: self.id,
+            armed: Arc::clone(&self.armed),
+            dropped: Arc::clone(&self.dropped),
+          }
+        }
+      }
+      impl CheapClone for BombRow {}
+      impl Drop for BombRow {
+        fn drop(&mut self) {
+          self.dropped.store(true, Ordering::SeqCst);
+          if self.armed.load(Ordering::SeqCst) {
+            panic!("nested-table-bomb");
+          }
+        }
+      }
+
+      struct BombPk;
+      impl PrimaryKey<BombRow> for BombPk {
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        fn extract(row: &BombRow) -> Self::Ref<'_> {
+          &row.id
+        }
+      }
+
+      #[derive(Clone)]
+      struct OuterRow {
+        id: u64,
+        _inner: unsync::Table<BombRow, BombPk>,
+      }
+      impl CheapClone for OuterRow {}
+
+      struct OuterPk;
+      impl PrimaryKey<OuterRow> for OuterPk {
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        fn extract(row: &OuterRow) -> Self::Ref<'_> {
+          &row.id
+        }
+      }
+
+      #[derive(Clone, Default, Schema)]
+      struct HostUnsyncSchema {
+        rows: unsync::Table<Row, RowId>,
+      }
+
+      #[derive(Clone, Default, Schema)]
+      struct NestedHostUnsyncSchema {
+        nested: unsync::Table<OuterRow, OuterPk>,
+      }
+
+      struct ProbeOnUnwind {
+        passed: Arc<AtomicBool>,
+      }
+
+      impl Drop for ProbeOnUnwind {
+        fn drop(&mut self) {
+          assert!(std::thread::panicking());
+          let mut all_ok = true;
+
+          // 1. Explicit `Txn::abort()` with sole `unsync::Table<unsync::Table<Bomb, _>, _>` in defer.
+          let armed = Arc::new(AtomicBool::new(false));
+          let dropped = Arc::new(AtomicBool::new(false));
+          let outer_table = {
+            let inner = unsync::Table::<BombRow, BombPk>::new();
+            let mut itx = inner.txn();
+            assert!(
+              itx
+                .insert(BombRow {
+                  id: 1,
+                  armed: Arc::clone(&armed),
+                  dropped: Arc::clone(&dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            let inner = itx.commit();
+            let outer = unsync::Table::<OuterRow, OuterPk>::new();
+            let mut otx = outer.txn();
+            assert!(
+              otx
+                .insert(OuterRow {
+                  id: 1,
+                  _inner: inner
+                })
+                .unwrap()
+                .is_none()
+            );
+            otx.commit()
+          };
+          let db = unsync::Radex::<HostUnsyncSchema>::default();
+          armed.store(true, Ordering::SeqCst);
+          let res_abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db.write();
+            tx.defer(move || {
+              drop(outer_table);
+            });
+            tx.abort();
+          }));
+          if res_abort
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("nested-table-bomb")
+            || !dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          // 2. Implicit `Drop` of `Txn` during outer unwind suppresses without aborting.
+          let armed2 = Arc::new(AtomicBool::new(false));
+          let dropped2 = Arc::new(AtomicBool::new(false));
+          let outer_table2 = {
+            let inner = unsync::Table::<BombRow, BombPk>::new();
+            let mut itx = inner.txn();
+            assert!(
+              itx
+                .insert(BombRow {
+                  id: 1,
+                  armed: Arc::clone(&armed2),
+                  dropped: Arc::clone(&dropped2),
+                })
+                .unwrap()
+                .is_none()
+            );
+            let inner = itx.commit();
+            let outer = unsync::Table::<OuterRow, OuterPk>::new();
+            let mut otx = outer.txn();
+            assert!(
+              otx
+                .insert(OuterRow {
+                  id: 1,
+                  _inner: inner
+                })
+                .unwrap()
+                .is_none()
+            );
+            otx.commit()
+          };
+          armed2.store(true, Ordering::SeqCst);
+          {
+            let mut tx = db.write();
+            tx.defer(move || {
+              drop(outer_table2);
+            });
+            drop(tx);
+          }
+          if !dropped2.load(Ordering::SeqCst) {
+            all_ok = false;
+          }
+
+          // 3. Explicit `TableTxn::commit()` clearing sole nested unsync table during unwind.
+          let armed3 = Arc::new(AtomicBool::new(false));
+          let dropped3 = Arc::new(AtomicBool::new(false));
+          let outer_table3 = {
+            let inner = unsync::Table::<BombRow, BombPk>::new();
+            let mut itx = inner.txn();
+            assert!(
+              itx
+                .insert(BombRow {
+                  id: 1,
+                  armed: Arc::clone(&armed3),
+                  dropped: Arc::clone(&dropped3),
+                })
+                .unwrap()
+                .is_none()
+            );
+            let inner = itx.commit();
+            let outer = unsync::Table::<OuterRow, OuterPk>::new();
+            let mut otx = outer.txn();
+            assert!(
+              otx
+                .insert(OuterRow {
+                  id: 1,
+                  _inner: inner
+                })
+                .unwrap()
+                .is_none()
+            );
+            otx.commit()
+          };
+          let mut ttx = outer_table3.txn();
+          assert_eq!(ttx.clear(), 1);
+          drop(outer_table3);
+          armed3.store(true, Ordering::SeqCst);
+          let res_tcommit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ttx.commit();
+          }));
+          if res_tcommit
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("nested-table-bomb")
+            || !dropped3.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          // 4. Explicit `Txn::commit()` clearing nested unsync table schema during unwind.
+          let armed4 = Arc::new(AtomicBool::new(false));
+          let dropped4 = Arc::new(AtomicBool::new(false));
+          let inner4 = {
+            let inner = unsync::Table::<BombRow, BombPk>::new();
+            let mut itx = inner.txn();
+            assert!(
+              itx
+                .insert(BombRow {
+                  id: 1,
+                  armed: Arc::clone(&armed4),
+                  dropped: Arc::clone(&dropped4),
+                })
+                .unwrap()
+                .is_none()
+            );
+            itx.commit()
+          };
+          let ndb = unsync::Radex::<NestedHostUnsyncSchema>::default();
+          {
+            let mut tx = ndb.write();
+            assert!(
+              tx.nested
+                .insert(OuterRow {
+                  id: 1,
+                  _inner: inner4,
+                })
+                .unwrap()
+                .is_none()
+            );
+            let _ = tx.commit();
+          }
+          armed4.store(true, Ordering::SeqCst);
+          let res_commit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = ndb.write();
+            assert_eq!(tx.nested.clear(), 1);
+            let _ = tx.commit();
+          }));
+          if res_commit
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("nested-table-bomb")
+            || !dropped4.load(Ordering::SeqCst)
+            || !ndb.snapshot().nested.is_empty()
+          {
+            all_ok = false;
+          }
+
+          self.passed.store(all_ok, Ordering::SeqCst);
+        }
+      }
+
+      let passed = Arc::new(AtomicBool::new(false));
+      let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _probe = ProbeOnUnwind {
+          passed: Arc::clone(&passed),
+        };
+        panic!("outer-unwind");
+      }));
+      assert_eq!(
+        outer.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("outer-unwind")
+      );
+      assert!(passed.load(Ordering::SeqCst));
+    }
     other => panic!("unexpected nested teardown mode: {other}"),
   }
 }
@@ -3838,6 +4331,8 @@ fn nested_derived_schema_and_table_index_teardown_isolated() {
     "explicit-unwind-derived-field-order-unsync",
     "failed-table-commit-isolated-from-outer-abort-sync",
     "failed-table-commit-isolated-from-outer-abort-unsync",
+    "nested-table-in-table-explicit-abort-during-unwind-sync",
+    "nested-table-in-table-explicit-abort-during-unwind-unsync",
   ] {
     run_nested_derived_teardown_mode(mode);
   }
@@ -4183,6 +4678,8 @@ fn nested_derived_schema_and_table_index_teardown_subprocess() {
     "explicit-unwind-derived-field-order-unsync",
     "failed-table-commit-isolated-from-outer-abort-sync",
     "failed-table-commit-isolated-from-outer-abort-unsync",
+    "nested-table-in-table-explicit-abort-during-unwind-sync",
+    "nested-table-in-table-explicit-abort-during-unwind-unsync",
   ] {
     let output = std::process::Command::new(&exe)
       .arg("--exact")

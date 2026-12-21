@@ -173,7 +173,7 @@ macro_rules! define_bucket_core {
       pub(crate) fn drop_isolated(&mut self, first_panic: &mut Option<crate::PanicPayload>) {
         self.btree.drop_isolated(first_panic);
         if let Some(bucket) = self.bucket.take() {
-          crate::catch_first_panic(first_panic, || drop(bucket));
+          crate::catch_first_panic_leaf(first_panic, || drop(bucket));
         }
       }
 

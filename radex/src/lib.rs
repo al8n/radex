@@ -331,6 +331,34 @@ pub(crate) fn has_active_drop_scope() -> bool {
 }
 
 #[cfg(feature = "std")]
+#[inline]
+fn has_explicit_drop_scope() -> bool {
+  if let Ok(active) = DROP_SCOPES.try_with(|scopes| {
+    scopes.try_borrow().is_ok_and(|s| {
+      matches!(
+        s.last(),
+        Some(DropScopeFrame::Active {
+          collect_while_panicking: true,
+          ..
+        })
+      )
+    })
+  }) {
+    return active;
+  }
+  with_drop_scopes(false, |s| {
+    matches!(
+      s.last(),
+      Some(DropScopeFrame::Active {
+        collect_while_panicking: true,
+        ..
+      })
+    )
+  })
+  .unwrap_or(false)
+}
+
+#[cfg(feature = "std")]
 fn push_drop_scope(frame: DropScopeFrame) -> bool {
   with_drop_scopes(true, |s| {
     s.push(frame);
@@ -461,14 +489,14 @@ pub(crate) fn finish_drop_panic(payload: PanicPayload) {
   }
 }
 
-/// Drops a leaf value inside an isolated, scope-paused `catch_unwind` and finalizes any captured
-/// panic via [`finish_drop_panic`].
+/// Drops a leaf value inside an isolated `catch_unwind` and finalizes any captured panic via
+/// [`finish_drop_panic`].
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
 pub(crate) fn drop_isolated_value<T>(val: T) {
   let mut first_panic = None;
-  catch_first_panic(&mut first_panic, || drop(val));
+  catch_first_panic_leaf(&mut first_panic, || drop(val));
   if let Some(payload) = first_panic {
     finish_drop_panic(payload);
   }
@@ -507,6 +535,33 @@ pub(crate) fn catch_first_panic(first_panic: &mut Option<PanicPayload>, f: impl 
   if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
     record_first_panic(first_panic, payload);
   }
+}
+
+/// Drops a leaf value (such as a `Row`, primary/index trie, or bucket) inside `catch_unwind`.
+///
+/// Under normal execution or implicit `Drop`, pauses any enclosing drop scope so arbitrary user
+/// destructors observe normal standalone panic behavior. When running inside an explicit
+/// operation entered during an existing outer unwind (`collect_while_panicking == true`), opens a
+/// separate local collector so a nested `radex` handle stored inside the leaf (for example,
+/// `Table<Table<Row, _>, _>`) merges its panic into `first_panic` rather than being discarded.
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn catch_first_panic_leaf_mode(
+  first_panic: &mut Option<PanicPayload>,
+  explicit: bool,
+  f: impl FnOnce(),
+) {
+  if (explicit && std::thread::panicking()) || has_explicit_drop_scope() {
+    catch_first_panic_scoped_mode(first_panic, explicit, f);
+  } else {
+    catch_first_panic(first_panic, f);
+  }
+}
+
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn catch_first_panic_leaf(first_panic: &mut Option<PanicPayload>, f: impl FnOnce()) {
+  catch_first_panic_leaf_mode(first_panic, false, f);
 }
 
 /// Runs `f` inside `catch_unwind` with a fresh active drop scope so nested built-in destructors

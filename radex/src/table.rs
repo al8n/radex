@@ -218,20 +218,21 @@ impl<'a, Row, C: Ord + Clone> RemovalPlanner<'a, Row, C> {
   }
 }
 
-/// Plans compact, maximal-prefix deletions during a single ascending scan of an index-free primary
-/// trie.
+/// Plans compact, maximal-prefix deletions during a single ascending scan of a primary trie,
+/// optionally recording the ascending ordinal positions of selected rows for index maintenance.
 ///
 /// Online prefix collapsing merges wholly-selected subtrees (even when no row sits at the common
 /// prefix, such as fixed-width integer or byte keys) as soon as their branch closes, and front-
 /// coding avoids duplicating shared prefixes across retained entries. Selected ancestors with
 /// surviving unselected descendants are marked for exact-key removal.
-pub(crate) fn plan_index_free_removals<'a, Row: 'a, Pk: PrimaryKey<Row>>(
+pub(crate) fn plan_removals<'a, Row: 'a, Pk: PrimaryKey<Row>>(
   rows: impl Iterator<Item = &'a Row>,
   mut predicate: impl FnMut(&Row) -> bool,
+  mut selected_ordinals: Option<&mut Vec<usize>>,
 ) -> RemovalPlan<<Pk::Key as RadixKey>::Owned> {
   let mut planner = RemovalPlanner::new();
   let mut key_buf = Vec::new();
-  for row in rows {
+  for (ordinal, row) in rows.enumerate() {
     if predicate(row) {
       key_buf.clear();
       {
@@ -239,11 +240,51 @@ pub(crate) fn plan_index_free_removals<'a, Row: 'a, Pk: PrimaryKey<Row>>(
         key_buf.extend(extracted.components().map(Pk::Key::to_owned));
       }
       planner.on_selected::<Pk>(&key_buf);
+      if let Some(ordinals) = selected_ordinals.as_deref_mut() {
+        ordinals.push(ordinal);
+      }
     } else {
       planner.on_kept::<Pk>(row);
     }
   }
   planner.finish()
+}
+
+/// Removes the rows at `selected_ordinals` (ascending ordinal positions within `rows`) from
+/// `indexes` while borrowing each row from a retained pre-delete primary snapshot.
+pub(crate) fn remove_selected_from_indexes<'a, Row, Pk, Idx>(
+  indexes: &mut Idx::Txn,
+  rows: impl Iterator<Item = &'a Row>,
+  selected_ordinals: &[usize],
+) where
+  Row: CheapClone + 'a,
+  Pk: PrimaryKey<Row>,
+  Idx: TableIndex<Row, Pk>,
+{
+  let mut pk_buf = Vec::new();
+  let mut sel_cursor = 0;
+  for (ordinal, old) in rows.enumerate() {
+    if sel_cursor == selected_ordinals.len() {
+      break;
+    }
+    if ordinal == selected_ordinals[sel_cursor] {
+      sel_cursor += 1;
+      pk_buf.clear();
+      {
+        let extracted = Pk::extract(old);
+        pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+      }
+      Idx::remove(indexes, &pk_buf, old);
+    }
+  }
+}
+
+#[cfg(test)]
+pub(crate) fn plan_index_free_removals<'a, Row: 'a, Pk: PrimaryKey<Row>>(
+  rows: impl Iterator<Item = &'a Row>,
+  predicate: impl FnMut(&Row) -> bool,
+) -> RemovalPlan<<Pk::Key as RadixKey>::Owned> {
+  plan_removals::<Row, Pk>(rows, predicate, None)
 }
 
 /// A strongly typed, immutable, `O(1)`-clone in-memory table backed by persistent `iradix` tries.
@@ -308,7 +349,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   fn drop_isolated(&mut self) {
     let mut first_panic = None;
     if let Some(primary) = self.primary.take() {
-      crate::catch_first_panic(&mut first_panic, || drop(primary));
+      crate::catch_first_panic_leaf(&mut first_panic, || drop(primary));
     }
     if let Some(indexes) = self.indexes.take() {
       crate::catch_first_panic_scoped(&mut first_panic, || drop(indexes));
@@ -644,10 +685,10 @@ impl<Row, IdxTxn> TxnStaging<Row, IdxTxn> {
     drop_candidate: fn(IdxTxn),
   ) {
     if let Some(row) = self.pending_row.take() {
-      crate::catch_first_panic(first_panic, || drop(row));
+      crate::catch_first_panic_leaf_mode(first_panic, explicit, || drop(row));
     }
     while let Some(row) = self.deferred_rows.pop() {
-      crate::catch_first_panic(first_panic, || drop(row));
+      crate::catch_first_panic_leaf_mode(first_panic, explicit, || drop(row));
     }
     if let Some(candidate) = self.pending_candidate.take() {
       crate::catch_first_panic_scoped_mode(first_panic, explicit, || drop_candidate(candidate));
@@ -698,10 +739,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> DeferredCleanup<Row, Pk, Idx> {
   fn drop_non_empty(&mut self) {
     let mut first_panic = None;
     while let Some(row) = self.deferred_rows.pop() {
-      crate::catch_first_panic(&mut first_panic, || drop(row));
+      crate::catch_first_panic_leaf(&mut first_panic, || drop(row));
     }
     while let Some(root) = self.deferred_roots.pop() {
-      crate::catch_first_panic(&mut first_panic, || drop(root));
+      crate::catch_first_panic_leaf(&mut first_panic, || drop(root));
     }
     if let Some(base_table) = self._base_table.take() {
       crate::catch_first_panic_scoped(&mut first_panic, || drop(base_table));
@@ -771,7 +812,7 @@ fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
         indexes,
         cleanup,
       }) => {
-        crate::catch_first_panic(&mut first_panic, || drop(primary));
+        crate::catch_first_panic_leaf(&mut first_panic, || drop(primary));
         if core::mem::needs_drop::<Idx::Txn>() {
           crate::catch_first_panic_scoped(&mut first_panic, || Idx::__drop_txn_isolated(indexes));
         }
@@ -787,8 +828,8 @@ fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
         // Drop `_dropped_primary` before `_cleanup` so any retained `base` root stays referenced by
         // `_cleanup` and all row destructors run through `_cleanup`.
         #[cfg(feature = "watch")]
-        crate::catch_first_panic(&mut first_panic, || drop(_dropped_primary));
-        crate::catch_first_panic(&mut first_panic, || drop(_committed_primary));
+        crate::catch_first_panic_leaf(&mut first_panic, || drop(_dropped_primary));
+        crate::catch_first_panic_leaf(&mut first_panic, || drop(_committed_primary));
         if let Some(indexes) = _indexes
           && core::mem::needs_drop::<Idx::Txn>()
         {
@@ -1260,7 +1301,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   /// the number of rows removed.
   ///
   /// Keeps a clean table clean if no rows match `predicate`.
-  pub fn remove_where(&mut self, mut predicate: impl FnMut(&Row) -> bool) -> usize
+  pub fn remove_where(&mut self, predicate: impl FnMut(&Row) -> bool) -> usize
   where
     Row: CheapClone,
   {
@@ -1269,127 +1310,120 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     let needs_root_defer =
       core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>();
-    if !Idx::NEEDS_PER_ROW_REMOVE {
-      let plan = match self.inner.as_ref() {
-        Some(TxnInner::Clean(table)) => {
-          plan_index_free_removals::<Row, Pk>(table.primary_ref().values(), predicate)
-        }
-        Some(TxnInner::Dirty(dirty)) => {
-          plan_index_free_removals::<Row, Pk>(dirty.primary.values(), predicate)
-        }
-        Some(TxnInner::Committed { .. }) | None => txn_committed(),
-      };
-      return match plan {
-        RemovalPlan::Empty => 0,
-        RemovalPlan::RemoveAll => {
-          let DirtyState {
-            primary, cleanup, ..
-          } = self.ensure_dirty_mut();
-          let count = primary.len();
-          if needs_root_defer {
-            #[cfg(feature = "watch")]
-            let fresh = cleanup.base_primary().txn();
-            #[cfg(not(feature = "watch"))]
-            let fresh = Radix::new().txn();
-            let old_snap = core::mem::replace(primary, fresh).commit();
-            cleanup.deferred_roots.push(old_snap);
-          }
-          primary.clear();
-          self.invalidated = false;
-          count
-        }
-        RemovalPlan::Ops(ops) => {
-          let DirtyState {
-            primary, cleanup, ..
-          } = self.ensure_dirty_mut();
-          if needs_root_defer {
-            #[cfg(feature = "watch")]
-            let placeholder = cleanup.base_primary().txn();
-            #[cfg(not(feature = "watch"))]
-            let placeholder = Radix::new().txn();
-            let snap = core::mem::replace(primary, placeholder).commit();
-            *primary = snap.txn();
-            cleanup.deferred_roots.push(snap);
-          }
-          let mut removed = 0;
-          ops.for_each_op(|key, exact| {
-            if exact {
-              // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
-              // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
-              if let Some(old) = primary.remove(key) {
-                if core::mem::needs_drop::<Row>() {
-                  cleanup.deferred_rows.push(old);
-                }
-                removed += 1;
-              }
-            } else {
-              removed += primary.delete_prefix(key);
-            }
-          });
-          self.invalidated = false;
-          removed
-        }
-      };
-    }
-
-    let keys_to_remove: Vec<Vec<<Pk::Key as RadixKey>::Owned>> = match self.inner.as_ref() {
-      Some(TxnInner::Clean(table)) => table
-        .primary_ref()
-        .values()
-        .filter(|row| predicate(row))
-        .map(|row| {
-          let extracted = Pk::extract(row);
-          extracted.components().map(Pk::Key::to_owned).collect()
-        })
-        .collect(),
-      Some(TxnInner::Dirty(dirty)) => dirty
-        .primary
-        .values()
-        .filter(|row| predicate(row))
-        .map(|row| {
-          let extracted = Pk::extract(row);
-          extracted.components().map(Pk::Key::to_owned).collect()
-        })
-        .collect(),
+    let mut selected_ordinals = Vec::new();
+    let collect_ordinals = Idx::NEEDS_PER_ROW_REMOVE.then_some(&mut selected_ordinals);
+    let plan = match self.inner.as_ref() {
+      Some(TxnInner::Clean(table)) => {
+        plan_removals::<Row, Pk>(table.primary_ref().values(), predicate, collect_ordinals)
+      }
+      Some(TxnInner::Dirty(dirty)) => {
+        plan_removals::<Row, Pk>(dirty.primary.values(), predicate, collect_ordinals)
+      }
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
     };
-    if keys_to_remove.is_empty() {
-      return 0;
-    }
-    let DirtyState {
-      primary,
-      indexes,
-      cleanup,
-    } = self.ensure_dirty_mut();
-    let mut pk_buf = Vec::new();
-    let mut removed = 0;
-    for pk in &keys_to_remove {
-      if let Some(old) = primary.remove(pk.as_slice()) {
-        if core::mem::needs_drop::<Row>() {
-          cleanup.deferred_rows.push(old);
-          let old_ref = cleanup
-            .deferred_rows
-            .last()
-            .expect("just pushed removed row");
-          pk_buf.clear();
-          {
-            let extracted = Pk::extract(old_ref);
-            pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+    match plan {
+      RemovalPlan::Empty => 0,
+      RemovalPlan::RemoveAll => {
+        let DirtyState {
+          primary,
+          indexes,
+          cleanup,
+        } = self.ensure_dirty_mut();
+        let count = primary.len();
+        if needs_root_defer || Idx::NEEDS_PER_ROW_REMOVE {
+          #[cfg(feature = "watch")]
+          let fresh = cleanup.base_primary().txn();
+          #[cfg(not(feature = "watch"))]
+          let fresh = Radix::new().txn();
+          let old_snap = core::mem::replace(primary, fresh).commit();
+          primary.clear();
+          if needs_root_defer {
+            cleanup.deferred_roots.push(old_snap);
+            if Idx::NEEDS_PER_ROW_REMOVE {
+              let old_snap_ref = cleanup
+                .deferred_roots
+                .last()
+                .expect("just pushed pre-remove snapshot");
+              let mut pk_buf = Vec::new();
+              for old in old_snap_ref.values() {
+                pk_buf.clear();
+                {
+                  let extracted = Pk::extract(old);
+                  pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+                }
+                Idx::remove(indexes, &pk_buf, old);
+              }
+            }
+          } else {
+            let mut pk_buf = Vec::new();
+            for old in old_snap.values() {
+              pk_buf.clear();
+              {
+                let extracted = Pk::extract(old);
+                pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+              }
+              Idx::remove(indexes, &pk_buf, old);
+            }
           }
-          Idx::remove(indexes, &pk_buf, old_ref);
         } else {
-          pk_buf.clear();
-          {
-            let extracted = Pk::extract(&old);
-            pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
-          }
-          Idx::remove(indexes, &pk_buf, &old);
+          primary.clear();
         }
-        removed += 1;
+        self.invalidated = false;
+        count
+      }
+      RemovalPlan::Ops(ops) => {
+        let DirtyState {
+          primary,
+          indexes,
+          cleanup,
+        } = self.ensure_dirty_mut();
+        if needs_root_defer || Idx::NEEDS_PER_ROW_REMOVE {
+          #[cfg(feature = "watch")]
+          let placeholder = cleanup.base_primary().txn();
+          #[cfg(not(feature = "watch"))]
+          let placeholder = Radix::new().txn();
+          let snap = core::mem::replace(primary, placeholder).commit();
+          *primary = snap.txn();
+          if needs_root_defer {
+            cleanup.deferred_roots.push(snap);
+            if Idx::NEEDS_PER_ROW_REMOVE {
+              let snap_ref = cleanup
+                .deferred_roots
+                .last()
+                .expect("just pushed pre-remove snapshot");
+              remove_selected_from_indexes::<Row, Pk, Idx>(
+                indexes,
+                snap_ref.values(),
+                &selected_ordinals,
+              );
+            }
+          } else {
+            remove_selected_from_indexes::<Row, Pk, Idx>(
+              indexes,
+              snap.values(),
+              &selected_ordinals,
+            );
+          }
+        }
+        let mut removed = 0;
+        ops.for_each_op(|key, exact| {
+          if exact {
+            // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
+            // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
+            if let Some(old) = primary.remove(key) {
+              if core::mem::needs_drop::<Row>() {
+                cleanup.deferred_rows.push(old);
+              }
+              removed += 1;
+            }
+          } else {
+            removed += primary.delete_prefix(key);
+          }
+        });
+        self.invalidated = false;
+        removed
       }
     }
-    self.invalidated = false;
-    removed
   }
 
   /// Removes every row from the primary and all secondary indexes, returning the number of rows
@@ -1517,7 +1551,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         {
           let mut first_panic = None;
           #[cfg(feature = "watch")]
-          crate::catch_first_panic(&mut first_panic, || drop(dropped_primary));
+          crate::catch_first_panic_leaf_mode(&mut first_panic, true, || drop(dropped_primary));
           if core::mem::needs_drop::<Idx::Txn>() {
             crate::catch_first_panic_scoped_explicit(&mut first_panic, || {
               Idx::__drop_txn_isolated(indexes)
