@@ -384,7 +384,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Download matrix leg summaries
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           path: matrix-results
           pattern: matrix-bench-*
