@@ -21,6 +21,32 @@ pub trait Schema {
   /// [`notify_changes_since`](Self::notify_changes_since) is called after publication.
   fn commit(txn: Self::Txn) -> Self;
 
+  /// Returns `true` if any table inside `txn` was poisoned by an earlier panic during mutation.
+  ///
+  /// Checked by reference before [`commit_with_cleanup`](Self::commit_with_cleanup) consumes
+  /// `txn`, allowing the database wrapper to release any writer lock before dropping retained
+  /// staged rows. Manual implementations wrapping [`TableTxn`](crate::TableTxn) should delegate
+  /// to [`SchemaTable::is_table_txn_poisoned`]; `#[derive(Schema)]` generates this automatically.
+  #[inline]
+  fn is_txn_poisoned(_txn: &Self::Txn) -> bool {
+    false
+  }
+
+  /// Finalizes `txn` into the next immutable snapshot and passes it to `publish`, keeping any
+  /// displaced rows and detached trie snapshots alive until after `publish` returns.
+  ///
+  /// `sync::Radex` releases its writer lock inside `publish` before returning, ensuring row
+  /// destructors never run while the writer lock is held. Manual implementations wrapping
+  /// [`TableTxn`](crate::TableTxn) should delegate to [`SchemaTable::commit_table_with_cleanup`];
+  /// `#[derive(Schema)]` generates this automatically.
+  #[inline]
+  fn commit_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R
+  where
+    Self: Sized,
+  {
+    publish(Self::commit(txn))
+  }
+
   /// Fires watch notifications for every table and index that changed between `old` and `self`.
   ///
   /// Called strictly **after** `self` has been atomically published as the live snapshot.
@@ -40,6 +66,22 @@ pub trait SchemaTable {
 
   /// Finalizes the per-table transaction into the next immutable table snapshot.
   fn commit_table(txn: Self::Txn) -> Self;
+
+  /// Returns `true` if `txn` was poisoned by an earlier panic during mutation.
+  #[inline]
+  fn is_table_txn_poisoned(_txn: &Self::Txn) -> bool {
+    false
+  }
+
+  /// Finalizes `txn` into the next immutable table snapshot and passes it to `publish`, keeping
+  /// any displaced rows and detached trie snapshots alive until after `publish` returns.
+  #[inline]
+  fn commit_table_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R
+  where
+    Self: Sized,
+  {
+    publish(Self::commit_table(txn))
+  }
 
   /// Fires watch notifications for changes between `old` and `self`.
   #[cfg(feature = "watch")]

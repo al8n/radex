@@ -6,6 +6,8 @@ use core::cell::RefCell;
 use radex::{
   CheapClone, KeyExtractor, PrimaryKey, Schema, SchemaTable, SecondaryIndex, Table, unsync,
 };
+#[cfg(feature = "std")]
+use radex::{MultiIndex, MultiKeyExtractor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Obj {
@@ -62,6 +64,21 @@ impl Schema for MultiTableSchema {
       primary_tbl: Table::commit_table(txn.primary_tbl),
       audit_tbl: Table::commit_table(txn.audit_tbl),
     }
+  }
+
+  fn is_txn_poisoned(txn: &Self::Txn) -> bool {
+    Table::is_table_txn_poisoned(&txn.primary_tbl) || Table::is_table_txn_poisoned(&txn.audit_tbl)
+  }
+
+  fn commit_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R {
+    Table::commit_table_with_cleanup(txn.primary_tbl, |primary_tbl| {
+      Table::commit_table_with_cleanup(txn.audit_tbl, |audit_tbl| {
+        publish(Self {
+          primary_tbl,
+          audit_tbl,
+        })
+      })
+    })
   }
 
   #[cfg(feature = "watch")]
@@ -1568,6 +1585,14 @@ fn sync_table_phase2_panic_retains_staged_rows_until_after_writer_unlock() {
       }
     }
 
+    fn is_txn_poisoned(txn: &Self::Txn) -> bool {
+      Table::is_table_txn_poisoned(&txn.rows)
+    }
+
+    fn commit_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R {
+      Table::commit_table_with_cleanup(txn.rows, |rows| publish(Self { rows }))
+    }
+
     #[cfg(feature = "watch")]
     fn notify_changes_since(&self, old: &Self) {
       self.rows.notify_table_changes_since(&old.rows);
@@ -1581,14 +1606,16 @@ fn sync_table_phase2_panic_retains_staged_rows_until_after_writer_unlock() {
   let row2_dropped = Arc::new(AtomicBool::new(false));
 
   let mut tx = db.write();
-  tx.rows
-    .insert(Arc::new(DropWritesRow {
-      id: 1,
-      panic_on_extract: false,
-      db: Some(Arc::clone(&db)),
-      dropped: Arc::clone(&row1_dropped),
-    }))
-    .unwrap();
+  assert!(
+    tx.rows
+      .insert(Arc::new(DropWritesRow {
+        id: 1,
+        panic_on_extract: false,
+        db: Some(Arc::clone(&db)),
+        dropped: Arc::clone(&row1_dropped),
+      }))
+      .is_ok()
+  );
   assert!(!row1_dropped.load(Ordering::SeqCst));
 
   let row2 = Arc::new(DropWritesRow {
@@ -1620,14 +1647,16 @@ fn sync_table_phase2_panic_retains_staged_rows_until_after_writer_unlock() {
   let unwind_dropped = Arc::new(AtomicBool::new(false));
   let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let mut tx = db.write();
-    tx.rows
-      .insert(Arc::new(DropWritesRow {
-        id: 10,
-        panic_on_extract: false,
-        db: Some(Arc::clone(&db)),
-        dropped: Arc::clone(&unwind_dropped),
-      }))
-      .unwrap();
+    assert!(
+      tx.rows
+        .insert(Arc::new(DropWritesRow {
+          id: 10,
+          panic_on_extract: false,
+          db: Some(Arc::clone(&db)),
+          dropped: Arc::clone(&unwind_dropped),
+        }))
+        .is_ok()
+    );
     let _ = tx.rows.insert(Arc::new(DropWritesRow {
       id: 20,
       panic_on_extract: true,
@@ -1640,6 +1669,36 @@ fn sync_table_phase2_panic_retains_staged_rows_until_after_writer_unlock() {
     Some(&"phase2-extractor-boom")
   );
   assert!(unwind_dropped.load(Ordering::SeqCst));
+  assert!(db.read().rows.is_empty());
+
+  // Case 3: Committing a poisoned transaction unlocks the writer mutex before dropping staged rows.
+  let commit_row1_dropped = Arc::new(AtomicBool::new(false));
+  let commit_row2_dropped = Arc::new(AtomicBool::new(false));
+  let commit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut tx = db.write();
+    assert!(
+      tx.rows
+        .insert(Arc::new(DropWritesRow {
+          id: 30,
+          panic_on_extract: false,
+          db: Some(Arc::clone(&db)),
+          dropped: Arc::clone(&commit_row1_dropped),
+        }))
+        .is_ok()
+    );
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = tx.rows.insert(Arc::new(DropWritesRow {
+        id: 40,
+        panic_on_extract: true,
+        db: Some(Arc::clone(&db)),
+        dropped: Arc::clone(&commit_row2_dropped),
+      }));
+    }));
+    tx.commit();
+  }));
+  assert!(commit_res.is_err());
+  assert!(commit_row1_dropped.load(Ordering::SeqCst));
+  assert!(commit_row2_dropped.load(Ordering::SeqCst));
   assert!(db.read().rows.is_empty());
 }
 
@@ -1728,6 +1787,14 @@ fn unsync_table_phase2_panic_retains_staged_rows_until_abort() {
       }
     }
 
+    fn is_txn_poisoned(txn: &Self::Txn) -> bool {
+      unsync::Table::is_table_txn_poisoned(&txn.rows)
+    }
+
+    fn commit_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R {
+      unsync::Table::commit_table_with_cleanup(txn.rows, |rows| publish(Self { rows }))
+    }
+
     #[cfg(feature = "watch")]
     fn notify_changes_since(&self, old: &Self) {
       self.rows.notify_table_changes_since(&old.rows);
@@ -1739,14 +1806,16 @@ fn unsync_table_phase2_panic_retains_staged_rows_until_abort() {
   let row2_dropped = Rc::new(Cell::new(false));
 
   let mut tx = db.write();
-  tx.rows
-    .insert(Rc::new(UnsyncDropRow {
-      id: 1,
-      panic_on_extract: false,
-      db: Some(Rc::clone(&db)),
-      dropped: Rc::clone(&row1_dropped),
-    }))
-    .unwrap();
+  assert!(
+    tx.rows
+      .insert(Rc::new(UnsyncDropRow {
+        id: 1,
+        panic_on_extract: false,
+        db: Some(Rc::clone(&db)),
+        dropped: Rc::clone(&row1_dropped),
+      }))
+      .is_ok()
+  );
   assert!(!row1_dropped.get());
 
   let row2 = Rc::new(UnsyncDropRow {
@@ -1770,4 +1839,637 @@ fn unsync_table_phase2_panic_retains_staged_rows_until_abort() {
   assert!(row1_dropped.get());
   assert!(row2_dropped.get());
   assert!(db.snapshot().rows.is_empty());
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_bulk_deletions_defer_reentrant_row_drops_until_after_unlock() {
+  use core::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    struct ReentrantRow {
+      key: &'static str,
+      group: &'static str,
+      db: Option<Arc<radex::sync::Radex<BulkSchema>>>,
+      drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for ReentrantRow {
+      fn drop(&mut self) {
+        if let Some(db) = self.db.take() {
+          // Deadlocks if triggered while the outer writer mutex is still held.
+          let tx = db.write();
+          tx.abort();
+        }
+        self.drops.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    type RowArc = Arc<ReentrantRow>;
+
+    struct RowPk;
+    impl PrimaryKey<RowArc> for RowPk {
+      type Key = str;
+      type Ref<'a> = &'a str;
+      fn extract(row: &RowArc) -> Self::Ref<'_> {
+        row.key
+      }
+    }
+
+    struct GroupKey;
+    impl KeyExtractor<RowArc> for GroupKey {
+      const NAME: &'static str = "bulk.group";
+      const ALLOW_MISSING: bool = true;
+      type Key = str;
+      type Ref<'a> = &'a str;
+      fn extract(row: &RowArc) -> Option<Self::Ref<'_>> {
+        (!row.group.is_empty()).then_some(row.group)
+      }
+    }
+
+    struct BulkSchema {
+      plain: Table<RowArc, RowPk>,
+      indexed: Table<RowArc, RowPk, SecondaryIndex<RowArc, GroupKey>>,
+    }
+
+    impl Default for BulkSchema {
+      fn default() -> Self {
+        Self {
+          plain: Table::new(),
+          indexed: Table::new(),
+        }
+      }
+    }
+
+    struct BulkTxn {
+      plain: radex::TableTxn<RowArc, RowPk>,
+      indexed: radex::TableTxn<RowArc, RowPk, SecondaryIndex<RowArc, GroupKey>>,
+    }
+
+    impl Schema for BulkSchema {
+      type Txn = BulkTxn;
+
+      fn begin(&self) -> Self::Txn {
+        BulkTxn {
+          plain: self.plain.begin_table(),
+          indexed: self.indexed.begin_table(),
+        }
+      }
+
+      fn commit(txn: Self::Txn) -> Self {
+        Self {
+          plain: Table::commit_table(txn.plain),
+          indexed: Table::commit_table(txn.indexed),
+        }
+      }
+
+      fn is_txn_poisoned(txn: &Self::Txn) -> bool {
+        Table::is_table_txn_poisoned(&txn.plain) || Table::is_table_txn_poisoned(&txn.indexed)
+      }
+
+      fn commit_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R {
+        Table::commit_table_with_cleanup(txn.plain, |plain| {
+          Table::commit_table_with_cleanup(txn.indexed, |indexed| publish(Self { plain, indexed }))
+        })
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.plain.notify_table_changes_since(&old.plain);
+        self.indexed.notify_table_changes_since(&old.indexed);
+      }
+    }
+
+    let db = Arc::new(radex::sync::Radex::<BulkSchema>::default());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mk = |key: &'static str, group: &'static str| {
+      Arc::new(ReentrantRow {
+        key,
+        group,
+        db: Some(Arc::clone(&db)),
+        drops: Arc::clone(&drops),
+      })
+    };
+
+    // 1. Same-txn insert + clear() on both index-free and indexed tables, then commit.
+    {
+      let mut tx = db.write();
+      assert!(tx.plain.insert(mk("a", "")).is_ok());
+      assert!(tx.indexed.insert(mk("a", "g1")).is_ok());
+      assert_eq!(tx.plain.clear(), 1);
+      assert_eq!(tx.indexed.clear(), 1);
+      // Rows must stay alive while writer mutex is held.
+      assert_eq!(drops.load(Ordering::SeqCst), 0);
+      tx.commit();
+      assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    // 2. Same-txn insert + remove_prefix() on both index-free and indexed tables, then commit.
+    {
+      let mut tx = db.write();
+      assert!(tx.plain.insert(mk("p/1", "")).is_ok());
+      assert!(tx.plain.insert(mk("p/2", "")).is_ok());
+      assert!(tx.indexed.insert(mk("p/1", "g1")).is_ok());
+      assert_eq!(tx.plain.remove_prefix("p/"), 2);
+      assert_eq!(tx.indexed.remove_prefix("p/"), 1);
+      assert_eq!(drops.load(Ordering::SeqCst), 2);
+      tx.commit();
+      assert_eq!(drops.load(Ordering::SeqCst), 5);
+    }
+
+    // 3. Same-txn insert + remove_where() (RemoveAll and mixed exact+prefix Ops) + abort/commit.
+    {
+      let mut tx = db.write();
+      // Mixed ancestor ("k") selected while descendant ("k/keep") survives forces exact removal.
+      assert!(tx.plain.insert(mk("k", "")).is_ok());
+      assert!(tx.plain.insert(mk("k/keep", "")).is_ok());
+      assert!(tx.plain.insert(mk("z/1", "")).is_ok());
+      assert!(tx.indexed.insert(mk("k", "g1")).is_ok());
+      assert!(tx.indexed.insert(mk("k/keep", "g2")).is_ok());
+      assert_eq!(tx.plain.remove_where(|r| r.key != "k/keep"), 2);
+      assert_eq!(tx.indexed.remove_where(|r| r.key == "k"), 1);
+      assert_eq!(drops.load(Ordering::SeqCst), 5);
+      tx.commit();
+      assert_eq!(drops.load(Ordering::SeqCst), 8);
+    }
+    {
+      let mut tx = db.write();
+      assert_eq!(tx.plain.remove_where(|_| true), 1);
+      assert_eq!(tx.indexed.remove_where(|_| true), 1);
+      assert_eq!(drops.load(Ordering::SeqCst), 8);
+      tx.commit();
+      assert_eq!(drops.load(Ordering::SeqCst), 10);
+    }
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(Duration::from_secs(5))
+    .expect("reentrant bulk-delete destructors deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_replacement_update_panic_retains_displaced_row_until_after_unlock() {
+  use core::sync::atomic::{AtomicBool, Ordering};
+  use std::time::Duration;
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    struct MultiRow {
+      id: u64,
+      panic_on_multi: bool,
+      db: Option<Arc<radex::sync::Radex<MultiSchema>>>,
+      dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for MultiRow {
+      fn drop(&mut self) {
+        if let Some(db) = self.db.take() {
+          let tx = db.write();
+          tx.abort();
+        }
+        self.dropped.store(true, Ordering::SeqCst);
+      }
+    }
+
+    type RowArc = Arc<MultiRow>;
+
+    struct RowPk;
+    impl PrimaryKey<RowArc> for RowPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &RowArc) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct PanicMulti;
+    impl MultiKeyExtractor<RowArc> for PanicMulti {
+      const NAME: &'static str = "multi.tags";
+      const ALLOW_MISSING: bool = true;
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      type Iter<'a> = core::iter::Empty<&'a u64>;
+      fn extract(row: &RowArc) -> Self::Iter<'_> {
+        if row.panic_on_multi {
+          panic!("multi-apply-update-boom");
+        }
+        core::iter::empty()
+      }
+    }
+
+    struct MultiSchema {
+      rows: Table<RowArc, RowPk, MultiIndex<RowArc, PanicMulti>>,
+    }
+
+    impl Default for MultiSchema {
+      fn default() -> Self {
+        Self { rows: Table::new() }
+      }
+    }
+
+    struct MultiTxn {
+      rows: radex::TableTxn<RowArc, RowPk, MultiIndex<RowArc, PanicMulti>>,
+    }
+
+    impl Schema for MultiSchema {
+      type Txn = MultiTxn;
+
+      fn begin(&self) -> Self::Txn {
+        MultiTxn {
+          rows: self.rows.begin_table(),
+        }
+      }
+
+      fn commit(txn: Self::Txn) -> Self {
+        Self {
+          rows: Table::commit_table(txn.rows),
+        }
+      }
+
+      fn is_txn_poisoned(txn: &Self::Txn) -> bool {
+        Table::is_table_txn_poisoned(&txn.rows)
+      }
+
+      fn commit_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R {
+        Table::commit_table_with_cleanup(txn.rows, |rows| publish(Self { rows }))
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.rows.notify_table_changes_since(&old.rows);
+      }
+    }
+
+    let db = Arc::new(radex::sync::Radex::<MultiSchema>::default());
+    let prev_dropped = Arc::new(AtomicBool::new(false));
+    let new_dropped = Arc::new(AtomicBool::new(false));
+
+    let mut tx = db.write();
+    // Transaction-only row with empty MultiIndex key set -> primary holds its only reference.
+    assert!(
+      tx.rows
+        .insert(Arc::new(MultiRow {
+          id: 1,
+          panic_on_multi: false,
+          db: Some(Arc::clone(&db)),
+          dropped: Arc::clone(&prev_dropped),
+        }))
+        .is_ok()
+    );
+    // Replacement panics inside MultiIndex::apply_update; `prev` must stay retained until unlock.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = tx.rows.insert(Arc::new(MultiRow {
+        id: 1,
+        panic_on_multi: true,
+        db: Some(Arc::clone(&db)),
+        dropped: Arc::clone(&new_dropped),
+      }));
+    }));
+    assert_eq!(
+      res.unwrap_err().downcast_ref::<&str>(),
+      Some(&"multi-apply-update-boom")
+    );
+    assert!(!prev_dropped.load(Ordering::SeqCst));
+    assert!(!new_dropped.load(Ordering::SeqCst));
+
+    // Rejecting commit on the poisoned transaction must unlock before dropping `prev`.
+    let commit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      tx.commit();
+    }));
+    assert!(commit_res.is_err());
+    assert!(prev_dropped.load(Ordering::SeqCst));
+    assert!(new_dropped.load(Ordering::SeqCst));
+    assert!(db.read().rows.is_empty());
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(Duration::from_secs(5))
+    .expect("displaced replacement row deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}
+
+#[cfg(all(feature = "std", feature = "derive"))]
+#[test]
+fn derived_schema_poisoned_commit_unlocks_before_dropping_other_tables() {
+  use core::sync::atomic::{AtomicBool, Ordering};
+  use std::time::Duration;
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    struct DerivedDropRow {
+      id: u64,
+      panic_on_extract: bool,
+      db: Option<Arc<radex::sync::Radex<DerivedTwoTableSchema>>>,
+      dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for DerivedDropRow {
+      fn drop(&mut self) {
+        if let Some(db) = self.db.take() {
+          let tx = db.write();
+          tx.abort();
+        }
+        self.dropped.store(true, Ordering::SeqCst);
+      }
+    }
+
+    type RowArc = Arc<DerivedDropRow>;
+
+    struct RowPk;
+    impl PrimaryKey<RowArc> for RowPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &RowArc) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct OptPanicIdx;
+    impl KeyExtractor<RowArc> for OptPanicIdx {
+      const NAME: &'static str = "derived.opt_panic";
+      const ALLOW_MISSING: bool = true;
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &RowArc) -> Option<Self::Ref<'_>> {
+        if row.panic_on_extract {
+          panic!("derived-phase2-boom");
+        }
+        None
+      }
+    }
+
+    #[derive(Default, radex::Schema)]
+    struct DerivedTwoTableSchema {
+      clean_other: Table<RowArc, RowPk>,
+      failing: Table<RowArc, RowPk, SecondaryIndex<RowArc, OptPanicIdx>>,
+    }
+
+    let db = Arc::new(radex::sync::Radex::<DerivedTwoTableSchema>::default());
+    let other_dropped = Arc::new(AtomicBool::new(false));
+    let failing_dropped = Arc::new(AtomicBool::new(false));
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = db.write();
+      assert!(
+        tx.clean_other
+          .insert(Arc::new(DerivedDropRow {
+            id: 1,
+            panic_on_extract: false,
+            db: Some(Arc::clone(&db)),
+            dropped: Arc::clone(&other_dropped),
+          }))
+          .is_ok()
+      );
+      let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.failing.insert(Arc::new(DerivedDropRow {
+          id: 2,
+          panic_on_extract: true,
+          db: Some(Arc::clone(&db)),
+          dropped: Arc::clone(&failing_dropped),
+        }));
+      }));
+      assert!(!other_dropped.load(Ordering::SeqCst));
+      assert!(!failing_dropped.load(Ordering::SeqCst));
+      tx.commit();
+    }));
+    assert!(res.is_err());
+    assert!(other_dropped.load(Ordering::SeqCst));
+    assert!(failing_dropped.load(Ordering::SeqCst));
+    assert!(db.read().clean_other.is_empty());
+    assert!(db.read().failing.is_empty());
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(Duration::from_secs(5))
+    .expect("derived poisoned commit deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn implicit_txn_drop_isolates_panicking_staged_row_during_active_unwind() {
+  use core::sync::atomic::{AtomicBool, Ordering};
+
+  // Sync Radex: implicit drop during active Phase 2 unwind must not abort when a staged row's
+  // destructor also panics.
+  {
+    struct PanicDropRow {
+      id: u64,
+      panic_on_extract: bool,
+      panic_on_drop: bool,
+      dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for PanicDropRow {
+      fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+        if self.panic_on_drop {
+          panic!("sync-staged-row-drop-boom");
+        }
+      }
+    }
+
+    type RowArc = Arc<PanicDropRow>;
+
+    struct RowPk;
+    impl PrimaryKey<RowArc> for RowPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &RowArc) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct OptPanicIdx;
+    impl KeyExtractor<RowArc> for OptPanicIdx {
+      const NAME: &'static str = "unwind.opt_panic";
+      const ALLOW_MISSING: bool = true;
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &RowArc) -> Option<Self::Ref<'_>> {
+        if row.panic_on_extract {
+          panic!("sync-outer-phase2-boom");
+        }
+        None
+      }
+    }
+
+    struct SyncSchema {
+      rows: Table<RowArc, RowPk, SecondaryIndex<RowArc, OptPanicIdx>>,
+    }
+    impl Default for SyncSchema {
+      fn default() -> Self {
+        Self { rows: Table::new() }
+      }
+    }
+    struct SyncTxn {
+      rows: radex::TableTxn<RowArc, RowPk, SecondaryIndex<RowArc, OptPanicIdx>>,
+    }
+    impl Schema for SyncSchema {
+      type Txn = SyncTxn;
+      fn begin(&self) -> Self::Txn {
+        SyncTxn {
+          rows: self.rows.begin_table(),
+        }
+      }
+      fn commit(txn: Self::Txn) -> Self {
+        Self {
+          rows: Table::commit_table(txn.rows),
+        }
+      }
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.rows.notify_table_changes_since(&old.rows);
+      }
+    }
+
+    let db = radex::sync::Radex::<SyncSchema>::default();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = db.write();
+      assert!(
+        tx.rows
+          .insert(Arc::new(PanicDropRow {
+            id: 1,
+            panic_on_extract: false,
+            panic_on_drop: true,
+            dropped: Arc::clone(&dropped),
+          }))
+          .is_ok()
+      );
+      let _ = tx.rows.insert(Arc::new(PanicDropRow {
+        id: 2,
+        panic_on_extract: true,
+        panic_on_drop: false,
+        dropped: Arc::new(AtomicBool::new(false)),
+      }));
+    }));
+    assert_eq!(
+      res.unwrap_err().downcast_ref::<&str>(),
+      Some(&"sync-outer-phase2-boom")
+    );
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(db.read().rows.is_empty());
+  }
+
+  // Unsync Radex under `std`: implicit drop during active Phase 2 unwind must likewise suppress
+  // a secondary staged-row destructor panic instead of aborting the process.
+  {
+    struct UnsyncPanicDropRow {
+      id: u64,
+      panic_on_extract: bool,
+      panic_on_drop: bool,
+      dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for UnsyncPanicDropRow {
+      fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+        if self.panic_on_drop {
+          panic!("unsync-staged-row-drop-boom");
+        }
+      }
+    }
+
+    type RowRc = Rc<UnsyncPanicDropRow>;
+
+    struct RowPk;
+    impl PrimaryKey<RowRc> for RowPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &RowRc) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct OptPanicIdx;
+    impl KeyExtractor<RowRc> for OptPanicIdx {
+      const NAME: &'static str = "unsync_unwind.opt_panic";
+      const ALLOW_MISSING: bool = true;
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &RowRc) -> Option<Self::Ref<'_>> {
+        if row.panic_on_extract {
+          panic!("unsync-outer-phase2-boom");
+        }
+        None
+      }
+    }
+
+    struct UnsyncSchema {
+      rows: unsync::Table<RowRc, RowPk, unsync::SecondaryIndex<RowRc, OptPanicIdx>>,
+    }
+    impl Clone for UnsyncSchema {
+      fn clone(&self) -> Self {
+        Self {
+          rows: self.rows.clone(),
+        }
+      }
+    }
+    impl Default for UnsyncSchema {
+      fn default() -> Self {
+        Self {
+          rows: unsync::Table::new(),
+        }
+      }
+    }
+    struct UnsyncTxn {
+      rows: unsync::TableTxn<RowRc, RowPk, unsync::SecondaryIndex<RowRc, OptPanicIdx>>,
+    }
+    impl Schema for UnsyncSchema {
+      type Txn = UnsyncTxn;
+      fn begin(&self) -> Self::Txn {
+        UnsyncTxn {
+          rows: self.rows.begin_table(),
+        }
+      }
+      fn commit(txn: Self::Txn) -> Self {
+        Self {
+          rows: unsync::Table::commit_table(txn.rows),
+        }
+      }
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.rows.notify_table_changes_since(&old.rows);
+      }
+    }
+
+    let db = unsync::Radex::<UnsyncSchema>::default();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = db.write();
+      assert!(
+        tx.rows
+          .insert(Rc::new(UnsyncPanicDropRow {
+            id: 1,
+            panic_on_extract: false,
+            panic_on_drop: true,
+            dropped: Arc::clone(&dropped),
+          }))
+          .is_ok()
+      );
+      let _ = tx.rows.insert(Rc::new(UnsyncPanicDropRow {
+        id: 2,
+        panic_on_extract: true,
+        panic_on_drop: false,
+        dropped: Arc::new(AtomicBool::new(false)),
+      }));
+    }));
+    assert_eq!(
+      res.unwrap_err().downcast_ref::<&str>(),
+      Some(&"unsync-outer-phase2-boom")
+    );
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(db.snapshot().rows.is_empty());
+  }
 }

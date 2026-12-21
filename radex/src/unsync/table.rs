@@ -7,14 +7,8 @@ use iradix::{RadixKey, unsync::Radix};
 use super::RowIter;
 use crate::{
   InsertError, PrimaryKey, QueryKey, SchemaTable, TableIndex,
-  table::{RemovalPlan, plan_index_free_removals},
+  table::{RemovalPlan, plan_index_free_removals, poisoned},
 };
-
-#[cold]
-#[inline(never)]
-const fn poisoned() -> ! {
-  panic!("table transaction was poisoned by an earlier panic during mutation")
-}
 
 /// Single-threaded (`Rc`-backed), strongly typed, immutable, `O(1)`-clone in-memory table built on
 /// `iradix::unsync::Radix` with zero atomic reference-count overhead.
@@ -158,7 +152,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Table<Row, Pk, Idx> {
     Idx: Clone,
   {
     TableTxn {
-      inner: TxnInner::Clean(self.clone()),
+      inner: Some(TxnInner::Clean(self.clone())),
       poisoned: false,
     }
   }
@@ -190,6 +184,16 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> + Clone> SchemaTable
     txn.commit()
   }
 
+  #[inline]
+  fn is_table_txn_poisoned(txn: &Self::Txn) -> bool {
+    txn.is_poisoned()
+  }
+
+  #[inline]
+  fn commit_table_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R {
+    txn.commit_with_cleanup(publish)
+  }
+
   #[cfg(feature = "watch")]
   #[inline]
   fn notify_table_changes_since(&self, old: &Self) {
@@ -217,23 +221,95 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx> {
   }
 }
 
+struct DeferredCleanup<C, Row> {
+  deferred_roots: Vec<Radix<C, Row>>,
+  deferred_rows: Vec<Row>,
+}
+
+impl<C, Row> DeferredCleanup<C, Row> {
+  #[inline]
+  const fn new() -> Self {
+    Self {
+      deferred_roots: Vec::new(),
+      deferred_rows: Vec::new(),
+    }
+  }
+}
+
+#[cfg(feature = "std")]
+impl<C, Row> Drop for DeferredCleanup<C, Row> {
+  fn drop(&mut self) {
+    let mut first_panic = None;
+    while let Some(row) = self.deferred_rows.pop() {
+      crate::catch_first_panic(&mut first_panic, || drop(row));
+    }
+    while let Some(root) = self.deferred_roots.pop() {
+      crate::catch_first_panic(&mut first_panic, || drop(root));
+    }
+    if let Some(payload) = first_panic {
+      if std::thread::panicking() {
+        crate::drop_panic_payload(payload);
+      } else {
+        std::panic::resume_unwind(payload);
+      }
+    }
+  }
+}
+
 enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
   Clean(Table<Row, Pk, Idx>),
   Dirty {
     primary: Radix<<Pk::Key as RadixKey>::Owned, Row>,
     indexes: Idx::Txn,
+    cleanup: DeferredCleanup<<Pk::Key as RadixKey>::Owned, Row>,
   },
 }
 
 /// Write transaction handle for an [`unsync::Table`](Table), lazily promoted on first mutation.
 pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> = ()> {
-  inner: TxnInner<Row, Pk, Idx>,
+  inner: Option<TxnInner<Row, Pk, Idx>>,
   /// Set while mutating primary and secondary indexes so a panic mid-mutation renders the
   /// transaction uncommittable without moving or dropping previously staged rows eagerly.
   poisoned: bool,
 }
 
+#[cfg(feature = "std")]
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Drop for TableTxn<Row, Pk, Idx> {
+  fn drop(&mut self) {
+    let Some(inner) = self.inner.take() else {
+      return;
+    };
+    let mut first_panic = None;
+    match inner {
+      TxnInner::Clean(table) => {
+        crate::catch_first_panic(&mut first_panic, || drop(table));
+      }
+      TxnInner::Dirty {
+        primary,
+        indexes,
+        cleanup,
+      } => {
+        crate::catch_first_panic(&mut first_panic, || drop(primary));
+        crate::catch_first_panic(&mut first_panic, || drop(indexes));
+        crate::catch_first_panic(&mut first_panic, || drop(cleanup));
+      }
+    }
+    if let Some(payload) = first_panic {
+      if std::thread::panicking() {
+        crate::drop_panic_payload(payload);
+      } else {
+        std::panic::resume_unwind(payload);
+      }
+    }
+  }
+}
+
 impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> {
+  #[inline]
+  pub(crate) const fn is_poisoned(&self) -> bool {
+    self.poisoned
+  }
+
   /// Returns `true` if this table has been mutated in the current transaction.
   #[inline]
   pub const fn is_dirty(&self) -> bool {
@@ -241,8 +317,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       poisoned();
     }
     match &self.inner {
-      TxnInner::Clean(_) => false,
-      TxnInner::Dirty { .. } => true,
+      Some(TxnInner::Clean(_)) => false,
+      Some(TxnInner::Dirty { .. }) => true,
+      None => unreachable!(),
     }
   }
 
@@ -253,8 +330,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       poisoned();
     }
     match &self.inner {
-      TxnInner::Clean(table) => table.len(),
-      TxnInner::Dirty { primary, .. } => primary.len(),
+      Some(TxnInner::Clean(table)) => table.len(),
+      Some(TxnInner::Dirty { primary, .. }) => primary.len(),
+      None => unreachable!(),
     }
   }
 
@@ -274,7 +352,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     if self.poisoned {
       poisoned();
     }
-    match &self.inner {
+    match self.inner.as_ref().expect("active table transaction") {
       TxnInner::Clean(table) => table.get(pk),
       TxnInner::Dirty { primary, .. } => primary.get(pk.as_query_key()),
     }
@@ -286,7 +364,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     if self.poisoned {
       poisoned();
     }
-    match &self.inner {
+    match self.inner.as_ref().expect("active table transaction") {
       TxnInner::Clean(table) => table.first(),
       TxnInner::Dirty { primary, .. } => primary.minimum().map(|(_, row)| row),
     }
@@ -298,7 +376,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     if self.poisoned {
       poisoned();
     }
-    match &self.inner {
+    match self.inner.as_ref().expect("active table transaction") {
       TxnInner::Clean(table) => RowIter::values(table.primary.values()),
       TxnInner::Dirty { primary, .. } => RowIter::values(primary.values()),
     }
@@ -315,7 +393,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       poisoned();
     }
     let q = prefix.as_query_key();
-    match &self.inner {
+    match self.inner.as_ref().expect("active table transaction") {
       TxnInner::Clean(table) => RowIter::descendants(table.primary.descendants_inclusive(q)),
       TxnInner::Dirty { primary, .. } => RowIter::descendants(primary.descendants_inclusive(q)),
     }
@@ -332,24 +410,38 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       poisoned();
     }
     let q = key.as_query_key();
-    match &self.inner {
+    match self.inner.as_ref().expect("active table transaction") {
       TxnInner::Clean(table) => table.primary.get_ancestor(q),
       TxnInner::Dirty { primary, .. } => primary.get_ancestor(q),
     }
   }
 
-  fn ensure_dirty_mut(&mut self) -> (&mut Radix<<Pk::Key as RadixKey>::Owned, Row>, &mut Idx::Txn) {
+  fn ensure_dirty_mut(
+    &mut self,
+  ) -> (
+    &mut Radix<<Pk::Key as RadixKey>::Owned, Row>,
+    &mut Idx::Txn,
+    &mut DeferredCleanup<<Pk::Key as RadixKey>::Owned, Row>,
+  ) {
     if self.poisoned {
       poisoned();
     }
-    if let TxnInner::Clean(table) = &self.inner {
+    if let Some(TxnInner::Clean(table)) = &self.inner {
       let primary = table.primary.clone();
       let indexes = table.indexes.begin();
-      self.inner = TxnInner::Dirty { primary, indexes };
+      self.inner = Some(TxnInner::Dirty {
+        primary,
+        indexes,
+        cleanup: DeferredCleanup::new(),
+      });
     }
     self.poisoned = true;
-    match &mut self.inner {
-      TxnInner::Dirty { primary, indexes } => (primary, indexes),
+    match self.inner.as_mut().expect("active table transaction") {
+      TxnInner::Dirty {
+        primary,
+        indexes,
+        cleanup,
+      } => (primary, indexes, cleanup),
       TxnInner::Clean(_) => unreachable!(),
     }
   }
@@ -357,20 +449,32 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   fn ensure_dirty_with_indexes_mut(
     &mut self,
     indexes: Idx::Txn,
-  ) -> (&mut Radix<<Pk::Key as RadixKey>::Owned, Row>, &mut Idx::Txn) {
+  ) -> (
+    &mut Radix<<Pk::Key as RadixKey>::Owned, Row>,
+    &mut Idx::Txn,
+    &mut DeferredCleanup<<Pk::Key as RadixKey>::Owned, Row>,
+  ) {
     if self.poisoned {
       poisoned();
     }
     match &self.inner {
-      TxnInner::Clean(table) => {
+      Some(TxnInner::Clean(table)) => {
         let primary = table.primary.clone();
-        self.inner = TxnInner::Dirty { primary, indexes };
+        self.inner = Some(TxnInner::Dirty {
+          primary,
+          indexes,
+          cleanup: DeferredCleanup::new(),
+        });
       }
-      TxnInner::Dirty { .. } => unreachable!(),
+      Some(TxnInner::Dirty { .. }) | None => unreachable!(),
     }
     self.poisoned = true;
-    match &mut self.inner {
-      TxnInner::Dirty { primary, indexes } => (primary, indexes),
+    match self.inner.as_mut().expect("active table transaction") {
+      TxnInner::Dirty {
+        primary,
+        indexes,
+        cleanup,
+      } => (primary, indexes, cleanup),
       TxnInner::Clean(_) => unreachable!(),
     }
   }
@@ -391,7 +495,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       let pk = Pk::extract(&row);
       pk.components().map(Pk::Key::to_owned).collect()
     };
-    let pending_indexes = match &self.inner {
+    let pending_indexes = match self.inner.as_ref().expect("active table transaction") {
       TxnInner::Clean(table) => {
         if Idx::SUPPORTS_CLEAN_VALIDATION {
           match table.primary.get(pk_owned.as_slice()) {
@@ -408,7 +512,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           .map(|()| Some(candidate))
         }
       }
-      TxnInner::Dirty { primary, indexes } => match primary.get(pk_owned.as_slice()) {
+      TxnInner::Dirty {
+        primary, indexes, ..
+      } => match primary.get(pk_owned.as_slice()) {
         Some(old) => Idx::validate_update(indexes, &pk_owned, old, &row),
         None => Idx::validate_insert(indexes, &pk_owned, &row),
       }
@@ -420,17 +526,28 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     };
 
     let row_clone = row.cheap_clone();
-    let (primary, indexes) = match pending_indexes {
+    let (primary, indexes, cleanup) = match pending_indexes {
       Some(indexes_txn) => self.ensure_dirty_with_indexes_mut(indexes_txn),
       None => self.ensure_dirty_mut(),
     };
     let prev = primary.insert(pk_owned.as_slice(), row_clone);
-    match &prev {
-      Some(old) => Idx::apply_update(indexes, &pk_owned, old, &row),
-      None => Idx::apply_insert(indexes, &pk_owned, &row),
+    match prev {
+      Some(old) => {
+        cleanup.deferred_rows.push(old);
+        let old_ref = cleanup
+          .deferred_rows
+          .last()
+          .expect("just pushed displaced row");
+        Idx::apply_update(indexes, &pk_owned, old_ref, &row);
+        self.poisoned = false;
+        Ok(cleanup.deferred_rows.pop())
+      }
+      None => {
+        Idx::apply_insert(indexes, &pk_owned, &row);
+        self.poisoned = false;
+        Ok(None)
+      }
     }
-    self.poisoned = false;
-    Ok(prev)
   }
 
   /// Removes the row identified by `pk` from the primary and all secondary indexes.
@@ -443,7 +560,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       poisoned();
     }
     let pk = pk.as_query_key();
-    match &self.inner {
+    match self.inner.as_ref().expect("active table transaction") {
       TxnInner::Clean(table) => {
         table.primary.get(pk)?;
       }
@@ -451,16 +568,23 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         primary.get(pk)?;
       }
     }
-    let (primary, indexes) = self.ensure_dirty_mut();
+    let (primary, indexes, cleanup) = self.ensure_dirty_mut();
     let old = primary.remove(pk);
     if Idx::NEEDS_PER_ROW_REMOVE
-      && let Some(ref old_row) = old
+      && let Some(old_row) = old
     {
+      cleanup.deferred_rows.push(old_row);
+      let old_ref = cleanup
+        .deferred_rows
+        .last()
+        .expect("just pushed removed row");
       let old_pk: Vec<<Pk::Key as RadixKey>::Owned> = {
-        let extracted = Pk::extract(old_row);
+        let extracted = Pk::extract(old_ref);
         extracted.components().map(Pk::Key::to_owned).collect()
       };
-      Idx::remove(indexes, &old_pk, old_row);
+      Idx::remove(indexes, &old_pk, old_ref);
+      self.poisoned = false;
+      return cleanup.deferred_rows.pop();
     }
     self.poisoned = false;
     old
@@ -479,7 +603,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       poisoned();
     }
     let q = prefix.as_query_key();
-    match &self.inner {
+    match self.inner.as_ref().expect("active table transaction") {
       TxnInner::Clean(table) => {
         if table.primary.descendants_inclusive(q).next().is_none() {
           return 0;
@@ -491,13 +615,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         }
       }
     }
-    let (primary, indexes) = self.ensure_dirty_mut();
+    let (primary, indexes, cleanup) = self.ensure_dirty_mut();
+    cleanup.deferred_roots.push(primary.clone());
     let removed_count = if !Idx::NEEDS_PER_ROW_REMOVE {
       primary.delete_prefix(q)
     } else {
-      let removed = primary.drain_prefix(q);
+      let start = cleanup.deferred_rows.len();
+      cleanup.deferred_rows.extend(primary.drain_prefix(q));
       let mut pk_buf = Vec::new();
-      for old in &removed {
+      for old in &cleanup.deferred_rows[start..] {
         pk_buf.clear();
         {
           let extracted = Pk::extract(old);
@@ -505,7 +631,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         }
         Idx::remove(indexes, &pk_buf, old);
       }
-      removed.len()
+      cleanup.deferred_rows.len() - start
     };
     self.poisoned = false;
     removed_count
@@ -523,7 +649,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       poisoned();
     }
     if !Idx::NEEDS_PER_ROW_REMOVE {
-      let plan = match &self.inner {
+      let plan = match self.inner.as_ref().expect("active table transaction") {
         TxnInner::Clean(table) => {
           plan_index_free_removals::<Row, Pk>(table.primary.values(), predicate)
         }
@@ -534,20 +660,23 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       return match plan {
         RemovalPlan::Empty => 0,
         RemovalPlan::RemoveAll => {
-          let (primary, _) = self.ensure_dirty_mut();
+          let (primary, _, cleanup) = self.ensure_dirty_mut();
           let count = primary.len();
-          primary.clear();
+          let old_snap = core::mem::replace(primary, Radix::new());
+          cleanup.deferred_roots.push(old_snap);
           self.poisoned = false;
           count
         }
         RemovalPlan::Ops(ops) => {
-          let (primary, _) = self.ensure_dirty_mut();
+          let (primary, _, cleanup) = self.ensure_dirty_mut();
+          cleanup.deferred_roots.push(primary.clone());
           let mut removed = 0;
           ops.for_each_op(|key, exact| {
             if exact {
               // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
               // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
-              if primary.remove(key).is_some() {
+              if let Some(old) = primary.remove(key) {
+                cleanup.deferred_rows.push(old);
                 removed += 1;
               }
             } else {
@@ -560,38 +689,45 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       };
     }
 
-    let to_remove: Vec<Row> = match &self.inner {
-      TxnInner::Clean(table) => table
-        .primary
-        .values()
-        .filter(|row| predicate(row))
-        .map(CheapClone::cheap_clone)
-        .collect(),
-      TxnInner::Dirty { primary, .. } => primary
-        .values()
-        .filter(|row| predicate(row))
-        .map(CheapClone::cheap_clone)
-        .collect(),
-    };
-    if to_remove.is_empty() {
+    let keys_to_remove: Vec<Vec<<Pk::Key as RadixKey>::Owned>> =
+      match self.inner.as_ref().expect("active table transaction") {
+        TxnInner::Clean(table) => table
+          .primary
+          .values()
+          .filter(|row| predicate(row))
+          .map(|row| {
+            let extracted = Pk::extract(row);
+            extracted.components().map(Pk::Key::to_owned).collect()
+          })
+          .collect(),
+        TxnInner::Dirty { primary, .. } => primary
+          .values()
+          .filter(|row| predicate(row))
+          .map(|row| {
+            let extracted = Pk::extract(row);
+            extracted.components().map(Pk::Key::to_owned).collect()
+          })
+          .collect(),
+      };
+    if keys_to_remove.is_empty() {
       return 0;
     }
-    let (primary, indexes) = self.ensure_dirty_mut();
+    let (primary, indexes, cleanup) = self.ensure_dirty_mut();
     let mut pk_buf = Vec::new();
     let mut removed = 0;
-    for row in &to_remove {
-      pk_buf.clear();
-      {
-        let extracted = Pk::extract(row);
-        pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
-      }
-      if let Some(old) = primary.remove(pk_buf.as_slice()) {
+    for pk in &keys_to_remove {
+      if let Some(old) = primary.remove(pk.as_slice()) {
+        cleanup.deferred_rows.push(old);
+        let old_ref = cleanup
+          .deferred_rows
+          .last()
+          .expect("just pushed removed row");
         pk_buf.clear();
         {
-          let extracted = Pk::extract(&old);
+          let extracted = Pk::extract(old_ref);
           pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
         }
-        Idx::remove(indexes, &pk_buf, &old);
+        Idx::remove(indexes, &pk_buf, old_ref);
         removed += 1;
       }
     }
@@ -610,16 +746,17 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     if self.is_empty() {
       return 0;
     }
-    let (primary, indexes) = self.ensure_dirty_mut();
-    let removed_count = if !Idx::NEEDS_PER_ROW_REMOVE {
-      let count = primary.len();
-      primary.clear();
-      count
-    } else {
-      let empty: &[<Pk::Key as RadixKey>::Owned] = &[];
-      let removed = primary.drain_prefix(empty);
+    let (primary, indexes, cleanup) = self.ensure_dirty_mut();
+    let old_snap = core::mem::replace(primary, Radix::new());
+    cleanup.deferred_roots.push(old_snap);
+    let old_snap_ref = cleanup
+      .deferred_roots
+      .last()
+      .expect("just pushed pre-clear snapshot");
+    let removed_count = old_snap_ref.len();
+    if Idx::NEEDS_PER_ROW_REMOVE {
       let mut pk_buf = Vec::new();
-      for old in &removed {
+      for old in old_snap_ref.values() {
         pk_buf.clear();
         {
           let extracted = Pk::extract(old);
@@ -627,8 +764,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         }
         Idx::remove(indexes, &pk_buf, old);
       }
-      removed.len()
-    };
+    }
     self.poisoned = false;
     removed_count
   }
@@ -636,17 +772,51 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   /// Commits staged mutations into the next immutable [`Table`], returning the original untouched
   /// if no writes occurred.
   #[inline]
-  pub fn commit(self) -> Table<Row, Pk, Idx> {
+  pub fn commit(mut self) -> Table<Row, Pk, Idx> {
     if self.poisoned {
       poisoned();
     }
-    match self.inner {
+    match self.inner.take().expect("active table transaction") {
       TxnInner::Clean(table) => table,
-      TxnInner::Dirty { primary, indexes } => Table {
+      TxnInner::Dirty {
         primary,
-        indexes: Idx::commit(indexes),
-        _marker: PhantomData,
-      },
+        indexes,
+        cleanup,
+      } => {
+        let committed = Table {
+          primary,
+          indexes: Idx::commit(indexes),
+          _marker: PhantomData,
+        };
+        drop(cleanup);
+        committed
+      }
+    }
+  }
+
+  #[inline]
+  pub(crate) fn commit_with_cleanup<R>(
+    mut self,
+    publish: impl FnOnce(Table<Row, Pk, Idx>) -> R,
+  ) -> R {
+    if self.poisoned {
+      poisoned();
+    }
+    match self.inner.take().expect("active table transaction") {
+      TxnInner::Clean(table) => publish(table),
+      TxnInner::Dirty {
+        primary,
+        indexes,
+        cleanup,
+      } => {
+        let committed = Table {
+          primary,
+          indexes: Idx::commit(indexes),
+          _marker: PhantomData,
+        };
+        let _cleanup = cleanup;
+        publish(committed)
+      }
     }
   }
 }

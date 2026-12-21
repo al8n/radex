@@ -101,6 +101,16 @@ impl Schema for WatchSchema {
     }
   }
 
+  fn is_txn_poisoned(txn: &Self::Txn) -> bool {
+    Table::is_table_txn_poisoned(&txn.entries) || Table::is_table_txn_poisoned(&txn.other)
+  }
+
+  fn commit_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R {
+    Table::commit_table_with_cleanup(txn.entries, |entries| {
+      Table::commit_table_with_cleanup(txn.other, |other| publish(Self { entries, other }))
+    })
+  }
+
   fn notify_changes_since(&self, old: &Self) {
     self.entries.notify_table_changes_since(&old.entries);
     self.other.notify_table_changes_since(&old.other);
@@ -768,4 +778,84 @@ fn watch_set_tokio_changed_and_changed_timeout() {
       .expect("WatchSet should resolve before timeout");
     task.await.unwrap();
   });
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_watch_empty_epoch_preserved_after_same_txn_bulk_deletions() {
+  for mode in [
+    "clear",
+    "remove_prefix",
+    "remove_where_all",
+    "remove_where_ops",
+  ] {
+    let db = radex::sync::Radex::<WatchSchema>::default();
+    let snap0 = db.read();
+    let mut entries_fut = snap0.entries.watch_all().changed();
+    let mut other_fut = snap0.other.watch_all().changed();
+    assert!(!is_ready(&mut entries_fut));
+    assert!(!is_ready(&mut other_fut));
+
+    // Insert and bulk-delete back to empty within one transaction: net None -> None must neither
+    // spuriously fire the empty watch nor break its empty epoch.
+    {
+      let mut tx = db.write();
+      tx.entries
+        .insert(entry("p/1", "c1", "g1", &["t1"]))
+        .unwrap();
+      tx.other.insert(entry("p/1", "c1", "", &[])).unwrap();
+      match mode {
+        "clear" => {
+          assert_eq!(tx.entries.clear(), 1);
+          assert_eq!(tx.other.clear(), 1);
+        }
+        "remove_prefix" => {
+          assert_eq!(tx.entries.remove_prefix("p/"), 1);
+          assert_eq!(tx.other.remove_prefix("p/"), 1);
+        }
+        "remove_where_all" => {
+          assert_eq!(tx.entries.remove_where(|_| true), 1);
+          assert_eq!(tx.other.remove_where(|_| true), 1);
+        }
+        "remove_where_ops" => {
+          tx.entries
+            .insert(entry("p/2", "c2", "g1", &["t2"]))
+            .unwrap();
+          tx.other.insert(entry("p/2", "c2", "", &[])).unwrap();
+          assert_eq!(tx.entries.remove_where(|e| e.id == "p/1"), 1);
+          assert_eq!(tx.entries.remove_where(|e| e.id == "p/2"), 1);
+          assert_eq!(tx.other.remove_where(|e| e.id == "p/1"), 1);
+          assert_eq!(tx.other.remove_where(|e| e.id == "p/2"), 1);
+        }
+        _ => unreachable!(),
+      }
+      tx.commit();
+    }
+    assert!(
+      !is_ready(&mut entries_fut),
+      "net-empty indexed bulk delete ({mode}) must not spuriously fire empty watch"
+    );
+    assert!(
+      !is_ready(&mut other_fut),
+      "net-empty index-free bulk delete ({mode}) must not spuriously fire empty watch"
+    );
+
+    // A later insert from empty must still wake both empty-epoch watches.
+    {
+      let mut tx = db.write();
+      tx.entries
+        .insert(entry("z/1", "cz", "gz", &["tz"]))
+        .unwrap();
+      tx.other.insert(entry("z/1", "cz", "", &[])).unwrap();
+      tx.commit();
+    }
+    assert!(
+      is_ready(&mut entries_fut),
+      "indexed empty watch must still wake after net-empty bulk delete ({mode})"
+    );
+    assert!(
+      is_ready(&mut other_fut),
+      "index-free empty watch must still wake after net-empty bulk delete ({mode})"
+    );
+  }
 }
