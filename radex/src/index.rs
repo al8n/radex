@@ -159,11 +159,19 @@ pub(crate) enum IndexTxnState<T, S> {
   },
 }
 
+type SyncIndexState<C, V> = Option<IndexTxnState<RadixTxn<C, V>, Radix<C, V>>>;
+
 #[inline]
 fn commit_sync_index_trie<C, V>(
-  trie: RadixTxn<C, V>,
+  state: &mut SyncIndexState<C, V>,
   roots: &RetainedIndexRoots<Radix<C, V>>,
-) -> (Radix<C, V>, IndexTxnState<RadixTxn<C, V>, Radix<C, V>>) {
+) -> Radix<C, V> {
+  if !matches!(state, Some(IndexTxnState::Active(_))) {
+    index_txn_committed();
+  }
+  let Some(IndexTxnState::Active(trie)) = state.take() else {
+    unreachable!()
+  };
   #[cfg(feature = "watch")]
   let (committed, dropped_txn) = if trie.is_empty()
     && let Some(base) = roots.base()
@@ -178,15 +186,13 @@ fn commit_sync_index_trie<C, V>(
     let _ = roots;
     trie.commit()
   };
-  let state = IndexTxnState::Committed {
+  *state = Some(IndexTxnState::Committed {
     #[cfg(feature = "watch")]
     _dropped_txn: dropped_txn,
     _snapshot: committed.clone(),
-  };
-  (committed, state)
+  });
+  committed
 }
-
-type SyncIndexState<C, V> = Option<IndexTxnState<RadixTxn<C, V>, Radix<C, V>>>;
 
 type SyncUniqueIndexParts<'a, C, Row> = (
   &'a mut RadixTxn<C, Row>,
@@ -1276,14 +1282,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     if txn.invalidated {
       index_txn_invalidated();
     }
-    if !matches!(txn.state, Some(IndexTxnState::Active(_))) {
-      index_txn_committed();
-    }
-    let Some(IndexTxnState::Active(trie)) = txn.state.take() else {
-      unreachable!()
-    };
-    let (trie, state) = commit_sync_index_trie(trie, &txn.roots);
-    txn.state = Some(state);
+    let trie = commit_sync_index_trie(&mut txn.state, &txn.roots);
     Self {
       trie: Some(trie),
       _marker: PhantomData,
@@ -1947,14 +1946,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     if txn.invalidated {
       index_txn_invalidated();
     }
-    if !matches!(txn.state, Some(IndexTxnState::Active(_))) {
-      index_txn_committed();
-    }
-    let Some(IndexTxnState::Active(trie)) = txn.state.take() else {
-      unreachable!()
-    };
-    let (trie, state) = commit_sync_index_trie(trie, &txn.roots);
-    txn.state = Some(state);
+    let trie = commit_sync_index_trie(&mut txn.state, &txn.roots);
     Self {
       trie: Some(trie),
       _marker: PhantomData,
@@ -2447,14 +2439,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     if txn.invalidated {
       index_txn_invalidated();
     }
-    if !matches!(txn.state, Some(IndexTxnState::Active(_))) {
-      index_txn_committed();
-    }
-    let Some(IndexTxnState::Active(trie)) = txn.state.take() else {
-      unreachable!()
-    };
-    let (trie, state) = commit_sync_index_trie(trie, &txn.roots);
-    txn.state = Some(state);
+    let trie = commit_sync_index_trie(&mut txn.state, &txn.roots);
     Self {
       trie: Some(trie),
       _marker: PhantomData,
