@@ -1353,3 +1353,158 @@ fn standalone_builtin_index_txn_invalidates_after_mid_mutation_panic() {
     unsync::MultiIndex::<PanicRow, PanicMultiKey>::new()
   );
 }
+
+#[test]
+fn optional_unique_index_clone_drop_panic_invalidates_composite_txn() {
+  use core::cell::Cell;
+  use radex::{TableIndex, UniqueIndex};
+
+  #[derive(Debug)]
+  struct DropPanicCloneRow {
+    id: u64,
+    opt_unique: Option<u64>,
+    sec_key: u64,
+    arm_drop_panic: Rc<Cell<bool>>,
+    is_clone: bool,
+  }
+
+  impl Clone for DropPanicCloneRow {
+    fn clone(&self) -> Self {
+      Self {
+        id: self.id,
+        opt_unique: self.opt_unique,
+        sec_key: self.sec_key,
+        arm_drop_panic: Rc::clone(&self.arm_drop_panic),
+        is_clone: true,
+      }
+    }
+  }
+
+  impl CheapClone for DropPanicCloneRow {}
+
+  impl Drop for DropPanicCloneRow {
+    fn drop(&mut self) {
+      if self.is_clone && self.arm_drop_panic.replace(false) {
+        panic!("unused-clone-drop-boom");
+      }
+    }
+  }
+
+  struct RowPk;
+  impl PrimaryKey<DropPanicCloneRow> for RowPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &DropPanicCloneRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct OptUniqueKey;
+  impl KeyExtractor<DropPanicCloneRow> for OptUniqueKey {
+    const NAME: &'static str = "drop_panic.opt_unique";
+    const ALLOW_MISSING: bool = true;
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &DropPanicCloneRow) -> Option<Self::Ref<'_>> {
+      row.opt_unique.as_ref()
+    }
+  }
+
+  struct SecKey;
+  impl KeyExtractor<DropPanicCloneRow> for SecKey {
+    const NAME: &'static str = "drop_panic.sec";
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &DropPanicCloneRow) -> Option<Self::Ref<'_>> {
+      Some(&row.sec_key)
+    }
+  }
+
+  let pk1 = 1u64.to_be_bytes();
+
+  macro_rules! check_composite {
+    ($idx_ty:ty, $idx_val:expr) => {{
+      let arm = Rc::new(Cell::new(false));
+      let old_row = DropPanicCloneRow {
+        id: 1,
+        opt_unique: Some(10),
+        sec_key: 100,
+        arm_drop_panic: Rc::clone(&arm),
+        is_clone: false,
+      };
+      let new_none_row = DropPanicCloneRow {
+        id: 1,
+        opt_unique: None,
+        sec_key: 200,
+        arm_drop_panic: Rc::clone(&arm),
+        is_clone: false,
+      };
+
+      // Case 1: apply_update Some -> None panics while dropping unused clone; composite cannot commit.
+      let idx: $idx_ty = $idx_val;
+      let mut txn = <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::begin(&idx);
+      <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::apply_insert(&mut txn, &pk1, &old_row);
+      arm.set(true);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::apply_update(
+          &mut txn,
+          &pk1,
+          &old_row,
+          &new_none_row,
+        );
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"unused-clone-drop-boom")
+      );
+      assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = txn.0.trie();
+        }))
+        .is_err()
+      );
+      assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::commit(txn);
+        }))
+        .is_err()
+      );
+
+      // Case 2: apply_insert with None key panics while dropping unused clone; composite cannot commit.
+      let mut txn2 = <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::begin(&idx);
+      arm.set(true);
+      let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::apply_insert(
+          &mut txn2,
+          &pk1,
+          &new_none_row,
+        );
+      }));
+      assert_eq!(
+        res2.unwrap_err().downcast_ref::<&str>(),
+        Some(&"unused-clone-drop-boom")
+      );
+      assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::commit(txn2);
+        }))
+        .is_err()
+      );
+    }};
+  }
+
+  check_composite!(
+    (
+      UniqueIndex<DropPanicCloneRow, OptUniqueKey>,
+      SecondaryIndex<DropPanicCloneRow, SecKey>,
+    ),
+    (UniqueIndex::new(), SecondaryIndex::new())
+  );
+  check_composite!(
+    (
+      unsync::UniqueIndex<DropPanicCloneRow, OptUniqueKey>,
+      unsync::SecondaryIndex<DropPanicCloneRow, SecKey>,
+    ),
+    (unsync::UniqueIndex::new(), unsync::SecondaryIndex::new())
+  );
+}

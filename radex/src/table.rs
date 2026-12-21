@@ -13,7 +13,7 @@ use iradix::{
 use crate::Watched;
 use crate::{
   InsertError, PrimaryKey, QueryKey, RowIter, SchemaTable, TableIndex,
-  key::{fill_owned_key, lcp_owned_to_key, lcp_slices},
+  key::{fill_owned_key, lcp_owned_to_key, lcp_slices, trim_scratch},
 };
 
 #[cold]
@@ -461,8 +461,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Table<Row, Pk, Idx> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   pub fn notify_changes_since(&self, old: &Self) {
-    self.primary.notify_changes_since(&old.primary);
-    self.indexes.notify_changes_since(&old.indexes);
+    let mut fanout = crate::__private::NotifyFanout::new();
+    fanout.run(|| self.primary.notify_changes_since(&old.primary));
+    fanout.run(|| self.indexes.notify_changes_since(&old.indexes));
+    fanout.finish();
   }
 }
 
@@ -747,6 +749,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             Some(old) => Idx::apply_update(indexes, pk_buf.as_slice(), old, &row),
             None => Idx::apply_insert(indexes, pk_buf.as_slice(), &row),
           }
+          trim_scratch(pk_buf);
           self.invalidated = false;
           Ok(prev)
         } else {
@@ -780,6 +783,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             Some(old) => Idx::apply_update(indexes, pk_buf.as_slice(), old, &row),
             None => Idx::apply_insert(indexes, pk_buf.as_slice(), &row),
           }
+          trim_scratch(pk_buf);
           self.invalidated = false;
           Ok(prev)
         }
@@ -799,6 +803,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           None => Idx::validate_insert(indexes, pk_buf.as_slice(), &row),
         };
         if let Err(kind) = valid {
+          trim_scratch(pk_buf);
           return Err(InsertError::new(row, kind));
         }
         let row_clone = row.cheap_clone();
@@ -808,6 +813,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           Some(old) => Idx::apply_update(indexes, pk_buf.as_slice(), old, &row),
           None => Idx::apply_insert(indexes, pk_buf.as_slice(), &row),
         }
+        trim_scratch(pk_buf);
         self.invalidated = false;
         Ok(prev)
       }
@@ -842,6 +848,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         fill_owned_key(pk_buf, &*extracted);
       }
       Idx::remove(indexes, pk_buf.as_slice(), old_row);
+      trim_scratch(pk_buf);
     }
     self.invalidated = false;
     old
@@ -884,6 +891,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         }
         Idx::remove(indexes, pk_buf.as_slice(), old);
       }
+      trim_scratch(pk_buf);
       removed.len()
     };
     self.invalidated = false;
@@ -942,6 +950,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
               removed += drained.len();
             }
           });
+          trim_scratch(pk_buf);
         }
         self.invalidated = false;
         removed
@@ -980,6 +989,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         }
         Idx::remove(indexes, pk_buf.as_slice(), old);
       }
+      trim_scratch(pk_buf);
       removed.len()
     };
     self.invalidated = false;

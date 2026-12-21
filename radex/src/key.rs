@@ -108,6 +108,20 @@ pub(crate) fn cmp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked
   }
 }
 
+/// Maximum byte capacity retained on a reusable per-transaction scratch buffer after an operation.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 4096;
+
+/// Clears `buf` and releases its heap allocation if its capacity exceeds
+/// `MAX_RETAINED_SCRATCH_BYTES`.
+#[inline]
+pub(crate) fn trim_scratch<T>(buf: &mut Vec<T>) {
+  buf.clear();
+  let elem_size = core::mem::size_of::<T>();
+  if elem_size > 0 && buf.capacity() > MAX_RETAINED_SCRATCH_BYTES / elem_size {
+    *buf = Vec::new();
+  }
+}
+
 /// Clears `buf` and appends all owned components of `key` with a single bounded capacity
 /// reservation so keys with a conservative `size_hint().0` (such as `str::chars`) allocate once.
 #[inline]

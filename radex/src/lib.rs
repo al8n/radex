@@ -70,6 +70,50 @@ pub mod __private {
     index::{PrimaryKey, TableIndex},
     schema::{Schema, SchemaTable},
   };
+
+  /// Fan-out helper used by `Table`, `TableIndex` tuples, and derive macros so one panicking
+  /// watch notification hook does not prevent unrelated watches from being notified before the
+  /// first panic resumes.
+  #[cfg(feature = "watch")]
+  pub struct NotifyFanout {
+    #[cfg(feature = "std")]
+    first_panic: Option<crate::PanicPayload>,
+  }
+
+  #[cfg(feature = "watch")]
+  impl Default for NotifyFanout {
+    #[inline]
+    fn default() -> Self {
+      Self::new()
+    }
+  }
+
+  #[cfg(feature = "watch")]
+  impl NotifyFanout {
+    #[inline]
+    pub const fn new() -> Self {
+      Self {
+        #[cfg(feature = "std")]
+        first_panic: None,
+      }
+    }
+
+    #[inline]
+    pub fn run(&mut self, f: impl FnOnce()) {
+      #[cfg(feature = "std")]
+      crate::catch_first_panic(&mut self.first_panic, f);
+      #[cfg(not(feature = "std"))]
+      f();
+    }
+
+    #[inline]
+    pub fn finish(self) {
+      #[cfg(feature = "std")]
+      if let Some(payload) = self.first_panic {
+        std::panic::resume_unwind(payload);
+      }
+    }
+  }
 }
 
 #[cfg(feature = "std")]

@@ -348,7 +348,9 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       #[cfg(feature = "watch")]
       notify_fields.push(quote! {
         #(#cfgs)*
-        <#fty as #priv_mod::SchemaTable>::notify_table_changes_since(&self.#fident, &old.#fident);
+        __radex_notify.run(|| {
+          <#fty as #priv_mod::SchemaTable>::notify_table_changes_since(&self.#fident, &old.#fident);
+        });
       });
     }
   }
@@ -356,9 +358,11 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   #[cfg(feature = "watch")]
   let watch_impl = quote! {
     #[inline]
-    #[allow(unused_variables)]
+    #[allow(unused_variables, unused_mut)]
     fn notify_changes_since(&self, old: &Self) {
+      let mut __radex_notify = #priv_mod::NotifyFanout::new();
       #(#notify_fields)*
+      __radex_notify.finish();
     }
   };
   #[cfg(not(feature = "watch"))]
@@ -640,10 +644,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[cfg(feature = "watch")]
       notify_stmts.push(quote! {
         #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::notify_changes_since(
-          &self.#fident,
-          &old.#fident,
-        );
+        __radex_notify.run(|| {
+          <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::notify_changes_since(
+            &self.#fident,
+            &old.#fident,
+          );
+        });
       });
     }
   }
@@ -651,9 +657,11 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   #[cfg(feature = "watch")]
   let watch_impl = quote! {
     #[inline]
-    #[allow(unused_variables)]
+    #[allow(unused_variables, unused_mut)]
     fn notify_changes_since(&self, old: &Self) {
+      let mut __radex_notify = #priv_mod::NotifyFanout::new();
       #(#notify_stmts)*
+      __radex_notify.finish();
     }
   };
   #[cfg(not(feature = "watch"))]

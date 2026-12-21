@@ -2039,3 +2039,170 @@ fn multi_index_deduplicates_duplicate_keys_on_insert_update_and_remove() {
   assert!(utx.remove(&2u64).is_some());
   assert!(utx.commit().indexes().is_empty());
 }
+
+#[test]
+fn multi_index_incremental_dedup_handles_heavy_duplicates_and_oversized_keys() {
+  #[derive(Debug)]
+  struct HeavyDupRow {
+    id: u64,
+    keys: Vec<Vec<u8>>,
+    repeats: usize,
+  }
+
+  type HeavyDupArc = Arc<HeavyDupRow>;
+
+  struct HeavyDupPk;
+  impl PrimaryKey<HeavyDupArc> for HeavyDupPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &HeavyDupArc) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct HeavyDupIter<'a> {
+    keys: &'a [Vec<u8>],
+    repeats: usize,
+    idx: usize,
+    rep: usize,
+  }
+
+  impl<'a> Iterator for HeavyDupIter<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+      if self.idx >= self.keys.len() {
+        return None;
+      }
+      let out = self.keys[self.idx].as_slice();
+      self.rep += 1;
+      if self.rep >= self.repeats {
+        self.rep = 0;
+        self.idx += 1;
+      }
+      Some(out)
+    }
+  }
+
+  struct HeavyDupKeys;
+  impl MultiKeyExtractor<HeavyDupArc> for HeavyDupKeys {
+    const NAME: &'static str = "heavy.keys";
+    type Key = [u8];
+    type Ref<'a> = &'a [u8];
+    type Iter<'a> = HeavyDupIter<'a>;
+
+    fn extract(row: &HeavyDupArc) -> Self::Iter<'_> {
+      HeavyDupIter {
+        keys: &row.keys,
+        repeats: row.repeats,
+        idx: 0,
+        rep: 0,
+      }
+    }
+  }
+
+  #[cfg(miri)]
+  let (big_len, big_repeats, distinct_count, distinct_repeats) =
+    (64usize, 64usize, 20usize, 4usize);
+  #[cfg(not(miri))]
+  let (big_len, big_repeats, distinct_count, distinct_repeats) =
+    (8_192usize, 4_096usize, 24usize, 16usize);
+
+  let big_key_a = alloc::vec![0xAAu8; big_len];
+  let big_key_b = alloc::vec![0xBBu8; big_len];
+  let many_keys_1: Vec<Vec<u8>> = (0..distinct_count)
+    .map(|i| alloc::vec![1u8, i as u8])
+    .collect();
+  let many_keys_2: Vec<Vec<u8>> = (distinct_count / 2..distinct_count + 4)
+    .map(|i| alloc::vec![1u8, i as u8])
+    .collect();
+
+  // Sync Table + MultiIndex
+  let tbl = Table::<HeavyDupArc, HeavyDupPk, MultiIndex<HeavyDupArc, HeavyDupKeys>>::new();
+  let mut tx = tbl.txn();
+  tx.insert(Arc::new(HeavyDupRow {
+    id: 1,
+    keys: alloc::vec![big_key_a.clone()],
+    repeats: big_repeats,
+  }))
+  .unwrap();
+  tx.insert(Arc::new(HeavyDupRow {
+    id: 2,
+    keys: many_keys_1.clone(),
+    repeats: distinct_repeats,
+  }))
+  .unwrap();
+  let snap1 = tx.commit();
+  assert_eq!(snap1.indexes().len(), 1 + distinct_count);
+  assert_eq!(snap1.indexes().count_exact(big_key_a.as_slice()), 1);
+
+  let mut tx = snap1.txn();
+  tx.insert(Arc::new(HeavyDupRow {
+    id: 1,
+    keys: alloc::vec![big_key_b.clone()],
+    repeats: big_repeats,
+  }))
+  .unwrap();
+  tx.insert(Arc::new(HeavyDupRow {
+    id: 2,
+    keys: many_keys_2.clone(),
+    repeats: distinct_repeats,
+  }))
+  .unwrap();
+  let snap2 = tx.commit();
+  assert_eq!(snap2.indexes().count_exact(big_key_a.as_slice()), 0);
+  assert_eq!(snap2.indexes().count_exact(big_key_b.as_slice()), 1);
+  assert_eq!(snap2.indexes().len(), 1 + many_keys_2.len());
+
+  let mut tx = snap2.txn();
+  assert!(tx.remove(&1u64).is_some());
+  assert!(tx.remove(&2u64).is_some());
+  assert!(tx.commit().indexes().is_empty());
+
+  // Unsync Table + unsync::MultiIndex
+  let utbl =
+    unsync::Table::<HeavyDupArc, HeavyDupPk, unsync::MultiIndex<HeavyDupArc, HeavyDupKeys>>::new();
+  let mut utx = utbl.txn();
+  utx
+    .insert(Arc::new(HeavyDupRow {
+      id: 1,
+      keys: alloc::vec![big_key_a.clone()],
+      repeats: big_repeats,
+    }))
+    .unwrap();
+  utx
+    .insert(Arc::new(HeavyDupRow {
+      id: 2,
+      keys: many_keys_1,
+      repeats: distinct_repeats,
+    }))
+    .unwrap();
+  let usnap1 = utx.commit();
+  assert_eq!(usnap1.indexes().len(), 1 + distinct_count);
+  assert_eq!(usnap1.indexes().count_exact(big_key_a.as_slice()), 1);
+
+  let mut utx = usnap1.txn();
+  utx
+    .insert(Arc::new(HeavyDupRow {
+      id: 1,
+      keys: alloc::vec![big_key_b.clone()],
+      repeats: big_repeats,
+    }))
+    .unwrap();
+  utx
+    .insert(Arc::new(HeavyDupRow {
+      id: 2,
+      keys: many_keys_2,
+      repeats: distinct_repeats,
+    }))
+    .unwrap();
+  let usnap2 = utx.commit();
+  assert_eq!(usnap2.indexes().count_exact(big_key_a.as_slice()), 0);
+  assert_eq!(usnap2.indexes().count_exact(big_key_b.as_slice()), 1);
+  assert!(usnap2.indexes().len() > 16);
+
+  let mut utx = usnap2.txn();
+  assert!(utx.remove(&1u64).is_some());
+  assert!(utx.remove(&2u64).is_some());
+  assert!(utx.commit().indexes().is_empty());
+}
