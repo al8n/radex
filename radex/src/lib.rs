@@ -621,6 +621,90 @@ pub(crate) fn catch_first_panic_scoped_explicit(
   catch_first_panic_scoped_mode(first_panic, true, f);
 }
 
+/// Owns a materialized key-component `Vec<C>` with normal-path drop propagation and unwind-time
+/// isolation so a secondary component destructor panic cannot abort an active unwind.
+pub(crate) struct KeyBufGuard<C> {
+  buf: Option<std::vec::Vec<C>>,
+}
+
+impl<C> KeyBufGuard<C> {
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self {
+      buf: Some(std::vec::Vec::new()),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn as_slice(&self) -> &[C] {
+    self.buf.as_deref().expect("active key buffer")
+  }
+
+  #[inline]
+  pub(crate) fn clear(&mut self) {
+    self.buf.as_mut().expect("active key buffer").clear();
+  }
+
+  #[inline]
+  pub(crate) fn truncate(&mut self, len: usize) {
+    self.buf.as_mut().expect("active key buffer").truncate(len);
+  }
+
+  #[inline]
+  pub(crate) fn extend<I: IntoIterator<Item = C>>(&mut self, iter: I) {
+    self.buf.as_mut().expect("active key buffer").extend(iter);
+  }
+
+  #[inline]
+  pub(crate) fn extend_from_slice(&mut self, other: &[C])
+  where
+    C: Clone,
+  {
+    self
+      .buf
+      .as_mut()
+      .expect("active key buffer")
+      .extend_from_slice(other);
+  }
+
+  /// Drops the buffer explicitly on the normal path (strictly before clearing `invalidated` or
+  /// returning rows), letting any destructor panic propagate directly.
+  #[inline]
+  pub(crate) fn drop_now(mut self) {
+    drop(self.buf.take());
+  }
+}
+
+impl<C> core::ops::Deref for KeyBufGuard<C> {
+  type Target = [C];
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.as_slice()
+  }
+}
+
+#[cfg(feature = "std")]
+impl<C> Drop for KeyBufGuard<C> {
+  #[inline]
+  fn drop(&mut self) {
+    if !core::mem::needs_drop::<C>() {
+      return;
+    }
+    if let Some(buf) = self.buf.take() {
+      if std::thread::panicking() {
+        let mut suppressed = None;
+        catch_first_panic(&mut suppressed, || drop(buf));
+        if let Some(payload) = suppressed {
+          drop_panic_payload(payload);
+        }
+      } else {
+        drop(buf);
+      }
+    }
+  }
+}
+
 /// Container for transaction-scoped deferred callbacks.
 ///
 /// Under `std`, dropping an uncommitted transaction drains every registered callback capture

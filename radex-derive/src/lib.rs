@@ -711,6 +711,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   let mut begin_fields = Vec::with_capacity(fields.len());
   let mut clean_support_flags = Vec::with_capacity(fields.len());
   let mut needs_per_row_remove_flags = Vec::with_capacity(fields.len());
+  let mut supports_bulk_clear_flags = Vec::with_capacity(fields.len());
   let mut validate_insert_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_update_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_insert_stmts = Vec::with_capacity(fields.len());
@@ -718,6 +719,8 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   let mut apply_insert_stmts = Vec::with_capacity(fields.len());
   let mut apply_update_stmts = Vec::with_capacity(fields.len());
   let mut remove_stmts = Vec::with_capacity(fields.len());
+  let mut clear_stmts = Vec::with_capacity(fields.len());
+  let mut remove_batch_stmts = Vec::with_capacity(fields.len());
   let mut commit_stage_stmts = Vec::with_capacity(fields.len());
   let mut commit_take_fields = Vec::with_capacity(fields.len());
   #[cfg(feature = "watch")]
@@ -807,6 +810,10 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::NEEDS_PER_ROW_REMOVE
       });
+      supports_bulk_clear_flags.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__SUPPORTS_BULK_CLEAR
+      });
       validate_insert_clean_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert_clean(&self.#fident, pk, row)?;
@@ -834,6 +841,14 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       remove_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::remove(&mut txn.#fident, pk, old);
+      });
+      clear_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__clear(&mut txn.#fident);
+      });
+      remove_batch_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__remove_batch(&mut txn.#fident, rows);
       });
       commit_stage_stmts.push(quote! {
         #(#cfgs)*
@@ -901,6 +916,26 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
           __radex_i += 1;
         }
         __radex_any
+      }
+    }
+  };
+
+  let supports_bulk_clear_expr = if supports_bulk_clear_flags.is_empty() {
+    quote!(true)
+  } else {
+    quote! {
+      {
+        let __radex_flags: &[#priv_mod::core::primitive::bool] = &[
+          #(#supports_bulk_clear_flags,)*
+        ];
+        let mut __radex_i = 0;
+        while __radex_i < __radex_flags.len() {
+          if !__radex_flags[__radex_i] {
+            break;
+          }
+          __radex_i += 1;
+        }
+        __radex_i == __radex_flags.len()
       }
     }
   };
@@ -984,6 +1019,8 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       const SUPPORTS_CLEAN_VALIDATION: #priv_mod::core::primitive::bool = #supports_clean_validation_expr;
       const NEEDS_PER_ROW_REMOVE: #priv_mod::core::primitive::bool = #needs_per_row_remove_expr;
+      #[doc(hidden)]
+      const __SUPPORTS_BULK_CLEAR: #priv_mod::core::primitive::bool = #supports_bulk_clear_expr;
 
       #[inline]
       fn begin(&self) -> Self::Txn {
@@ -1084,6 +1121,23 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #row_ty: #priv_mod::CheapClone,
       {
         #(#remove_stmts)*
+      }
+
+      #[doc(hidden)]
+      #[inline]
+      #[allow(unused_variables)]
+      fn __clear(txn: &mut Self::Txn) {
+        #(#clear_stmts)*
+      }
+
+      #[doc(hidden)]
+      #[inline]
+      #[allow(unused_variables)]
+      fn __remove_batch(txn: &mut Self::Txn, rows: &[&#row_ty])
+      where
+        #row_ty: #priv_mod::CheapClone,
+      {
+        #(#remove_batch_stmts)*
       }
 
       #[inline]
