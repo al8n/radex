@@ -7,6 +7,7 @@ use iradix::{RadixKey, unsync::Radix};
 use super::RowIter;
 use crate::{
   InsertError, PrimaryKey, QueryKey, SchemaTable, TableIndex,
+  key::fill_owned_key,
   table::{RemovalPlan, plan_removals},
 };
 
@@ -222,6 +223,7 @@ enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
   Dirty {
     primary: Radix<<Pk::Key as RadixKey>::Owned, Row>,
     indexes: Idx::Txn,
+    pk_buf: Vec<<Pk::Key as RadixKey>::Owned>,
   },
 }
 
@@ -338,39 +340,70 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
   }
 
-  fn ensure_dirty_mut(&mut self) -> (&mut Radix<<Pk::Key as RadixKey>::Owned, Row>, &mut Idx::Txn) {
+  fn ensure_dirty_mut(
+    &mut self,
+  ) -> (
+    &mut Radix<<Pk::Key as RadixKey>::Owned, Row>,
+    &mut Idx::Txn,
+    &mut Vec<<Pk::Key as RadixKey>::Owned>,
+  ) {
     if self.invalidated {
       txn_invalidated();
     }
     if let TxnInner::Clean(table) = &self.inner {
       let primary = table.primary.clone();
       let indexes = table.indexes.begin();
-      self.inner = TxnInner::Dirty { primary, indexes };
+      self.inner = TxnInner::Dirty {
+        primary,
+        indexes,
+        pk_buf: Vec::new(),
+      };
     }
     self.invalidated = true;
     match &mut self.inner {
-      TxnInner::Dirty { primary, indexes } => (primary, indexes),
+      TxnInner::Dirty {
+        primary,
+        indexes,
+        pk_buf,
+      } => (primary, indexes, pk_buf),
       TxnInner::Clean(_) => unreachable!(),
     }
   }
 
-  fn ensure_dirty_with_indexes_mut(
+  fn promote_clean_mut(
     &mut self,
-    indexes: Idx::Txn,
-  ) -> (&mut Radix<<Pk::Key as RadixKey>::Owned, Row>, &mut Idx::Txn) {
+    pk_buf: Vec<<Pk::Key as RadixKey>::Owned>,
+    pending_indexes: Option<Idx::Txn>,
+  ) -> (
+    &mut Radix<<Pk::Key as RadixKey>::Owned, Row>,
+    &mut Idx::Txn,
+    &mut Vec<<Pk::Key as RadixKey>::Owned>,
+  ) {
     if self.invalidated {
       txn_invalidated();
     }
     match &self.inner {
       TxnInner::Clean(table) => {
         let primary = table.primary.clone();
-        self.inner = TxnInner::Dirty { primary, indexes };
+        let indexes = match pending_indexes {
+          Some(indexes) => indexes,
+          None => table.indexes.begin(),
+        };
+        self.inner = TxnInner::Dirty {
+          primary,
+          indexes,
+          pk_buf,
+        };
       }
       TxnInner::Dirty { .. } => unreachable!(),
     }
     self.invalidated = true;
     match &mut self.inner {
-      TxnInner::Dirty { primary, indexes } => (primary, indexes),
+      TxnInner::Dirty {
+        primary,
+        indexes,
+        pk_buf,
+      } => (primary, indexes, pk_buf),
       TxnInner::Clean(_) => unreachable!(),
     }
   }
@@ -387,50 +420,96 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     if self.invalidated {
       txn_invalidated();
     }
-    let pk_owned: Vec<<Pk::Key as RadixKey>::Owned> = {
-      let pk = Pk::extract(&row);
-      pk.components().map(Pk::Key::to_owned).collect()
-    };
-    let pending_indexes = match &self.inner {
+    match &mut self.inner {
       TxnInner::Clean(table) => {
-        if Idx::SUPPORTS_CLEAN_VALIDATION {
-          match table.primary.get(pk_owned.as_slice()) {
-            Some(old) => table.indexes.validate_update_clean(&pk_owned, old, &row),
-            None => table.indexes.validate_insert_clean(&pk_owned, &row),
+        if Idx::SUPPORTS_CLEAN_VALIDATION && !Idx::__NEEDS_PK_FOR_CLEAN_VALIDATION {
+          let existing = {
+            let pk = Pk::extract(&row);
+            table.primary.get(&*pk)
+          };
+          let valid = match existing {
+            Some(old) => table.indexes.validate_update_clean(&[], old, &row),
+            None => table.indexes.validate_insert_clean(&[], &row),
+          };
+          if let Err(kind) = valid {
+            return Err(InsertError::new(row, kind));
           }
-          .map(|()| None)
+          let mut pk_buf = Vec::new();
+          {
+            let pk = Pk::extract(&row);
+            fill_owned_key(&mut pk_buf, &*pk);
+          }
+          let row_clone = row.cheap_clone();
+          let (primary, indexes, pk_buf) = self.promote_clean_mut(pk_buf, None);
+          let prev = primary.insert(pk_buf.as_slice(), row_clone);
+          match &prev {
+            Some(old) => Idx::apply_update(indexes, pk_buf.as_slice(), old, &row),
+            None => Idx::apply_insert(indexes, pk_buf.as_slice(), &row),
+          }
+          self.invalidated = false;
+          Ok(prev)
         } else {
-          let candidate = table.indexes.begin();
-          match table.primary.get(pk_owned.as_slice()) {
-            Some(old) => Idx::validate_update(&candidate, &pk_owned, old, &row),
-            None => Idx::validate_insert(&candidate, &pk_owned, &row),
+          let mut pk_buf = Vec::new();
+          {
+            let pk = Pk::extract(&row);
+            fill_owned_key(&mut pk_buf, &*pk);
           }
-          .map(|()| Some(candidate))
+          let pending = if Idx::SUPPORTS_CLEAN_VALIDATION {
+            match table.primary.get(pk_buf.as_slice()) {
+              Some(old) => table.indexes.validate_update_clean(&pk_buf, old, &row),
+              None => table.indexes.validate_insert_clean(&pk_buf, &row),
+            }
+            .map(|()| None)
+          } else {
+            let candidate = table.indexes.begin();
+            match table.primary.get(pk_buf.as_slice()) {
+              Some(old) => Idx::validate_update(&candidate, &pk_buf, old, &row),
+              None => Idx::validate_insert(&candidate, &pk_buf, &row),
+            }
+            .map(|()| Some(candidate))
+          };
+          let pending = match pending {
+            Ok(pending) => pending,
+            Err(kind) => return Err(InsertError::new(row, kind)),
+          };
+          let row_clone = row.cheap_clone();
+          let (primary, indexes, pk_buf) = self.promote_clean_mut(pk_buf, pending);
+          let prev = primary.insert(pk_buf.as_slice(), row_clone);
+          match &prev {
+            Some(old) => Idx::apply_update(indexes, pk_buf.as_slice(), old, &row),
+            None => Idx::apply_insert(indexes, pk_buf.as_slice(), &row),
+          }
+          self.invalidated = false;
+          Ok(prev)
         }
       }
-      TxnInner::Dirty { primary, indexes } => match primary.get(pk_owned.as_slice()) {
-        Some(old) => Idx::validate_update(indexes, &pk_owned, old, &row),
-        None => Idx::validate_insert(indexes, &pk_owned, &row),
+      TxnInner::Dirty {
+        primary,
+        indexes,
+        pk_buf,
+      } => {
+        {
+          let pk = Pk::extract(&row);
+          fill_owned_key(pk_buf, &*pk);
+        }
+        let valid = match primary.get(pk_buf.as_slice()) {
+          Some(old) => Idx::validate_update(indexes, pk_buf.as_slice(), old, &row),
+          None => Idx::validate_insert(indexes, pk_buf.as_slice(), &row),
+        };
+        if let Err(kind) = valid {
+          return Err(InsertError::new(row, kind));
+        }
+        let row_clone = row.cheap_clone();
+        self.invalidated = true;
+        let prev = primary.insert(pk_buf.as_slice(), row_clone);
+        match &prev {
+          Some(old) => Idx::apply_update(indexes, pk_buf.as_slice(), old, &row),
+          None => Idx::apply_insert(indexes, pk_buf.as_slice(), &row),
+        }
+        self.invalidated = false;
+        Ok(prev)
       }
-      .map(|()| None),
-    };
-    let pending_indexes = match pending_indexes {
-      Ok(pending) => pending,
-      Err(kind) => return Err(InsertError::new(row, kind)),
-    };
-
-    let row_clone = row.cheap_clone();
-    let (primary, indexes) = match pending_indexes {
-      Some(indexes_txn) => self.ensure_dirty_with_indexes_mut(indexes_txn),
-      None => self.ensure_dirty_mut(),
-    };
-    let prev = primary.insert(pk_owned.as_slice(), row_clone);
-    match &prev {
-      Some(old) => Idx::apply_update(indexes, &pk_owned, old, &row),
-      None => Idx::apply_insert(indexes, &pk_owned, &row),
     }
-    self.invalidated = false;
-    Ok(prev)
   }
 
   /// Removes the row identified by `pk` from the primary and all secondary indexes.
@@ -451,16 +530,16 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         primary.get(pk)?;
       }
     }
-    let (primary, indexes) = self.ensure_dirty_mut();
+    let (primary, indexes, pk_buf) = self.ensure_dirty_mut();
     let old = primary.remove(pk);
     if Idx::NEEDS_PER_ROW_REMOVE
       && let Some(ref old_row) = old
     {
-      let old_pk: Vec<<Pk::Key as RadixKey>::Owned> = {
+      {
         let extracted = Pk::extract(old_row);
-        extracted.components().map(Pk::Key::to_owned).collect()
-      };
-      Idx::remove(indexes, &old_pk, old_row);
+        fill_owned_key(pk_buf, &*extracted);
+      }
+      Idx::remove(indexes, pk_buf.as_slice(), old_row);
     }
     self.invalidated = false;
     old
@@ -491,19 +570,17 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         }
       }
     }
-    let (primary, indexes) = self.ensure_dirty_mut();
+    let (primary, indexes, pk_buf) = self.ensure_dirty_mut();
     let removed_count = if !Idx::NEEDS_PER_ROW_REMOVE {
       primary.delete_prefix(q)
     } else {
       let removed = primary.drain_prefix(q);
-      let mut pk_buf = Vec::new();
       for old in &removed {
-        pk_buf.clear();
         {
           let extracted = Pk::extract(old);
-          pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+          fill_owned_key(pk_buf, &*extracted);
         }
-        Idx::remove(indexes, &pk_buf, old);
+        Idx::remove(indexes, pk_buf.as_slice(), old);
       }
       removed.len()
     };
@@ -530,7 +607,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       RemovalPlan::Empty => 0,
       RemovalPlan::RemoveAll => self.clear(),
       RemovalPlan::Ops(ops) => {
-        let (primary, indexes) = self.ensure_dirty_mut();
+        let (primary, indexes, pk_buf) = self.ensure_dirty_mut();
         let mut removed = 0;
         if !Idx::NEEDS_PER_ROW_REMOVE {
           ops.for_each_op(|key, exact| {
@@ -545,7 +622,6 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             }
           });
         } else {
-          let mut pk_buf = Vec::new();
           ops.for_each_op(|key, exact| {
             if exact {
               if let Some(old) = primary.remove(key) {
@@ -555,12 +631,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             } else {
               let drained = primary.drain_prefix(key);
               for old in &drained {
-                pk_buf.clear();
                 {
                   let extracted = Pk::extract(old);
-                  pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+                  fill_owned_key(pk_buf, &*extracted);
                 }
-                Idx::remove(indexes, &pk_buf, old);
+                Idx::remove(indexes, pk_buf.as_slice(), old);
               }
               removed += drained.len();
             }
@@ -583,7 +658,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     if self.is_empty() {
       return 0;
     }
-    let (primary, indexes) = self.ensure_dirty_mut();
+    let (primary, indexes, pk_buf) = self.ensure_dirty_mut();
     let removed_count = if !Idx::NEEDS_PER_ROW_REMOVE {
       let count = primary.len();
       primary.clear();
@@ -596,14 +671,12 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     } else {
       let empty: &[<Pk::Key as RadixKey>::Owned] = &[];
       let removed = primary.drain_prefix(empty);
-      let mut pk_buf = Vec::new();
       for old in &removed {
-        pk_buf.clear();
         {
           let extracted = Pk::extract(old);
-          pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+          fill_owned_key(pk_buf, &*extracted);
         }
-        Idx::remove(indexes, &pk_buf, old);
+        Idx::remove(indexes, pk_buf.as_slice(), old);
       }
       removed.len()
     };
@@ -620,7 +693,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     match self.inner {
       TxnInner::Clean(table) => table,
-      TxnInner::Dirty { primary, indexes } => Table {
+      TxnInner::Dirty {
+        primary,
+        indexes,
+        pk_buf: _,
+      } => Table {
         primary,
         indexes: Idx::commit(indexes),
         _marker: PhantomData,

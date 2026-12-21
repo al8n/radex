@@ -1,4 +1,5 @@
 use core::{cmp::Ordering, marker::PhantomData};
+use std::vec::Vec;
 
 use cheap_clone::CheapClone;
 use iradix::{RadixKey, unsync::Radix};
@@ -7,9 +8,10 @@ use super::{Bucket, BucketedIter, ExactBucketIter, RowIter};
 use crate::{
   Error, KeyExtractor, MultiKeyExtractor, PrimaryKey, QueryKey, TableIndex,
   index::{
-    MultiKeyOp, collect_multi_keys, diff_multi_keys, extract_owned_key, index_txn_invalidated,
+    MultiKeyOp, OwnedKeySet, collect_multi_keys_into, diff_multi_keys_into, extract_owned_key,
+    index_txn_invalidated,
   },
-  key::cmp_owned_to_key,
+  key::{cmp_owned_to_key, fill_owned_key},
 };
 
 /// Single-threaded (`Rc`-backed) unique secondary index mapping `E::Key -> Row` directly over
@@ -153,6 +155,8 @@ impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
 /// Active write transaction handle for an [`unsync::UniqueIndex`](UniqueIndex).
 pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
   trie: Radix<<E::Key as RadixKey>::Owned, Row>,
+  key_buf: Vec<<E::Key as RadixKey>::Owned>,
+  alt_key_buf: Vec<<E::Key as RadixKey>::Owned>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
@@ -172,11 +176,14 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   type Txn = UniqueIndexTxn<Row, E>;
   const SUPPORTS_CLEAN_VALIDATION: bool = true;
   const __SUPPORTS_BULK_CLEAR: bool = true;
+  const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
     UniqueIndexTxn {
       trie: self.trie.clone(),
+      key_buf: Vec::new(),
+      alt_key_buf: Vec::new(),
       invalidated: false,
       _marker: PhantomData,
     }
@@ -279,8 +286,9 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
       index_txn_invalidated();
     }
     txn.invalidated = true;
-    if let Some(key) = extract_owned_key::<Row, E>(row) {
-      txn.trie.insert(key.as_slice(), row.cheap_clone());
+    let cloned = row.cheap_clone();
+    if let Some(key) = E::extract(row) {
+      txn.trie.insert(&*key, cloned);
     }
     txn.invalidated = false;
   }
@@ -294,16 +302,35 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
       index_txn_invalidated();
     }
     txn.invalidated = true;
-    let old_key = extract_owned_key::<Row, E>(old);
-    let new_key = extract_owned_key::<Row, E>(new);
-    if let Some(ok) = old_key.as_deref() {
-      let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
-      if !unchanged {
-        txn.trie.remove(ok);
+    let UniqueIndexTxn {
+      trie,
+      key_buf,
+      alt_key_buf,
+      ..
+    } = txn;
+    let has_old = if let Some(ok) = E::extract(old) {
+      fill_owned_key(key_buf, &*ok);
+      true
+    } else {
+      false
+    };
+    let mut pending_row = Some(new.cheap_clone());
+    let mut remove_old = has_old;
+    let mut insert_new = false;
+    if let Some(nk) = E::extract(new) {
+      if !has_old || cmp_owned_to_key(key_buf, &*nk) == Ordering::Equal {
+        trie.insert(&*nk, pending_row.take().expect("row present"));
+        remove_old = false;
+      } else {
+        fill_owned_key(alt_key_buf, &*nk);
+        insert_new = true;
       }
     }
-    if let Some(nk) = new_key.as_deref() {
-      txn.trie.insert(nk, new.cheap_clone());
+    if remove_old {
+      trie.remove(key_buf.as_slice());
+    }
+    if insert_new {
+      trie.insert(alt_key_buf.as_slice(), pending_row.expect("row present"));
     }
     txn.invalidated = false;
   }
@@ -317,8 +344,15 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
       index_txn_invalidated();
     }
     txn.invalidated = true;
-    if let Some(ok) = extract_owned_key::<Row, E>(old) {
-      txn.trie.remove(ok.as_slice());
+    let UniqueIndexTxn { trie, key_buf, .. } = txn;
+    let has_old = if let Some(ok) = E::extract(old) {
+      fill_owned_key(key_buf, &*ok);
+      true
+    } else {
+      false
+    };
+    if has_old {
+      trie.remove(key_buf.as_slice());
     }
     txn.invalidated = false;
   }
@@ -561,6 +595,8 @@ impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
 /// Active write transaction handle for an [`unsync::SecondaryIndex`](SecondaryIndex).
 pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
   trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  key_buf: Vec<<E::Key as RadixKey>::Owned>,
+  alt_key_buf: Vec<<E::Key as RadixKey>::Owned>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
@@ -582,11 +618,14 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   type Txn = SecondaryIndexTxn<Row, E>;
   const SUPPORTS_CLEAN_VALIDATION: bool = true;
   const __SUPPORTS_BULK_CLEAR: bool = true;
+  const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
     SecondaryIndexTxn {
       trie: self.trie.clone(),
+      key_buf: Vec::new(),
+      alt_key_buf: Vec::new(),
       invalidated: false,
       _marker: PhantomData,
     }
@@ -656,8 +695,15 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
       index_txn_invalidated();
     }
     txn.invalidated = true;
-    if let Some(key) = extract_owned_key::<Row, E>(row) {
-      bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, key.as_slice(), pk, row.cheap_clone());
+    let SecondaryIndexTxn { trie, key_buf, .. } = txn;
+    let has_key = if let Some(key) = E::extract(row) {
+      fill_owned_key(key_buf, &*key);
+      true
+    } else {
+      false
+    };
+    if has_key {
+      bucket_txn_insert::<Row, Pk, _>(trie, key_buf.as_slice(), pk, row.cheap_clone());
     }
     txn.invalidated = false;
   }
@@ -670,20 +716,35 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
       index_txn_invalidated();
     }
     txn.invalidated = true;
-    let old_key = extract_owned_key::<Row, E>(old);
-    let new_key = extract_owned_key::<Row, E>(new);
-    if let Some(ok) = old_key.as_deref() {
-      let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
-      if unchanged {
-        bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, ok, pk, new.cheap_clone());
+    let SecondaryIndexTxn {
+      trie,
+      key_buf,
+      alt_key_buf,
+      ..
+    } = txn;
+    let has_old = if let Some(ok) = E::extract(old) {
+      fill_owned_key(key_buf, &*ok);
+      true
+    } else {
+      false
+    };
+    let has_new = if let Some(nk) = E::extract(new) {
+      fill_owned_key(alt_key_buf, &*nk);
+      true
+    } else {
+      false
+    };
+    if has_old {
+      if has_new && key_buf.as_slice() == alt_key_buf.as_slice() {
+        bucket_txn_insert::<Row, Pk, _>(trie, key_buf.as_slice(), pk, new.cheap_clone());
       } else {
-        bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk);
-        if let Some(nk) = new_key.as_deref() {
-          bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, nk, pk, new.cheap_clone());
+        bucket_txn_remove::<Row, Pk, _>(trie, key_buf.as_slice(), pk);
+        if has_new {
+          bucket_txn_insert::<Row, Pk, _>(trie, alt_key_buf.as_slice(), pk, new.cheap_clone());
         }
       }
-    } else if let Some(nk) = new_key.as_deref() {
-      bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, nk, pk, new.cheap_clone());
+    } else if has_new {
+      bucket_txn_insert::<Row, Pk, _>(trie, alt_key_buf.as_slice(), pk, new.cheap_clone());
     }
     txn.invalidated = false;
   }
@@ -696,8 +757,15 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
       index_txn_invalidated();
     }
     txn.invalidated = true;
-    if let Some(ok) = extract_owned_key::<Row, E>(old) {
-      bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok.as_slice(), pk);
+    let SecondaryIndexTxn { trie, key_buf, .. } = txn;
+    let has_old = if let Some(ok) = E::extract(old) {
+      fill_owned_key(key_buf, &*ok);
+      true
+    } else {
+      false
+    };
+    if has_old {
+      bucket_txn_remove::<Row, Pk, _>(trie, key_buf.as_slice(), pk);
     }
     txn.invalidated = false;
   }
@@ -905,6 +973,8 @@ impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
 /// Active write transaction handle for an [`unsync::MultiIndex`](MultiIndex).
 pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
   trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  new_set: OwnedKeySet<<E::Key as RadixKey>::Owned>,
+  removed_set: OwnedKeySet<<E::Key as RadixKey>::Owned>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
@@ -926,11 +996,14 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   type Txn = MultiIndexTxn<Row, E>;
   const SUPPORTS_CLEAN_VALIDATION: bool = true;
   const __SUPPORTS_BULK_CLEAR: bool = true;
+  const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
     MultiIndexTxn {
       trie: self.trie.clone(),
+      new_set: OwnedKeySet::new(),
+      removed_set: OwnedKeySet::new(),
       invalidated: false,
       _marker: PhantomData,
     }
@@ -1000,9 +1073,10 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
       index_txn_invalidated();
     }
     txn.invalidated = true;
-    let keys = collect_multi_keys::<Row, E>(row);
-    for key in keys.iter() {
-      bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, key, pk, row.cheap_clone());
+    let MultiIndexTxn { trie, new_set, .. } = txn;
+    collect_multi_keys_into::<Row, E>(row, new_set);
+    for key in new_set.iter() {
+      bucket_txn_insert::<Row, Pk, _>(trie, key, pk, row.cheap_clone());
     }
     txn.invalidated = false;
   }
@@ -1015,11 +1089,15 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
       index_txn_invalidated();
     }
     txn.invalidated = true;
-    diff_multi_keys::<Row, E>(old, new, |op| match op {
-      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk),
-      MultiKeyOp::Insert(nk) => {
-        bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, nk, pk, new.cheap_clone())
-      }
+    let MultiIndexTxn {
+      trie,
+      new_set,
+      removed_set,
+      ..
+    } = txn;
+    diff_multi_keys_into::<Row, E>(old, new, new_set, removed_set, |op| match op {
+      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(trie, ok, pk),
+      MultiKeyOp::Insert(nk) => bucket_txn_insert::<Row, Pk, _>(trie, nk, pk, new.cheap_clone()),
     });
     txn.invalidated = false;
   }
@@ -1032,9 +1110,10 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
       index_txn_invalidated();
     }
     txn.invalidated = true;
-    let keys = collect_multi_keys::<Row, E>(old);
-    for ok in keys.iter() {
-      bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk);
+    let MultiIndexTxn { trie, new_set, .. } = txn;
+    collect_multi_keys_into::<Row, E>(old, new_set);
+    for ok in new_set.iter() {
+      bucket_txn_remove::<Row, Pk, _>(trie, ok, pk);
     }
     txn.invalidated = false;
   }

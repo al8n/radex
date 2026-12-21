@@ -1,4 +1,5 @@
 use core::{borrow::Borrow, cmp::Ordering, ops::Deref};
+use std::vec::Vec;
 
 use iradix::RadixKey;
 
@@ -105,6 +106,24 @@ pub(crate) fn cmp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked
       (Some(_), None) => return Ordering::Greater,
     }
   }
+}
+
+/// Clears `buf` and appends all owned components of `key` with a single bounded capacity
+/// reservation so keys with a conservative `size_hint().0` (such as `str::chars`) allocate once.
+#[inline]
+pub(crate) fn fill_owned_key<K: RadixKey + ?Sized>(buf: &mut Vec<K::Owned>, key: &K) {
+  buf.clear();
+  append_owned_key(buf, key);
+}
+
+/// Appends all owned components of `key` into `buf` with a single bounded capacity reservation.
+#[inline]
+pub(crate) fn append_owned_key<K: RadixKey + ?Sized>(buf: &mut Vec<K::Owned>, key: &K) {
+  let iter = key.components();
+  let (lo, hi) = iter.size_hint();
+  let cap = hi.map_or(lo, |upper| upper.min(lo.saturating_mul(4).max(64)));
+  buf.reserve(cap);
+  buf.extend(iter.map(K::to_owned));
 }
 
 /// Returns the length of the longest common component prefix of two owned component slices.

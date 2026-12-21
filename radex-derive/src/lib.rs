@@ -539,6 +539,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   let mut clean_support_flags = Vec::with_capacity(fields.len());
   let mut needs_per_row_remove_flags = Vec::with_capacity(fields.len());
   let mut bulk_clear_flags = Vec::with_capacity(fields.len());
+  let mut needs_pk_clean_flags = Vec::with_capacity(fields.len());
   let mut validate_insert_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_update_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_insert_stmts = Vec::with_capacity(fields.len());
@@ -595,6 +596,10 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       bulk_clear_flags.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__SUPPORTS_BULK_CLEAR
+      });
+      needs_pk_clean_flags.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__NEEDS_PK_FOR_CLEAN_VALIDATION
       });
       validate_insert_clean_stmts.push(quote! {
         #(#cfgs)*
@@ -716,6 +721,28 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
+  let needs_pk_for_clean_validation_expr = if needs_pk_clean_flags.is_empty() {
+    quote!(false)
+  } else {
+    quote! {
+      {
+        let __radex_flags: &[#priv_mod::core::primitive::bool] = &[
+          #(#needs_pk_clean_flags,)*
+        ];
+        let mut __radex_i = 0;
+        let mut __radex_any = false;
+        while __radex_i < __radex_flags.len() {
+          if __radex_flags[__radex_i] {
+            __radex_any = true;
+            break;
+          }
+          __radex_i += 1;
+        }
+        __radex_any
+      }
+    }
+  };
+
   let allow_deprecated = allow_deprecated_attr(&input.attrs, fields);
 
   Ok(quote! {
@@ -732,6 +759,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       const SUPPORTS_CLEAN_VALIDATION: #priv_mod::core::primitive::bool = #supports_clean_validation_expr;
       const NEEDS_PER_ROW_REMOVE: #priv_mod::core::primitive::bool = #needs_per_row_remove_expr;
       const __SUPPORTS_BULK_CLEAR: #priv_mod::core::primitive::bool = #supports_bulk_clear_expr;
+      const __NEEDS_PK_FOR_CLEAN_VALIDATION: #priv_mod::core::primitive::bool = #needs_pk_for_clean_validation_expr;
 
       #[inline]
       fn begin(&self) -> Self::Txn {

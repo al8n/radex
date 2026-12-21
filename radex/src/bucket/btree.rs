@@ -1,7 +1,7 @@
 macro_rules! define_btree {
   ($ptr:ident) => {
-    use core::{iter::FusedIterator, mem};
-    use std::{vec, vec::Vec};
+    use core::{iter::FusedIterator, mem, slice};
+    use std::{boxed::Box, vec, vec::Vec};
 
     use cheap_clone::CheapClone;
     use iradix::RadixKey;
@@ -423,14 +423,7 @@ macro_rules! define_btree {
 
       #[inline]
       pub(super) fn iter(&self) -> TreeIter<'_, Row> {
-        TreeIter {
-          root: &self.root,
-          remaining: self.len,
-          front: Vec::new(),
-          front_init: false,
-          back: Vec::new(),
-          back_init: false,
-        }
+        TreeIter::new(&self.root, self.len)
       }
     }
 
@@ -508,13 +501,123 @@ macro_rules! define_btree {
       (next_separators, next_nodes)
     }
 
+    /// Inline stack capacity for `TreeCursor` (covers trees up to height 6, i.e. >260k rows per
+    /// bucket with `BTREE_B = 8`, without heap allocation; taller trees spill to `overflow`).
+    const TREE_ITER_INLINE_CAP: usize = 6;
+
+    struct TreeCursor<'a, Row> {
+      nodes: [&'a BTreeNode<Row>; TREE_ITER_INLINE_CAP],
+      indices: [u8; TREE_ITER_INLINE_CAP],
+      len: u8,
+      init: bool,
+      overflow: Option<Box<Vec<(&'a BTreeNode<Row>, usize)>>>,
+    }
+
+    impl<Row> Clone for TreeCursor<'_, Row> {
+      #[inline]
+      fn clone(&self) -> Self {
+        Self {
+          nodes: self.nodes,
+          indices: self.indices,
+          len: self.len,
+          init: self.init,
+          overflow: self.overflow.clone(),
+        }
+      }
+    }
+
+    impl<'a, Row> TreeCursor<'a, Row> {
+      #[inline]
+      const fn new(root: &'a BTreeNode<Row>) -> Self {
+        const { assert!(BTREE_MAX_KEYS <= u8::MAX as usize) };
+        Self {
+          nodes: [root; TREE_ITER_INLINE_CAP],
+          indices: [0; TREE_ITER_INLINE_CAP],
+          len: 0,
+          init: false,
+          overflow: None,
+        }
+      }
+
+      #[inline]
+      fn push(&mut self, node: &'a BTreeNode<Row>, idx: usize) {
+        let len = usize::from(self.len);
+        if len < TREE_ITER_INLINE_CAP {
+          self.nodes[len] = node;
+          self.indices[len] = idx as u8;
+          self.len += 1;
+        } else {
+          self
+            .overflow
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push((node, idx));
+        }
+      }
+
+      #[inline]
+      fn next_forward(&mut self) -> Option<(&'a BTreeNode<Row>, usize)> {
+        loop {
+          if let Some(overflow) = self.overflow.as_mut()
+            && let Some((node, idx)) = overflow.last_mut()
+          {
+            if *idx < node.rows.len() {
+              let cur = *idx;
+              *idx += 1;
+              return Some((*node, cur));
+            }
+            overflow.pop();
+            continue;
+          }
+          if self.len == 0 {
+            return None;
+          }
+          let top = usize::from(self.len - 1);
+          let node = self.nodes[top];
+          let idx = usize::from(self.indices[top]);
+          if idx < node.rows.len() {
+            self.indices[top] = (idx + 1) as u8;
+            return Some((node, idx));
+          }
+          self.len -= 1;
+        }
+      }
+
+      #[inline]
+      fn next_backward(&mut self) -> Option<(&'a BTreeNode<Row>, usize)> {
+        loop {
+          if let Some(overflow) = self.overflow.as_mut()
+            && let Some((node, idx)) = overflow.last_mut()
+          {
+            if *idx > 0 {
+              *idx -= 1;
+              return Some((*node, *idx));
+            }
+            overflow.pop();
+            continue;
+          }
+          if self.len == 0 {
+            return None;
+          }
+          let top = usize::from(self.len - 1);
+          let node = self.nodes[top];
+          let idx = usize::from(self.indices[top]);
+          if idx > 0 {
+            let next_idx = idx - 1;
+            self.indices[top] = next_idx as u8;
+            return Some((node, next_idx));
+          }
+          self.len -= 1;
+        }
+      }
+    }
+
     pub(super) struct TreeIter<'a, Row> {
       root: &'a BTreeNode<Row>,
       remaining: usize,
-      front: Vec<(&'a BTreeNode<Row>, usize)>,
-      front_init: bool,
-      back: Vec<(&'a BTreeNode<Row>, usize)>,
-      back_init: bool,
+      front_leaf: slice::Iter<'a, Row>,
+      back_leaf: slice::Iter<'a, Row>,
+      front: TreeCursor<'a, Row>,
+      back: TreeCursor<'a, Row>,
     }
 
     impl<Row> Clone for TreeIter<'_, Row> {
@@ -523,73 +626,95 @@ macro_rules! define_btree {
         Self {
           root: self.root,
           remaining: self.remaining,
+          front_leaf: self.front_leaf.clone(),
+          back_leaf: self.back_leaf.clone(),
           front: self.front.clone(),
-          front_init: self.front_init,
           back: self.back.clone(),
-          back_init: self.back_init,
         }
       }
     }
 
     impl<'a, Row> TreeIter<'a, Row> {
-      fn push_left_edge(
-        stack: &mut Vec<(&'a BTreeNode<Row>, usize)>,
-        mut node: &'a BTreeNode<Row>,
-      ) {
-        loop {
-          stack.push((node, 0));
-          match node.children.first() {
-            Some(child) => node = child,
-            None => break,
-          }
+      #[inline]
+      fn new(root: &'a BTreeNode<Row>, len: usize) -> Self {
+        Self {
+          root,
+          remaining: len,
+          front_leaf: [].iter(),
+          back_leaf: [].iter(),
+          front: TreeCursor::new(root),
+          back: TreeCursor::new(root),
         }
       }
 
-      fn push_right_edge(
-        stack: &mut Vec<(&'a BTreeNode<Row>, usize)>,
-        mut node: &'a BTreeNode<Row>,
-      ) {
-        loop {
-          stack.push((node, node.rows.len()));
-          match node.children.last() {
-            Some(child) => node = child,
-            None => break,
+      #[inline]
+      fn descend_left(&mut self, mut node: &'a BTreeNode<Row>) {
+        while !node.children.is_empty() {
+          self.front.push(node, 0);
+          node = &node.children[0];
+        }
+        self.front_leaf = node.rows.iter();
+      }
+
+      #[inline]
+      fn descend_right(&mut self, mut node: &'a BTreeNode<Row>) {
+        while !node.children.is_empty() {
+          self.back.push(node, node.rows.len());
+          node = node.children.last().expect("internal node has children");
+        }
+        self.back_leaf = node.rows.iter();
+      }
+
+      #[cold]
+      #[inline(never)]
+      fn next_slow(&mut self) -> Option<&'a Row> {
+        if !self.front.init {
+          self.front.init = true;
+          self.descend_left(self.root);
+          if let Some(row) = self.front_leaf.next() {
+            self.remaining -= 1;
+            return Some(row);
           }
         }
+        let (node, row_idx) = self.front.next_forward()?;
+        let row = &node.rows[row_idx];
+        self.descend_left(&node.children[row_idx + 1]);
+        self.remaining -= 1;
+        Some(row)
+      }
+
+      #[cold]
+      #[inline(never)]
+      fn next_back_slow(&mut self) -> Option<&'a Row> {
+        if !self.back.init {
+          self.back.init = true;
+          self.descend_right(self.root);
+          if let Some(row) = self.back_leaf.next_back() {
+            self.remaining -= 1;
+            return Some(row);
+          }
+        }
+        let (node, row_idx) = self.back.next_backward()?;
+        let row = &node.rows[row_idx];
+        self.descend_right(&node.children[row_idx]);
+        self.remaining -= 1;
+        Some(row)
       }
     }
 
     impl<'a, Row> Iterator for TreeIter<'a, Row> {
       type Item = &'a Row;
 
+      #[inline]
       fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
           return None;
         }
-        if !self.front_init {
-          Self::push_left_edge(&mut self.front, self.root);
-          self.front_init = true;
-        }
-        loop {
-          let (node, row_idx) = match self.front.last_mut() {
-            Some((node, idx)) if *idx < node.rows.len() => {
-              let cur = *idx;
-              *idx += 1;
-              (*node, cur)
-            }
-            Some(_) => {
-              self.front.pop();
-              continue;
-            }
-            None => return None,
-          };
-          let row = &node.rows[row_idx];
-          if !node.children.is_empty() {
-            Self::push_left_edge(&mut self.front, &node.children[row_idx + 1]);
-          }
+        if let Some(row) = self.front_leaf.next() {
           self.remaining -= 1;
           return Some(row);
         }
+        self.next_slow()
       }
 
       #[inline]
@@ -599,33 +724,16 @@ macro_rules! define_btree {
     }
 
     impl<Row> DoubleEndedIterator for TreeIter<'_, Row> {
+      #[inline]
       fn next_back(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
           return None;
         }
-        if !self.back_init {
-          Self::push_right_edge(&mut self.back, self.root);
-          self.back_init = true;
-        }
-        loop {
-          let (node, row_idx) = match self.back.last_mut() {
-            Some((node, idx)) if *idx > 0 => {
-              *idx -= 1;
-              (*node, *idx)
-            }
-            Some(_) => {
-              self.back.pop();
-              continue;
-            }
-            None => return None,
-          };
-          let row = &node.rows[row_idx];
-          if !node.children.is_empty() {
-            Self::push_right_edge(&mut self.back, &node.children[row_idx]);
-          }
+        if let Some(row) = self.back_leaf.next_back() {
           self.remaining -= 1;
           return Some(row);
         }
+        self.next_back_slow()
       }
     }
 
