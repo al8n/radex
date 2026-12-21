@@ -7727,7 +7727,7 @@ fn key_buf_guard_extend_reserves_before_obtaining_element() {
     }
   }
 
-  impl RadixKey for HintKey {
+  impl radex::RadixKey for HintKey {
     type Component<'a> = &'a HintComp;
     type Owned = HintComp;
     type Iter<'a> = HintIter<'a>;
