@@ -208,8 +208,8 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
     {
       let deferred = deferred.into_vec();
       let abort_pre_publish = |mut first_panic: Option<crate::PanicPayload>,
-                               txn: Option<S::Txn>,
-                               base: Option<S>,
+                               txn: S::Txn,
+                               base: S,
                                deferred: Vec<DeferredCallback<'a>>|
        -> ! {
         crate::catch_first_panic(&mut first_panic, || drop(txn));
@@ -227,13 +227,13 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
           .expect("unsync transaction generation overflow")
       })) {
         Ok(next_gen) => next_gen,
-        Err(payload) => abort_pre_publish(Some(payload), Some(txn), Some(base), deferred),
+        Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
       };
 
       let is_poisoned =
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::is_txn_poisoned(&txn))) {
           Ok(poisoned) => poisoned,
-          Err(payload) => abort_pre_publish(Some(payload), Some(txn), Some(base), deferred),
+          Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
         };
       if is_poisoned {
         let mut first_panic = None;
@@ -306,7 +306,9 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
       }
 
       let Some(next) = published_next else {
-        crate::catch_first_panic(&mut first_panic, || drop(base.take()));
+        if let Some(base) = base.take() {
+          crate::catch_first_panic(&mut first_panic, || drop(base));
+        }
         crate::drop_deferred_lifo(deferred, &mut first_panic);
         if let Some(payload) = first_panic {
           std::panic::resume_unwind(payload);
@@ -314,7 +316,9 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
         panic!("Schema::commit_with_cleanup returned without invoking publish");
       };
 
-      crate::catch_first_panic(&mut first_panic, || drop(base.take()));
+      if let Some(base) = base.take() {
+        crate::catch_first_panic(&mut first_panic, || drop(base));
+      }
       if let Some(payload) = crate::run_deferred_lifo(deferred, |f| f(), first_panic) {
         let mut resume = Some(payload);
         crate::catch_first_panic(&mut resume, || drop(next));

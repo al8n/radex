@@ -309,6 +309,9 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let mut cleanup_slots = Vec::with_capacity(fields.len());
   let mut cleanup_build_fields = Vec::with_capacity(fields.len());
   let mut cleanup_wrappers = Vec::with_capacity(fields.len());
+  let mut direct_build_fields = Vec::with_capacity(fields.len());
+  let mut direct_tables: Vec<(&Ident, &Type, Ident)> = Vec::with_capacity(fields.len());
+  let mut has_cfg_table_field = false;
   #[cfg(feature = "watch")]
   let mut notify_fields = Vec::with_capacity(fields.len());
 
@@ -340,8 +343,16 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         #(#cfgs)*
         #fident: __radex_txn.#fident
       });
+      direct_build_fields.push(quote! {
+        #(#cfgs)*
+        #fident: __radex_txn.#fident
+      });
     } else {
       let slot_ident = format_ident!("__radex_slot_{idx}");
+      let val_ident = format_ident!("__radex_val_{idx}");
+      if !cfgs.is_empty() {
+        has_cfg_table_field = true;
+      }
       txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: <#fty as #priv_mod::SchemaTable>::Txn
@@ -356,8 +367,9 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       });
       poisoned_checks.push(quote! {
         #(#cfgs)*
-        if <#fty as #priv_mod::SchemaTable>::is_table_txn_poisoned(&__radex_txn.#fident) {
-          return true;
+        {
+          __radex_poisoned = __radex_poisoned
+            || <#fty as #priv_mod::SchemaTable>::is_table_txn_poisoned(&__radex_txn.#fident);
         }
       });
       cleanup_slots.push(quote! {
@@ -381,6 +393,10 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
           )
         };
       });
+      direct_build_fields.push(quote! {
+        #fident: #val_ident
+      });
+      direct_tables.push((fident, fty, val_ident));
       #[cfg(feature = "watch")]
       notify_fields.push(quote! {
         #(#cfgs)*
@@ -389,6 +405,52 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
   }
   cleanup_wrappers.reverse();
+
+  let is_txn_poisoned_body = if poisoned_checks.is_empty() {
+    quote!(false)
+  } else {
+    quote! {
+      let mut __radex_poisoned = false;
+      #(#poisoned_checks)*
+      __radex_poisoned
+    }
+  };
+
+  let commit_with_cleanup_body = if has_cfg_table_field {
+    quote! {
+      #[inline]
+      fn __radex_run<__RadexOut>(
+        __radex_f: impl #priv_mod::core::ops::FnOnce() -> __RadexOut,
+      ) -> __RadexOut {
+        __radex_f()
+      }
+      #(#cleanup_slots)*
+      let __radex_next = || {
+        __radex_publish(Self {
+          #(#cleanup_build_fields,)*
+        })
+      };
+      #(#cleanup_wrappers)*
+      __radex_run(__radex_next)
+    }
+  } else {
+    let mut nested = quote! {
+      __radex_publish(Self {
+        #(#direct_build_fields,)*
+      })
+    };
+    for (fident, fty, val_ident) in direct_tables.into_iter().rev() {
+      nested = quote! {
+        <#fty as #priv_mod::SchemaTable>::commit_table_with_cleanup(
+          __radex_txn.#fident,
+          |#val_ident| {
+            #nested
+          },
+        )
+      };
+    }
+    nested
+  };
 
   #[cfg(feature = "watch")]
   let watch_impl = quote! {
@@ -440,10 +502,9 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       }
 
       #[inline]
-      #[allow(unused_variables)]
+      #[allow(unused_variables, unused_mut)]
       fn is_txn_poisoned(__radex_txn: &Self::Txn) -> #priv_mod::core::primitive::bool {
-        #(#poisoned_checks)*
-        false
+        #is_txn_poisoned_body
       }
 
       #[inline]
@@ -452,14 +513,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         __radex_txn: Self::Txn,
         __radex_publish: impl #priv_mod::core::ops::FnOnce(Self) -> __RadexR,
       ) -> __RadexR {
-        #(#cleanup_slots)*
-        let __radex_next = || {
-          __radex_publish(Self {
-            #(#cleanup_build_fields,)*
-          })
-        };
-        #(#cleanup_wrappers)*
-        __radex_next()
+        #commit_with_cleanup_body
       }
 
       #watch_impl

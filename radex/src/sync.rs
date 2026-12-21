@@ -228,7 +228,9 @@ impl<'a, S: Schema> Txn<'a, S> {
     }
 
     let Some(next) = published_next else {
-      crate::catch_first_panic(&mut first_panic, || drop(base.take()));
+      if let Some(base) = base.take() {
+        crate::catch_first_panic(&mut first_panic, || drop(base));
+      }
       crate::drop_deferred_lifo(deferred, &mut first_panic);
       if let Some(payload) = first_panic {
         std::panic::resume_unwind(payload);
@@ -236,7 +238,9 @@ impl<'a, S: Schema> Txn<'a, S> {
       panic!("Schema::commit_with_cleanup returned without invoking publish");
     };
 
-    crate::catch_first_panic(&mut first_panic, || drop(base.take()));
+    if let Some(base) = base.take() {
+      crate::catch_first_panic(&mut first_panic, || drop(base));
+    }
     if let Some(payload) = crate::run_deferred_lifo(deferred, |f| f(), first_panic) {
       let mut resume = Some(payload);
       crate::catch_first_panic(&mut resume, || drop(next));

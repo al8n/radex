@@ -2007,7 +2007,7 @@ fn sync_bulk_deletions_defer_reentrant_row_drops_until_after_unlock() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(5))
+    .recv_timeout(Duration::from_secs(if cfg!(miri) { 60 } else { 5 }))
     .expect("reentrant bulk-delete destructors deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -2151,7 +2151,7 @@ fn sync_replacement_update_panic_retains_displaced_row_until_after_unlock() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(5))
+    .recv_timeout(Duration::from_secs(if cfg!(miri) { 60 } else { 5 }))
     .expect("displaced replacement row deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
@@ -2250,7 +2250,7 @@ fn derived_schema_poisoned_commit_unlocks_before_dropping_other_tables() {
   });
 
   done_rx
-    .recv_timeout(Duration::from_secs(5))
+    .recv_timeout(Duration::from_secs(if cfg!(miri) { 60 } else { 5 }))
     .expect("derived poisoned commit deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }

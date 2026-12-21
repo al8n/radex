@@ -786,8 +786,10 @@ fn sync_watch_empty_epoch_preserved_after_same_txn_bulk_deletions() {
   for mode in [
     "clear",
     "remove_prefix",
+    "remove_prefix_then_remove",
     "remove_where_all",
     "remove_where_ops",
+    "remove_where_ops_then_remove",
   ] {
     let db = radex::sync::Radex::<WatchSchema>::default();
     let snap0 = db.read();
@@ -813,6 +815,16 @@ fn sync_watch_empty_epoch_preserved_after_same_txn_bulk_deletions() {
           assert_eq!(tx.entries.remove_prefix("p/"), 1);
           assert_eq!(tx.other.remove_prefix("p/"), 1);
         }
+        "remove_prefix_then_remove" => {
+          tx.entries
+            .insert(entry("q/1", "c2", "g2", &["t2"]))
+            .unwrap();
+          tx.other.insert(entry("q/1", "c2", "", &[])).unwrap();
+          assert_eq!(tx.entries.remove_prefix("p/"), 1);
+          assert_eq!(tx.other.remove_prefix("p/"), 1);
+          assert!(tx.entries.remove("q/1").is_some());
+          assert!(tx.other.remove("q/1").is_some());
+        }
         "remove_where_all" => {
           assert_eq!(tx.entries.remove_where(|_| true), 1);
           assert_eq!(tx.other.remove_where(|_| true), 1);
@@ -826,6 +838,16 @@ fn sync_watch_empty_epoch_preserved_after_same_txn_bulk_deletions() {
           assert_eq!(tx.entries.remove_where(|e| e.id == "p/2"), 1);
           assert_eq!(tx.other.remove_where(|e| e.id == "p/1"), 1);
           assert_eq!(tx.other.remove_where(|e| e.id == "p/2"), 1);
+        }
+        "remove_where_ops_then_remove" => {
+          tx.entries
+            .insert(entry("q/1", "c2", "g2", &["t2"]))
+            .unwrap();
+          tx.other.insert(entry("q/1", "c2", "", &[])).unwrap();
+          assert_eq!(tx.entries.remove_where(|e| e.id == "p/1"), 1);
+          assert_eq!(tx.other.remove_where(|e| e.id == "p/1"), 1);
+          assert!(tx.entries.remove("q/1").is_some());
+          assert!(tx.other.remove("q/1").is_some());
         }
         _ => unreachable!(),
       }

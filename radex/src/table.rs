@@ -524,6 +524,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx> {
 struct DeferredCleanup<C, Row> {
   #[cfg(feature = "watch")]
   base_primary: Option<Radix<C, Row>>,
+  /// Single displaced/removed row held inline during fallible secondary-index maintenance so
+  /// normal updates and point removals avoid heap allocation.
+  pending_row: Option<Row>,
   deferred_roots: Vec<Radix<C, Row>>,
   deferred_rows: Vec<Row>,
 }
@@ -536,16 +539,30 @@ impl<C, Row> DeferredCleanup<C, Row> {
     Self {
       #[cfg(feature = "watch")]
       base_primary: Some(primary.clone()),
+      pending_row: None,
       deferred_roots: Vec::new(),
       deferred_rows: Vec::new(),
     }
   }
-}
 
-#[cfg(feature = "std")]
-impl<C, Row> Drop for DeferredCleanup<C, Row> {
-  fn drop(&mut self) {
+  #[cfg(feature = "std")]
+  #[inline]
+  fn is_empty(&self) -> bool {
+    #[cfg(feature = "watch")]
+    if self.base_primary.is_some() {
+      return false;
+    }
+    self.pending_row.is_none() && self.deferred_rows.is_empty() && self.deferred_roots.is_empty()
+  }
+
+  #[cfg(feature = "std")]
+  #[cold]
+  #[inline(never)]
+  fn drop_non_empty(&mut self) {
     let mut first_panic = None;
+    if let Some(row) = self.pending_row.take() {
+      crate::catch_first_panic(&mut first_panic, || drop(row));
+    }
     while let Some(row) = self.deferred_rows.pop() {
       crate::catch_first_panic(&mut first_panic, || drop(row));
     }
@@ -562,6 +579,16 @@ impl<C, Row> Drop for DeferredCleanup<C, Row> {
       } else {
         std::panic::resume_unwind(payload);
       }
+    }
+  }
+}
+
+#[cfg(feature = "std")]
+impl<C, Row> Drop for DeferredCleanup<C, Row> {
+  #[inline]
+  fn drop(&mut self) {
+    if !self.is_empty() {
+      self.drop_non_empty();
     }
   }
 }
@@ -588,32 +615,41 @@ pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> = ()> {
 }
 
 #[cfg(feature = "std")]
-impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Drop for TableTxn<Row, Pk, Idx> {
-  fn drop(&mut self) {
-    let Some(inner) = self.inner.take() else {
-      return;
-    };
-    let mut first_panic = None;
-    match inner {
-      TxnInner::Clean(table) => {
-        crate::catch_first_panic(&mut first_panic, || drop(table));
-      }
-      TxnInner::Dirty {
-        primary,
-        indexes,
-        cleanup,
-      } => {
-        crate::catch_first_panic(&mut first_panic, || drop(primary));
-        crate::catch_first_panic(&mut first_panic, || drop(indexes));
-        crate::catch_first_panic(&mut first_panic, || drop(cleanup));
-      }
+#[cold]
+#[inline(never)]
+fn drop_txn_inner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
+  inner: TxnInner<Row, Pk, Idx>,
+) {
+  let mut first_panic = None;
+  match inner {
+    TxnInner::Clean(table) => {
+      crate::catch_first_panic(&mut first_panic, || drop(table));
     }
-    if let Some(payload) = first_panic {
-      if std::thread::panicking() {
-        crate::drop_panic_payload(payload);
-      } else {
-        std::panic::resume_unwind(payload);
-      }
+    TxnInner::Dirty {
+      primary,
+      indexes,
+      cleanup,
+    } => {
+      crate::catch_first_panic(&mut first_panic, || drop(primary));
+      crate::catch_first_panic(&mut first_panic, || drop(indexes));
+      crate::catch_first_panic(&mut first_panic, || drop(cleanup));
+    }
+  }
+  if let Some(payload) = first_panic {
+    if std::thread::panicking() {
+      crate::drop_panic_payload(payload);
+    } else {
+      std::panic::resume_unwind(payload);
+    }
+  }
+}
+
+#[cfg(feature = "std")]
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Drop for TableTxn<Row, Pk, Idx> {
+  #[inline]
+  fn drop(&mut self) {
+    if let Some(inner) = self.inner.take() {
+      drop_txn_inner(inner);
     }
   }
 }
@@ -849,14 +885,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let prev = primary.insert(pk_owned.as_slice(), row_clone);
     match prev {
       Some(old) => {
-        cleanup.deferred_rows.push(old);
-        let old_ref = cleanup
-          .deferred_rows
-          .last()
-          .expect("just pushed displaced row");
+        let old_ref = cleanup.pending_row.insert(old);
         Idx::apply_update(indexes, &pk_owned, old_ref, &row);
+        let displaced = cleanup.pending_row.take();
         self.poisoned = false;
-        Ok(cleanup.deferred_rows.pop())
+        Ok(displaced)
       }
       None => {
         Idx::apply_insert(indexes, &pk_owned, &row);
@@ -889,18 +922,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     if Idx::NEEDS_PER_ROW_REMOVE
       && let Some(old_row) = old
     {
-      cleanup.deferred_rows.push(old_row);
-      let old_ref = cleanup
-        .deferred_rows
-        .last()
-        .expect("just pushed removed row");
+      let old_ref = cleanup.pending_row.insert(old_row);
       let old_pk: Vec<<Pk::Key as RadixKey>::Owned> = {
         let extracted = Pk::extract(old_ref);
         extracted.components().map(Pk::Key::to_owned).collect()
       };
       Idx::remove(indexes, &old_pk, old_ref);
+      let removed = cleanup.pending_row.take();
       self.poisoned = false;
-      return cleanup.deferred_rows.pop();
+      return removed;
     }
     self.poisoned = false;
     old
@@ -932,7 +962,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       }
     }
     let (primary, indexes, cleanup) = self.ensure_dirty_mut();
-    let snap = core::mem::replace(primary, Radix::new().txn()).commit();
+    #[cfg(feature = "watch")]
+    let placeholder = cleanup
+      .base_primary
+      .as_ref()
+      .expect("base primary snapshot present")
+      .txn();
+    #[cfg(not(feature = "watch"))]
+    let placeholder = Radix::new().txn();
+    let snap = core::mem::replace(primary, placeholder).commit();
     *primary = snap.txn();
     cleanup.deferred_roots.push(snap);
     let removed_count = if !Idx::NEEDS_PER_ROW_REMOVE {
@@ -951,14 +989,6 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       }
       cleanup.deferred_rows.len() - start
     };
-    #[cfg(feature = "watch")]
-    if primary.is_empty() && cleanup.base_primary.as_ref().is_some_and(Radix::is_empty) {
-      *primary = cleanup
-        .base_primary
-        .as_ref()
-        .expect("base primary snapshot present")
-        .txn();
-    }
     self.poisoned = false;
     removed_count
   }
@@ -1004,7 +1034,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         }
         RemovalPlan::Ops(ops) => {
           let (primary, _, cleanup) = self.ensure_dirty_mut();
-          let snap = core::mem::replace(primary, Radix::new().txn()).commit();
+          #[cfg(feature = "watch")]
+          let placeholder = cleanup
+            .base_primary
+            .as_ref()
+            .expect("base primary snapshot present")
+            .txn();
+          #[cfg(not(feature = "watch"))]
+          let placeholder = Radix::new().txn();
+          let snap = core::mem::replace(primary, placeholder).commit();
           *primary = snap.txn();
           cleanup.deferred_roots.push(snap);
           let mut removed = 0;
@@ -1020,14 +1058,6 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
               removed += primary.delete_prefix(key);
             }
           });
-          #[cfg(feature = "watch")]
-          if primary.is_empty() && cleanup.base_primary.as_ref().is_some_and(Radix::is_empty) {
-            *primary = cleanup
-              .base_primary
-              .as_ref()
-              .expect("base primary snapshot present")
-              .txn();
-          }
           self.poisoned = false;
           removed
         }
@@ -1126,26 +1156,8 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   /// Commits staged mutations into the next immutable [`Table`], returning the original untouched
   /// if no writes occurred.
   #[inline]
-  pub fn commit(mut self) -> Table<Row, Pk, Idx> {
-    if self.poisoned {
-      poisoned();
-    }
-    match self.inner.take().expect("active table transaction") {
-      TxnInner::Clean(table) => table,
-      TxnInner::Dirty {
-        primary,
-        indexes,
-        cleanup,
-      } => {
-        let committed = Table {
-          primary: primary.commit(),
-          indexes: Idx::commit(indexes),
-          _marker: PhantomData,
-        };
-        drop(cleanup);
-        committed
-      }
-    }
+  pub fn commit(self) -> Table<Row, Pk, Idx> {
+    self.commit_with_cleanup(|table| table)
   }
 
   #[inline]
@@ -1163,12 +1175,34 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         indexes,
         cleanup,
       } => {
+        #[cfg(feature = "watch")]
+        let (committed_primary, dropped_primary) =
+          if primary.is_empty() && cleanup.base_primary.as_ref().is_some_and(Radix::is_empty) {
+            // Net None -> None transition: carry `base_primary`'s exact empty-epoch watch slot
+            // regardless of intermediate snapshot swaps during bulk deletions.
+            (
+              cleanup
+                .base_primary
+                .as_ref()
+                .expect("base primary snapshot present")
+                .clone(),
+              Some(primary),
+            )
+          } else {
+            (primary.commit(), None)
+          };
+        #[cfg(not(feature = "watch"))]
+        let committed_primary = primary.commit();
         let committed = Table {
-          primary: primary.commit(),
+          primary: committed_primary,
           indexes: Idx::commit(indexes),
           _marker: PhantomData,
         };
+        // Drop `_dropped_primary` before `_cleanup` so any retained `base` root inside `primary`
+        // stays referenced by `_cleanup` and all row destructors run through `_cleanup`.
         let _cleanup = cleanup;
+        #[cfg(feature = "watch")]
+        let _dropped_primary = dropped_primary;
         publish(committed)
       }
     }
