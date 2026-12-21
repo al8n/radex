@@ -809,3 +809,164 @@ fn derive_table_index_propagates_needs_per_row_remove_and_validate_owned() {
   assert!(tx_del.remove(&1u64).is_some());
   assert!(tx_del.commit().is_empty());
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn derived_schema_and_table_index_commit_stage_outputs_until_unlock() {
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+  };
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    struct U64Pk;
+    impl PrimaryKey<u64> for U64Pk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &u64) -> Self::Ref<'_> {
+        row
+      }
+    }
+
+    struct ReentrantMeta {
+      db: Weak<radex::sync::Radex<StagedDeriveSchema>>,
+      probing: Arc<AtomicBool>,
+      drops: Arc<AtomicUsize>,
+    }
+
+    impl Clone for ReentrantMeta {
+      fn clone(&self) -> Self {
+        Self {
+          db: Weak::clone(&self.db),
+          probing: Arc::clone(&self.probing),
+          drops: Arc::clone(&self.drops),
+        }
+      }
+    }
+
+    impl Drop for ReentrantMeta {
+      fn drop(&mut self) {
+        if !self.probing.swap(true, Ordering::SeqCst) {
+          if let Some(db) = self.db.upgrade() {
+            // Deadlocks if triggered while the outer writer mutex is still held.
+            let tx = db.write();
+            tx.abort();
+          }
+          self.drops.fetch_add(1, Ordering::SeqCst);
+          self.probing.store(false, Ordering::SeqCst);
+        }
+      }
+    }
+
+    #[derive(Clone)]
+    struct PanicCommitLeaf {
+      armed: Arc<AtomicBool>,
+    }
+
+    impl TableIndex<u64, U64Pk> for PanicCommitLeaf {
+      type Txn = Arc<AtomicBool>;
+      const SUPPORTS_CLEAN_VALIDATION: bool = true;
+
+      fn begin(&self) -> Self::Txn {
+        Arc::clone(&self.armed)
+      }
+
+      fn validate_insert(_txn: &Self::Txn, _pk: &[u8], _row: &u64) -> Result<(), Error> {
+        Ok(())
+      }
+
+      fn validate_update(
+        _txn: &Self::Txn,
+        _pk: &[u8],
+        _old: &u64,
+        _new: &u64,
+      ) -> Result<(), Error> {
+        Ok(())
+      }
+
+      fn apply_insert(_txn: &mut Self::Txn, _pk: &[u8], _row: &u64) {}
+
+      fn apply_update(_txn: &mut Self::Txn, _pk: &[u8], _old: &u64, _new: &u64) {}
+
+      fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &u64) {}
+
+      fn commit(txn: &mut Self::Txn) -> Self {
+        if txn.swap(false, Ordering::SeqCst) {
+          panic!("derived-commit-boom");
+        }
+        Self {
+          armed: Arc::clone(txn),
+        }
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, _old: &Self) {}
+    }
+
+    #[derive(Clone, TableIndex)]
+    #[radex(row = u64, pk = U64Pk)]
+    struct StagedDerivedIndexes {
+      #[radex(skip)]
+      idx_meta: ReentrantMeta,
+      leaf: PanicCommitLeaf,
+    }
+
+    #[derive(Clone, Schema)]
+    struct StagedDeriveSchema {
+      #[radex(skip)]
+      schema_meta: ReentrantMeta,
+      rows: Table<u64, U64Pk, StagedDerivedIndexes>,
+    }
+
+    let probing = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(false));
+
+    let db = Arc::new_cyclic(|weak| {
+      let mk_meta = || ReentrantMeta {
+        db: Weak::clone(weak),
+        probing: Arc::clone(&probing),
+        drops: Arc::clone(&drops),
+      };
+      radex::sync::Radex::new(StagedDeriveSchema {
+        schema_meta: mk_meta(),
+        rows: Table::with_indexes(StagedDerivedIndexes {
+          idx_meta: mk_meta(),
+          leaf: PanicCommitLeaf {
+            armed: Arc::clone(&armed),
+          },
+        }),
+      })
+    });
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = db.write();
+      assert!(tx.rows.insert(1u64).unwrap().is_none());
+      armed.store(true, Ordering::SeqCst);
+      let _ = tx.commit();
+    }));
+    assert_eq!(
+      res.unwrap_err().downcast_ref::<&str>(),
+      Some(&"derived-commit-boom")
+    );
+    // Both derived `#[radex(skip)]` clones (`schema_meta` and `idx_meta`), their transaction
+    // copies, and the clean base-table clone must drop strictly after writer unlock (5 outer drops
+    // total, 0 deadlocks).
+    assert_eq!(drops.load(Ordering::SeqCst), 5);
+    assert!(db.read().rows.is_empty());
+
+    let _ = done_tx.send(());
+  });
+
+  let timeout = if cfg!(miri) {
+    Duration::from_secs(600)
+  } else {
+    Duration::from_secs(60)
+  };
+  done_rx
+    .recv_timeout(timeout)
+    .expect("derived commit staged field drop deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}

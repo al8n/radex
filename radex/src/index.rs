@@ -99,6 +99,15 @@ pub(crate) const fn index_txn_committed() -> ! {
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
+pub(crate) fn drop_trie_while_panicking<T>(trie: Option<T>) {
+  if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(trie))) {
+    crate::drop_panic_payload(payload);
+  }
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
 pub(crate) fn drop_index_txn_parts<T, S, Row>(
   state: Option<IndexTxnState<T, S>>,
   deferred_rows: DeferredRows<Row>,
@@ -188,6 +197,36 @@ impl<C> OwnedKeySet<C> {
       .ranges
       .dedup_by(|&mut (a0, a1), &mut (b0, b1)| data[a0..a1] == data[b0..b1]);
   }
+
+  /// Deduplicates extracted keys, using a bounded linear scan up to
+  /// [`MULTI_DIFF_LINEAR_THRESHOLD`] and sort-and-deduplicate above it.
+  pub(crate) fn dedup(&mut self)
+  where
+    C: Ord,
+  {
+    let len = self.ranges.len();
+    if len <= 1 {
+      return;
+    }
+    if len > MULTI_DIFF_LINEAR_THRESHOLD {
+      self.sort_and_dedup();
+      return;
+    }
+    let data = &self.data;
+    let mut write = 1;
+    for read in 1..len {
+      let range = self.ranges[read];
+      let slice = &data[range.0..range.1];
+      let duplicate = self.ranges[..write]
+        .iter()
+        .any(|&(s, e)| &data[s..e] == slice);
+      if !duplicate {
+        self.ranges[write] = range;
+        write += 1;
+      }
+    }
+    self.ranges.truncate(write);
+  }
 }
 
 /// Materializes an optional single extracted key into its owned radix component path and drops the
@@ -199,8 +238,9 @@ pub(crate) fn extract_owned_key<Row, E: KeyExtractor<Row>>(
   E::extract(row).map(|k| k.components().map(E::Key::to_owned).collect())
 }
 
-/// Collects all extracted multi-index keys into a flat owned component buffer, dropping each
-/// `E::Ref<'_>` before advancing and dropping the extractor iterator before returning.
+/// Collects and deduplicates all extracted multi-index keys into a flat owned component buffer,
+/// dropping each `E::Ref<'_>` before advancing and dropping the extractor iterator before
+/// returning.
 pub(crate) fn collect_multi_keys<Row, E: MultiKeyExtractor<Row>>(
   row: &Row,
 ) -> OwnedKeySet<<E::Key as RadixKey>::Owned> {
@@ -208,6 +248,7 @@ pub(crate) fn collect_multi_keys<Row, E: MultiKeyExtractor<Row>>(
   for k in E::extract(row) {
     set.push(&*k);
   }
+  set.dedup();
   set
 }
 
@@ -226,12 +267,10 @@ pub(crate) fn diff_multi_keys<Row, E>(
 ) where
   E: MultiKeyExtractor<Row>,
 {
-  let mut new_set = collect_multi_keys::<Row, E>(new);
-
+  // `collect_multi_keys` already deduplicates `new_set` and sorts it whenever its unique count
+  // exceeds `MULTI_DIFF_LINEAR_THRESHOLD`.
+  let new_set = collect_multi_keys::<Row, E>(new);
   let use_binary_search = new_set.ranges.len() > MULTI_DIFF_LINEAR_THRESHOLD;
-  if use_binary_search {
-    new_set.sort_and_dedup();
-  }
 
   let mut removed_set = OwnedKeySet::new();
   for ok in E::extract(old) {
@@ -251,9 +290,7 @@ pub(crate) fn diff_multi_keys<Row, E>(
     }
   }
 
-  if removed_set.ranges.len() > MULTI_DIFF_LINEAR_THRESHOLD {
-    removed_set.sort_and_dedup();
-  }
+  removed_set.dedup();
 
   for ok in removed_set.iter() {
     on_op(MultiKeyOp::Remove(ok));
@@ -667,35 +704,56 @@ impl_table_index_tuple!(
 /// A unique secondary index mapping `E::Key -> Row` directly over `iradix::sync::Radix`
 /// with zero key encoding.
 pub struct UniqueIndex<Row, E: KeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Row>,
+  trie: Option<Radix<<E::Key as RadixKey>::Owned, Row>>,
   _marker: PhantomData<fn() -> (Row, E)>,
+}
+
+#[cfg(feature = "std")]
+impl<Row, E: KeyExtractor<Row>> Drop for UniqueIndex<Row, E> {
+  #[inline]
+  fn drop(&mut self) {
+    if (!core::mem::needs_drop::<Row>() && !core::mem::needs_drop::<<E::Key as RadixKey>::Owned>())
+      || !std::thread::panicking()
+    {
+      return;
+    }
+    drop_trie_while_panicking(self.trie.take());
+  }
 }
 
 impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   /// Creates an empty unique secondary index.
   pub fn new() -> Self {
     Self {
-      trie: Radix::new(),
+      trie: Some(Radix::new()),
       _marker: PhantomData,
     }
+  }
+
+  #[inline]
+  fn trie_ref(&self) -> &Radix<<E::Key as RadixKey>::Owned, Row> {
+    self.trie.as_ref().expect("active unique index trie")
   }
 
   /// Returns the number of indexed rows.
   #[inline]
   pub const fn len(&self) -> usize {
-    self.trie.len()
+    match &self.trie {
+      Some(trie) => trie.len(),
+      None => 0,
+    }
   }
 
   /// Returns `true` if no rows are indexed.
   #[inline]
   pub const fn is_empty(&self) -> bool {
-    self.trie.is_empty()
+    self.len() == 0
   }
 
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
   pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Row> {
-    &self.trie
+    self.trie_ref()
   }
 
   /// Looks up a row by exact unique key using any compatible [`QueryKey`].
@@ -704,31 +762,31 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key.as_query_key())
+    self.trie_ref().get(key.as_query_key())
   }
 
   /// Returns the row with the smallest indexed key, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.trie.minimum().map(|(_, row)| row)
+    self.trie_ref().minimum().map(|(_, row)| row)
   }
 
   /// Returns the row with the largest indexed key, or `None` if empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.trie.maximum().map(|(_, row)| row)
+    self.trie_ref().maximum().map(|(_, row)| row)
   }
 
   /// Iterates over every indexed row in ascending key order.
   #[inline]
   pub fn iter(&self) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row> {
-    RowIter::values(self.trie.values())
+    RowIter::values(self.trie_ref().values())
   }
 
   /// Iterates over every indexed row in descending key order.
   #[inline]
   pub fn iter_rev(&self) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row> {
-    RowIter::values_rev(self.trie.values_rev())
+    RowIter::values_rev(self.trie_ref().values_rev())
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
@@ -738,7 +796,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    RowIter::descendants(self.trie.descendants_inclusive(prefix.as_query_key()))
+    RowIter::descendants(self.trie_ref().descendants_inclusive(prefix.as_query_key()))
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
@@ -749,7 +807,8 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
     Q: QueryKey<E::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
-    RowIter::descendants_rev(self.trie.descendants_rev(q), self.trie.get(q))
+    let trie = self.trie_ref();
+    RowIter::descendants_rev(trie.descendants_rev(q), trie.get(q))
   }
 
   /// Iterates over all rows whose key is `>= lower`, in ascending key order.
@@ -758,7 +817,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    RowIter::range(self.trie.seek_lower_bound(lower.as_query_key()))
+    RowIter::range(self.trie_ref().seek_lower_bound(lower.as_query_key()))
   }
 
   /// Iterates over all rows whose key is `<= upper`, in descending key order.
@@ -770,7 +829,11 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    RowIter::range_rev(self.trie.seek_reverse_lower_bound(upper.as_query_key()))
+    RowIter::range_rev(
+      self
+        .trie_ref()
+        .seek_reverse_lower_bound(upper.as_query_key()),
+    )
   }
 
   /// Returns the row whose indexed key is the longest prefix of `key` (inclusive of exact match).
@@ -779,7 +842,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get_ancestor(key.as_query_key())
+    self.trie_ref().get_ancestor(key.as_query_key())
   }
 
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
@@ -790,7 +853,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.watch(key.as_query_key())
+    self.trie_ref().watch(key.as_query_key())
   }
 
   /// Looks up `key` and arms a [`Watch`] against the same immutable snapshot in one call.
@@ -801,7 +864,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    let (value, watch) = self.trie.get_watch(key.as_query_key());
+    let (value, watch) = self.trie_ref().get_watch(key.as_query_key());
     Watched::new(value, watch)
   }
 
@@ -813,7 +876,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.watch_prefix(prefix.as_query_key())
+    self.trie_ref().watch_prefix(prefix.as_query_key())
   }
 
   /// Iterates over rows whose key starts with `prefix` and arms a prefix [`Watch`] against the
@@ -829,11 +892,9 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
     Q: QueryKey<E::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
-    let watch = self.trie.watch_prefix(q);
-    Watched::new(
-      RowIter::descendants(self.trie.descendants_inclusive(q)),
-      watch,
-    )
+    let trie = self.trie_ref();
+    let watch = trie.watch_prefix(q);
+    Watched::new(RowIter::descendants(trie.descendants_inclusive(q)), watch)
   }
 
   /// Arms a [`Watch`] that fires when any entry in this index changes.
@@ -842,7 +903,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   #[inline]
   pub fn watch_all(&self) -> Watch {
     let empty: &[<E::Key as RadixKey>::Owned] = &[];
-    self.trie.watch_prefix(empty)
+    self.trie_ref().watch_prefix(empty)
   }
 }
 
@@ -850,7 +911,7 @@ impl<Row, E: KeyExtractor<Row>> Clone for UniqueIndex<Row, E> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
-      trie: self.trie.clone(),
+      trie: Some(self.trie_ref().clone()),
       _marker: PhantomData,
     }
   }
@@ -910,7 +971,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   #[inline]
   fn begin(&self) -> Self::Txn {
     UniqueIndexTxn {
-      state: Some(IndexTxnState::Active(self.trie.txn())),
+      state: Some(IndexTxnState::Active(self.trie_ref().txn())),
       deferred_rows: DeferredRows::new(),
       _marker: PhantomData,
     }
@@ -925,7 +986,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
       Some(key) => {
-        if self.trie.get(&*key).is_some() {
+        if self.trie_ref().get(&*key).is_some() {
           Err(Error::unique_violation(E::NAME))
         } else {
           Ok(())
@@ -948,7 +1009,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
         let unchanged = old_key
           .as_deref()
           .is_some_and(|ok| cmp_owned_to_key(ok, &*new_key) == Ordering::Equal);
-        if unchanged || self.trie.get(&*new_key).is_none() {
+        if unchanged || self.trie_ref().get(&*new_key).is_none() {
           Ok(())
         } else {
           Err(Error::unique_violation(E::NAME))
@@ -1060,7 +1121,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
       _snapshot: trie.clone(),
     });
     Self {
-      trie,
+      trie: Some(trie),
       _marker: PhantomData,
     }
   }
@@ -1068,7 +1129,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   #[cfg(feature = "watch")]
   #[inline]
   fn notify_changes_since(&self, old: &Self) {
-    self.trie.notify_changes_since(&old.trie);
+    self.trie_ref().notify_changes_since(old.trie_ref());
   }
 }
 
@@ -1131,35 +1192,56 @@ fn bucket_txn_remove<Row, Pk, K>(
 
 /// A non-unique secondary index mapping `E::Key -> Bucket<Row>` with zero key encoding.
 pub struct SecondaryIndex<Row, E: KeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  trie: Option<Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>>,
   _marker: PhantomData<fn() -> (Row, E)>,
+}
+
+#[cfg(feature = "std")]
+impl<Row, E: KeyExtractor<Row>> Drop for SecondaryIndex<Row, E> {
+  #[inline]
+  fn drop(&mut self) {
+    if (!core::mem::needs_drop::<Row>() && !core::mem::needs_drop::<<E::Key as RadixKey>::Owned>())
+      || !std::thread::panicking()
+    {
+      return;
+    }
+    drop_trie_while_panicking(self.trie.take());
+  }
 }
 
 impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   /// Creates an empty non-unique secondary index.
   pub fn new() -> Self {
     Self {
-      trie: Radix::new(),
+      trie: Some(Radix::new()),
       _marker: PhantomData,
     }
+  }
+
+  #[inline]
+  fn trie_ref(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
+    self.trie.as_ref().expect("active secondary index trie")
   }
 
   /// Returns the number of distinct indexed keys.
   #[inline]
   pub const fn len(&self) -> usize {
-    self.trie.len()
+    match &self.trie {
+      Some(trie) => trie.len(),
+      None => 0,
+    }
   }
 
   /// Returns `true` if no keys are indexed.
   #[inline]
   pub const fn is_empty(&self) -> bool {
-    self.trie.is_empty()
+    self.len() == 0
   }
 
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
   pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
-    &self.trie
+    self.trie_ref()
   }
 
   /// Returns the [`Bucket`] stored at exact `key`, if any.
@@ -1168,7 +1250,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key.as_query_key())
+    self.trie_ref().get(key.as_query_key())
   }
 
   /// Returns the number of rows matching `key` exactly in `O(1)` bucket time.
@@ -1177,19 +1259,22 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
+    self
+      .trie_ref()
+      .get(key.as_query_key())
+      .map_or(0, Bucket::len)
   }
 
   /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.trie.minimum().and_then(|(_, b)| b.first())
+    self.trie_ref().minimum().and_then(|(_, b)| b.first())
   }
 
   /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.trie.maximum().and_then(|(_, b)| b.last())
+    self.trie_ref().maximum().and_then(|(_, b)| b.last())
   }
 
   /// Returns the first row (lowest primary key) matching exact `key`.
@@ -1198,7 +1283,10 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key.as_query_key()).and_then(Bucket::first)
+    self
+      .trie_ref()
+      .get(key.as_query_key())
+      .and_then(Bucket::first)
   }
 
   /// Returns the last row (highest primary key) matching exact `key`.
@@ -1207,19 +1295,22 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key.as_query_key()).and_then(Bucket::last)
+    self
+      .trie_ref()
+      .get(key.as_query_key())
+      .and_then(Bucket::last)
   }
 
   /// Iterates over every indexed row in ascending `(key, pk)` order.
   #[inline]
   pub fn iter(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
-    BucketedIter::values(self.trie.values())
+    BucketedIter::values(self.trie_ref().values())
   }
 
   /// Iterates over every indexed row in descending `(key, pk)` order.
   #[inline]
   pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
-    BucketedIter::values_rev(self.trie.values_rev())
+    BucketedIter::values_rev(self.trie_ref().values_rev())
   }
 
   /// Iterates over all rows matching `key` exactly in ascending primary-key order.
@@ -1228,7 +1319,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
+    ExactBucketIter::new(self.trie_ref().get(key.as_query_key()), false)
   }
 
   /// Iterates over all rows matching `key` exactly in descending primary-key order.
@@ -1237,7 +1328,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
+    ExactBucketIter::new(self.trie_ref().get(key.as_query_key()), true)
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
@@ -1247,7 +1338,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::descendants(self.trie.descendants_inclusive(prefix.as_query_key()))
+    BucketedIter::descendants(self.trie_ref().descendants_inclusive(prefix.as_query_key()))
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
@@ -1258,7 +1349,8 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
     Q: QueryKey<E::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
-    BucketedIter::descendants_rev(self.trie.descendants_rev(q), self.trie.get(q))
+    let trie = self.trie_ref();
+    BucketedIter::descendants_rev(trie.descendants_rev(q), trie.get(q))
   }
 
   /// Iterates over all rows whose key is `>= lower`, in ascending `(key, pk)` order.
@@ -1267,7 +1359,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::range(self.trie.seek_lower_bound(lower.as_query_key()))
+    BucketedIter::range(self.trie_ref().seek_lower_bound(lower.as_query_key()))
   }
 
   /// Iterates over all rows whose key is `<= upper`, in descending `(key, pk)` order.
@@ -1279,7 +1371,11 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::range_rev(self.trie.seek_reverse_lower_bound(upper.as_query_key()))
+    BucketedIter::range_rev(
+      self
+        .trie_ref()
+        .seek_reverse_lower_bound(upper.as_query_key()),
+    )
   }
 
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
@@ -1290,7 +1386,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.watch(key.as_query_key())
+    self.trie_ref().watch(key.as_query_key())
   }
 
   /// Returns the [`Bucket`] at exact `key` and arms a [`Watch`] against the same immutable
@@ -1302,7 +1398,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
+    let (bucket, watch) = self.trie_ref().get_watch(key.as_query_key());
     Watched::new(bucket, watch)
   }
 
@@ -1315,7 +1411,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
+    let (bucket, watch) = self.trie_ref().get_watch(key.as_query_key());
     Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
@@ -1327,7 +1423,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.watch_prefix(prefix.as_query_key())
+    self.trie_ref().watch_prefix(prefix.as_query_key())
   }
 
   /// Iterates over all rows whose key starts with `prefix` and arms a prefix [`Watch`] against
@@ -1343,9 +1439,10 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
     Q: QueryKey<E::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
-    let watch = self.trie.watch_prefix(q);
+    let trie = self.trie_ref();
+    let watch = trie.watch_prefix(q);
     Watched::new(
-      BucketedIter::descendants(self.trie.descendants_inclusive(q)),
+      BucketedIter::descendants(trie.descendants_inclusive(q)),
       watch,
     )
   }
@@ -1356,7 +1453,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   #[inline]
   pub fn watch_all(&self) -> Watch {
     let empty: &[<E::Key as RadixKey>::Owned] = &[];
-    self.trie.watch_prefix(empty)
+    self.trie_ref().watch_prefix(empty)
   }
 }
 
@@ -1364,7 +1461,7 @@ impl<Row, E: KeyExtractor<Row>> Clone for SecondaryIndex<Row, E> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
-      trie: self.trie.clone(),
+      trie: Some(self.trie_ref().clone()),
       _marker: PhantomData,
     }
   }
@@ -1429,7 +1526,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   #[inline]
   fn begin(&self) -> Self::Txn {
     SecondaryIndexTxn {
-      state: Some(IndexTxnState::Active(self.trie.txn())),
+      state: Some(IndexTxnState::Active(self.trie_ref().txn())),
       scratch: BucketScratch::new(),
       deferred_rows: DeferredRows::new(),
       _marker: PhantomData,
@@ -1541,7 +1638,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
       _snapshot: trie.clone(),
     });
     Self {
-      trie,
+      trie: Some(trie),
       _marker: PhantomData,
     }
   }
@@ -1549,42 +1646,63 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   #[cfg(feature = "watch")]
   #[inline]
   fn notify_changes_since(&self, old: &Self) {
-    self.trie.notify_changes_since(&old.trie);
+    self.trie_ref().notify_changes_since(old.trie_ref());
   }
 }
 
 /// A one-to-many secondary index mapping each extracted `E::Key -> Bucket<Row>` with zero key
 /// encoding.
 pub struct MultiIndex<Row, E: MultiKeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  trie: Option<Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>>,
   _marker: PhantomData<fn() -> (Row, E)>,
+}
+
+#[cfg(feature = "std")]
+impl<Row, E: MultiKeyExtractor<Row>> Drop for MultiIndex<Row, E> {
+  #[inline]
+  fn drop(&mut self) {
+    if (!core::mem::needs_drop::<Row>() && !core::mem::needs_drop::<<E::Key as RadixKey>::Owned>())
+      || !std::thread::panicking()
+    {
+      return;
+    }
+    drop_trie_while_panicking(self.trie.take());
+  }
 }
 
 impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   /// Creates an empty multi-value secondary index.
   pub fn new() -> Self {
     Self {
-      trie: Radix::new(),
+      trie: Some(Radix::new()),
       _marker: PhantomData,
     }
+  }
+
+  #[inline]
+  fn trie_ref(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
+    self.trie.as_ref().expect("active multi index trie")
   }
 
   /// Returns the number of distinct indexed keys.
   #[inline]
   pub const fn len(&self) -> usize {
-    self.trie.len()
+    match &self.trie {
+      Some(trie) => trie.len(),
+      None => 0,
+    }
   }
 
   /// Returns `true` if no keys are indexed.
   #[inline]
   pub const fn is_empty(&self) -> bool {
-    self.trie.is_empty()
+    self.len() == 0
   }
 
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
   pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
-    &self.trie
+    self.trie_ref()
   }
 
   /// Returns the [`Bucket`] stored at exact `key`, if any.
@@ -1593,7 +1711,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key.as_query_key())
+    self.trie_ref().get(key.as_query_key())
   }
 
   /// Returns the number of rows indexed under exact `key` in `O(1)` bucket time.
@@ -1602,19 +1720,22 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
+    self
+      .trie_ref()
+      .get(key.as_query_key())
+      .map_or(0, Bucket::len)
   }
 
   /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.trie.minimum().and_then(|(_, b)| b.first())
+    self.trie_ref().minimum().and_then(|(_, b)| b.first())
   }
 
   /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.trie.maximum().and_then(|(_, b)| b.last())
+    self.trie_ref().maximum().and_then(|(_, b)| b.last())
   }
 
   /// Returns the first row (lowest primary key) indexed under exact `key`.
@@ -1623,7 +1744,10 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key.as_query_key()).and_then(Bucket::first)
+    self
+      .trie_ref()
+      .get(key.as_query_key())
+      .and_then(Bucket::first)
   }
 
   /// Returns the last row (highest primary key) indexed under exact `key`.
@@ -1632,19 +1756,22 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.get(key.as_query_key()).and_then(Bucket::last)
+    self
+      .trie_ref()
+      .get(key.as_query_key())
+      .and_then(Bucket::last)
   }
 
   /// Iterates over every indexed `(key, row)` entry in ascending `(key, pk)` order.
   #[inline]
   pub fn iter(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
-    BucketedIter::values(self.trie.values())
+    BucketedIter::values(self.trie_ref().values())
   }
 
   /// Iterates over every indexed `(key, row)` entry in descending `(key, pk)` order.
   #[inline]
   pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
-    BucketedIter::values_rev(self.trie.values_rev())
+    BucketedIter::values_rev(self.trie_ref().values_rev())
   }
 
   /// Iterates over all rows indexed under exact `key` in ascending primary-key order.
@@ -1653,7 +1780,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
+    ExactBucketIter::new(self.trie_ref().get(key.as_query_key()), false)
   }
 
   /// Iterates over all rows indexed under exact `key` in descending primary-key order.
@@ -1662,7 +1789,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
+    ExactBucketIter::new(self.trie_ref().get(key.as_query_key()), true)
   }
 
   /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in
@@ -1672,7 +1799,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::descendants(self.trie.descendants_inclusive(prefix.as_query_key()))
+    BucketedIter::descendants(self.trie_ref().descendants_inclusive(prefix.as_query_key()))
   }
 
   /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in
@@ -1683,7 +1810,8 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
     Q: QueryKey<E::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
-    BucketedIter::descendants_rev(self.trie.descendants_rev(q), self.trie.get(q))
+    let trie = self.trie_ref();
+    BucketedIter::descendants_rev(trie.descendants_rev(q), trie.get(q))
   }
 
   /// Iterates over all rows having a key `>= lower`, in ascending `(key, pk)` order.
@@ -1692,7 +1820,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::range(self.trie.seek_lower_bound(lower.as_query_key()))
+    BucketedIter::range(self.trie_ref().seek_lower_bound(lower.as_query_key()))
   }
 
   /// Iterates over all rows having a key `<= upper`, in descending `(key, pk)` order.
@@ -1704,7 +1832,11 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    BucketedIter::range_rev(self.trie.seek_reverse_lower_bound(upper.as_query_key()))
+    BucketedIter::range_rev(
+      self
+        .trie_ref()
+        .seek_reverse_lower_bound(upper.as_query_key()),
+    )
   }
 
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
@@ -1715,7 +1847,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.watch(key.as_query_key())
+    self.trie_ref().watch(key.as_query_key())
   }
 
   /// Returns the [`Bucket`] at exact `key` and arms a [`Watch`] against the same immutable
@@ -1727,7 +1859,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
+    let (bucket, watch) = self.trie_ref().get_watch(key.as_query_key());
     Watched::new(bucket, watch)
   }
 
@@ -1740,7 +1872,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
+    let (bucket, watch) = self.trie_ref().get_watch(key.as_query_key());
     Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
@@ -1752,7 +1884,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.watch_prefix(prefix.as_query_key())
+    self.trie_ref().watch_prefix(prefix.as_query_key())
   }
 
   /// Iterates over all rows having a key starting with `prefix` and arms a prefix [`Watch`]
@@ -1768,9 +1900,10 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
     Q: QueryKey<E::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
-    let watch = self.trie.watch_prefix(q);
+    let trie = self.trie_ref();
+    let watch = trie.watch_prefix(q);
     Watched::new(
-      BucketedIter::descendants(self.trie.descendants_inclusive(q)),
+      BucketedIter::descendants(trie.descendants_inclusive(q)),
       watch,
     )
   }
@@ -1781,7 +1914,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   #[inline]
   pub fn watch_all(&self) -> Watch {
     let empty: &[<E::Key as RadixKey>::Owned] = &[];
-    self.trie.watch_prefix(empty)
+    self.trie_ref().watch_prefix(empty)
   }
 }
 
@@ -1789,7 +1922,7 @@ impl<Row, E: MultiKeyExtractor<Row>> Clone for MultiIndex<Row, E> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
-      trie: self.trie.clone(),
+      trie: Some(self.trie_ref().clone()),
       _marker: PhantomData,
     }
   }
@@ -1854,7 +1987,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   #[inline]
   fn begin(&self) -> Self::Txn {
     MultiIndexTxn {
-      state: Some(IndexTxnState::Active(self.trie.txn())),
+      state: Some(IndexTxnState::Active(self.trie_ref().txn())),
       scratch: BucketScratch::new(),
       deferred_rows: DeferredRows::new(),
       _marker: PhantomData,
@@ -1963,7 +2096,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
       _snapshot: trie.clone(),
     });
     Self {
-      trie,
+      trie: Some(trie),
       _marker: PhantomData,
     }
   }
@@ -1971,15 +2104,17 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   #[cfg(feature = "watch")]
   #[inline]
   fn notify_changes_since(&self, old: &Self) {
-    self.trie.notify_changes_since(&old.trie);
+    self.trie_ref().notify_changes_since(old.trie_ref());
   }
 }
 
 #[cfg(test)]
 mod deferred_rows_tests {
-  use std::string::String;
+  use std::{string::String, vec, vec::Vec};
 
-  use super::DeferredRows;
+  use cheap_clone::CheapClone;
+
+  use super::{DeferredRows, MultiIndex, MultiKeyExtractor, PrimaryKey, TableIndex};
 
   #[test]
   fn deferred_rows_skips_drop_free_types_and_retains_drop_types() {
@@ -1993,5 +2128,67 @@ mod deferred_rows_tests {
     let mut drop_rows = DeferredRows::<String>::new();
     drop_rows.push(String::from("kept"));
     assert_eq!(drop_rows._rows.len(), 1);
+  }
+
+  #[test]
+  fn multi_index_deduplicates_duplicate_keys_without_retaining_copies() {
+    #[derive(Clone)]
+    struct DupRow {
+      id: u64,
+      tags: Vec<String>,
+    }
+    impl CheapClone for DupRow {}
+
+    struct DupPk;
+    impl PrimaryKey<DupRow> for DupPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &DupRow) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct DupTags;
+    impl MultiKeyExtractor<DupRow> for DupTags {
+      const NAME: &'static str = "dup.tags";
+      type Key = str;
+      type Ref<'a> = &'a str;
+      type Iter<'a> = core::iter::Map<core::slice::Iter<'a, String>, fn(&String) -> &str>;
+      fn extract(row: &DupRow) -> Self::Iter<'_> {
+        row.tags.iter().map(String::as_str)
+      }
+    }
+
+    // Both small (<= 16) and large (> 16) duplicate key lists must insert once and retain zero
+    // displaced copies in `deferred_rows`.
+    for dup_count in [5usize, 32usize] {
+      let idx = MultiIndex::<DupRow, DupTags>::new();
+      let mut txn = <MultiIndex<DupRow, DupTags> as TableIndex<DupRow, DupPk>>::begin(&idx);
+      let row = DupRow {
+        id: 1,
+        tags: vec![String::from("same"); dup_count],
+      };
+      let pk = 1u64.to_be_bytes();
+      <MultiIndex<DupRow, DupTags> as TableIndex<DupRow, DupPk>>::apply_insert(&mut txn, &pk, &row);
+      assert_eq!(txn.deferred_rows._rows.len(), 0);
+      let committed = <MultiIndex<DupRow, DupTags> as TableIndex<DupRow, DupPk>>::commit(&mut txn);
+      assert_eq!(committed.len(), 1);
+      assert_eq!(committed.count_exact("same"), 1);
+
+      // Same invariant for unsync::MultiIndex.
+      let uidx = crate::unsync::MultiIndex::<DupRow, DupTags>::new();
+      let mut utxn =
+        <crate::unsync::MultiIndex<DupRow, DupTags> as TableIndex<DupRow, DupPk>>::begin(&uidx);
+      <crate::unsync::MultiIndex<DupRow, DupTags> as TableIndex<DupRow, DupPk>>::apply_insert(
+        &mut utxn, &pk, &row,
+      );
+      assert_eq!(utxn.deferred_rows._rows.len(), 0);
+      let ucommitted =
+        <crate::unsync::MultiIndex<DupRow, DupTags> as TableIndex<DupRow, DupPk>>::commit(
+          &mut utxn,
+        );
+      assert_eq!(ucommitted.len(), 1);
+      assert_eq!(ucommitted.count_exact("same"), 1);
+    }
   }
 }

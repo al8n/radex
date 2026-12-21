@@ -621,7 +621,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           };
           match res {
             Ok(outcome) => outcome,
-            Err(kind) => return Err(InsertError::new(self.staging.take_pending_row(), kind)),
+            Err(kind) => {
+              drop(pk_owned);
+              return Err(InsertError::new(self.staging.take_pending_row(), kind));
+            }
           }
         } else {
           let candidate = table.indexes_ref().begin();
@@ -646,6 +649,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             Ok(outcome) => outcome,
             Err(kind) => {
               self.staging.defer_pending_candidate();
+              drop(pk_owned);
               return Err(InsertError::new(self.staging.take_pending_row(), kind));
             }
           }
@@ -665,7 +669,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         };
         match res {
           Ok(outcome) => outcome,
-          Err(kind) => return Err(InsertError::new(self.staging.take_pending_row(), kind)),
+          Err(kind) => {
+            drop(pk_owned);
+            return Err(InsertError::new(self.staging.take_pending_row(), kind));
+          }
         }
       }
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
@@ -698,6 +705,14 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let row = self.staging.take_pending_row();
     let displaced = primary.insert(pk_owned.as_slice(), row);
     self.invalidated = false;
+    if core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>()
+      && let Some(old_row) = displaced
+    {
+      self.staging.stage_row(old_row);
+      drop(pk_owned);
+      return Ok(Some(self.staging.take_pending_row()));
+    }
+    drop(pk_owned);
     Ok(displaced)
   }
 
@@ -737,9 +752,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         extracted.components().map(Pk::Key::to_owned).collect()
       };
       Idx::remove(indexes, &old_pk, old_ref);
-      let removed = Some(self.staging.take_pending_row());
       self.invalidated = false;
-      return removed;
+      drop(old_pk);
+      return Some(self.staging.take_pending_row());
     }
     self.invalidated = false;
     old

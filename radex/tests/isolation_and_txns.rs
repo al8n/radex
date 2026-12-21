@@ -4320,6 +4320,7 @@ fn final_snapshot_release_isolates_primary_and_index_drop_panics_subprocess() {
     struct ArmedRow {
       id: u64,
       code: u64,
+      code2: u64,
       copy_id: usize,
       next_copy_id: Arc<AtomicUsize>,
       armed_a: Arc<AtomicUsize>,
@@ -4331,6 +4332,7 @@ fn final_snapshot_release_isolates_primary_and_index_drop_panics_subprocess() {
         f.debug_struct("ArmedRow")
           .field("id", &self.id)
           .field("code", &self.code)
+          .field("code2", &self.code2)
           .field("copy_id", &self.copy_id)
           .finish()
       }
@@ -4342,6 +4344,7 @@ fn final_snapshot_release_isolates_primary_and_index_drop_panics_subprocess() {
         Self {
           id: self.id,
           code: self.code,
+          code2: self.code2,
           copy_id,
           next_copy_id: Arc::clone(&self.next_copy_id),
           armed_a: Arc::clone(&self.armed_a),
@@ -4383,12 +4386,23 @@ fn final_snapshot_release_isolates_primary_and_index_drop_panics_subprocess() {
       }
     }
 
+    struct ArmedCode2;
+    impl KeyExtractor<ArmedRow> for ArmedCode2 {
+      const NAME: &'static str = "armed.code2";
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &ArmedRow) -> Option<Self::Ref<'_>> {
+        Some(&row.code2)
+      }
+    }
+
     let next_copy_id = Arc::new(AtomicUsize::new(1));
     let armed_a = Arc::new(AtomicUsize::new(0));
     let armed_b = Arc::new(AtomicUsize::new(0));
     let mk_row = || ArmedRow {
       id: 1,
       code: 10,
+      code2: 20,
       copy_id: next_copy_id.fetch_add(1, Ordering::SeqCst),
       next_copy_id: Arc::clone(&next_copy_id),
       armed_a: Arc::clone(&armed_a),
@@ -4536,13 +4550,163 @@ fn final_snapshot_release_isolates_primary_and_index_drop_panics_subprocess() {
         assert!(deferred_ran.load(Ordering::SeqCst));
         assert!(db.snapshot().rows.is_empty());
       }
+      "sync-two-indexes" => {
+        type TwoSyncIdx = (
+          radex::UniqueIndex<ArmedRow, ArmedCode>,
+          radex::UniqueIndex<ArmedRow, ArmedCode2>,
+        );
+
+        struct TwoSyncSchema {
+          rows: Table<ArmedRow, ArmedPk, TwoSyncIdx>,
+        }
+
+        impl Default for TwoSyncSchema {
+          fn default() -> Self {
+            Self { rows: Table::new() }
+          }
+        }
+
+        struct TwoSyncTxn {
+          rows: radex::TableTxn<ArmedRow, ArmedPk, TwoSyncIdx>,
+        }
+
+        impl Schema for TwoSyncSchema {
+          type Txn = TwoSyncTxn;
+
+          fn begin(&self) -> Self::Txn {
+            TwoSyncTxn {
+              rows: self.rows.begin_table(),
+            }
+          }
+
+          fn commit(txn: &mut Self::Txn) -> Self {
+            Self {
+              rows: Table::commit_table(&mut txn.rows),
+            }
+          }
+
+          #[cfg(feature = "watch")]
+          fn notify_changes_since(&self, old: &Self) {
+            self.rows.notify_table_changes_since(&old.rows);
+          }
+        }
+
+        let db = radex::sync::Radex::<TwoSyncSchema>::default();
+        {
+          let mut tx = db.write();
+          assert!(tx.rows.insert(mk_row()).unwrap().is_none());
+          tx.commit();
+        }
+        let (idx0_copy, idx1_copy) = {
+          let snap = db.read();
+          (
+            snap.rows.indexes().0.get(&10u64).unwrap().copy_id,
+            snap.rows.indexes().1.get(&20u64).unwrap().copy_id,
+          )
+        };
+        assert_ne!(idx0_copy, idx1_copy);
+        armed_a.store(idx0_copy, Ordering::SeqCst);
+        armed_b.store(idx1_copy, Ordering::SeqCst);
+
+        let deferred_ran = Arc::new(AtomicBool::new(false));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let mut tx = db.write();
+          assert_eq!(tx.rows.clear(), 1);
+          let flag = Arc::clone(&deferred_ran);
+          tx.defer(move || flag.store(true, Ordering::SeqCst));
+          let _ = tx.commit();
+        }));
+        assert!(res.is_err());
+        assert!(deferred_ran.load(Ordering::SeqCst));
+        assert!(db.read().rows.is_empty());
+      }
+      "unsync-two-indexes" => {
+        type TwoUnsyncIdx = (
+          unsync::UniqueIndex<ArmedRow, ArmedCode>,
+          unsync::UniqueIndex<ArmedRow, ArmedCode2>,
+        );
+
+        struct TwoUnsyncSchema {
+          rows: unsync::Table<ArmedRow, ArmedPk, TwoUnsyncIdx>,
+        }
+
+        impl Default for TwoUnsyncSchema {
+          fn default() -> Self {
+            Self {
+              rows: unsync::Table::new(),
+            }
+          }
+        }
+
+        impl Clone for TwoUnsyncSchema {
+          fn clone(&self) -> Self {
+            Self {
+              rows: self.rows.clone(),
+            }
+          }
+        }
+
+        struct TwoUnsyncTxn {
+          rows: unsync::TableTxn<ArmedRow, ArmedPk, TwoUnsyncIdx>,
+        }
+
+        impl Schema for TwoUnsyncSchema {
+          type Txn = TwoUnsyncTxn;
+
+          fn begin(&self) -> Self::Txn {
+            TwoUnsyncTxn {
+              rows: self.rows.begin_table(),
+            }
+          }
+
+          fn commit(txn: &mut Self::Txn) -> Self {
+            Self {
+              rows: unsync::Table::commit_table(&mut txn.rows),
+            }
+          }
+
+          #[cfg(feature = "watch")]
+          fn notify_changes_since(&self, old: &Self) {
+            self.rows.notify_table_changes_since(&old.rows);
+          }
+        }
+
+        let db = unsync::Radex::<TwoUnsyncSchema>::default();
+        {
+          let mut tx = db.write();
+          assert!(tx.rows.insert(mk_row()).unwrap().is_none());
+          tx.commit();
+        }
+        let (idx0_copy, idx1_copy) = {
+          let snap = db.snapshot();
+          (
+            snap.rows.indexes().0.get(&10u64).unwrap().copy_id,
+            snap.rows.indexes().1.get(&20u64).unwrap().copy_id,
+          )
+        };
+        assert_ne!(idx0_copy, idx1_copy);
+        armed_a.store(idx0_copy, Ordering::SeqCst);
+        armed_b.store(idx1_copy, Ordering::SeqCst);
+
+        let deferred_ran = Arc::new(AtomicBool::new(false));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let mut tx = db.write();
+          assert_eq!(tx.rows.clear(), 1);
+          let flag = Arc::clone(&deferred_ran);
+          tx.defer(move || flag.store(true, Ordering::SeqCst));
+          let _ = tx.commit();
+        }));
+        assert!(res.is_err());
+        assert!(deferred_ran.load(Ordering::SeqCst));
+        assert!(db.snapshot().rows.is_empty());
+      }
       other => panic!("unexpected mode: {other}"),
     }
     return;
   }
 
   let exe = std::env::current_exe().expect("test binary path");
-  for mode in ["sync", "unsync"] {
+  for mode in ["sync", "unsync", "sync-two-indexes", "unsync-two-indexes"] {
     let output = std::process::Command::new(&exe)
       .arg("--exact")
       .arg("final_snapshot_release_isolates_primary_and_index_drop_panics_subprocess")
@@ -4557,4 +4721,204 @@ fn final_snapshot_release_isolates_primary_and_index_drop_panics_subprocess() {
       String::from_utf8_lossy(&output.stderr),
     );
   }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_panicking_owned_key_drop_on_rejection_retains_row_until_unlock() {
+  use core::{
+    cmp::Ordering as CmpOrd,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  };
+  use std::sync::Weak;
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    #[derive(Clone)]
+    struct FlakyComp {
+      val: u8,
+      panic_drop: Arc<AtomicBool>,
+    }
+
+    impl PartialEq for FlakyComp {
+      fn eq(&self, other: &Self) -> bool {
+        self.val == other.val
+      }
+    }
+    impl Eq for FlakyComp {}
+    impl PartialOrd for FlakyComp {
+      fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+        Some(self.cmp(other))
+      }
+    }
+    impl Ord for FlakyComp {
+      fn cmp(&self, other: &Self) -> CmpOrd {
+        self.val.cmp(&other.val)
+      }
+    }
+
+    impl Drop for FlakyComp {
+      fn drop(&mut self) {
+        if self.panic_drop.swap(false, Ordering::SeqCst) {
+          panic!("flaky-key-drop-boom");
+        }
+      }
+    }
+
+    struct KeyRow {
+      key: [FlakyComp; 1],
+      code: u64,
+      db: Weak<radex::sync::Radex<KeyRowSchema>>,
+      mutating_under_lock: Arc<AtomicBool>,
+      dropped_under_lock: Arc<AtomicUsize>,
+      row_drops: Arc<AtomicUsize>,
+    }
+
+    impl core::fmt::Debug for KeyRow {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeyRow")
+          .field("val", &self.key[0].val)
+          .field("code", &self.code)
+          .finish()
+      }
+    }
+
+    impl Clone for KeyRow {
+      fn clone(&self) -> Self {
+        Self {
+          key: self.key.clone(),
+          code: self.code,
+          db: Weak::clone(&self.db),
+          mutating_under_lock: Arc::clone(&self.mutating_under_lock),
+          dropped_under_lock: Arc::clone(&self.dropped_under_lock),
+          row_drops: Arc::clone(&self.row_drops),
+        }
+      }
+    }
+
+    impl CheapClone for KeyRow {}
+
+    impl Drop for KeyRow {
+      fn drop(&mut self) {
+        if self.mutating_under_lock.load(Ordering::SeqCst) {
+          self.dropped_under_lock.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(db) = self.db.upgrade() {
+          let tx = db.write();
+          tx.abort();
+        }
+        self.row_drops.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    struct KeyRowPk;
+    impl PrimaryKey<KeyRow> for KeyRowPk {
+      type Key = [FlakyComp];
+      type Ref<'a> = &'a [FlakyComp];
+      fn extract(row: &KeyRow) -> Self::Ref<'_> {
+        &row.key
+      }
+    }
+
+    struct KeyRowCode;
+    impl KeyExtractor<KeyRow> for KeyRowCode {
+      const NAME: &'static str = "keyrow.code";
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &KeyRow) -> Option<Self::Ref<'_>> {
+        Some(&row.code)
+      }
+    }
+
+    struct KeyRowSchema {
+      rows: Table<KeyRow, KeyRowPk, radex::UniqueIndex<KeyRow, KeyRowCode>>,
+    }
+
+    impl Default for KeyRowSchema {
+      fn default() -> Self {
+        Self { rows: Table::new() }
+      }
+    }
+
+    struct KeyRowTxn {
+      rows: radex::TableTxn<KeyRow, KeyRowPk, radex::UniqueIndex<KeyRow, KeyRowCode>>,
+    }
+
+    impl Schema for KeyRowSchema {
+      type Txn = KeyRowTxn;
+
+      fn begin(&self) -> Self::Txn {
+        KeyRowTxn {
+          rows: self.rows.begin_table(),
+        }
+      }
+
+      fn commit(txn: &mut Self::Txn) -> Self {
+        Self {
+          rows: Table::commit_table(&mut txn.rows),
+        }
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.rows.notify_table_changes_since(&old.rows);
+      }
+    }
+
+    let db = Arc::new(radex::sync::Radex::<KeyRowSchema>::default());
+    let mutating_under_lock = Arc::new(AtomicBool::new(false));
+    let dropped_under_lock = Arc::new(AtomicUsize::new(0));
+    let row_drops = Arc::new(AtomicUsize::new(0));
+    let panic_drop = Arc::new(AtomicBool::new(false));
+    let mk = |val: u8, code: u64, panic_flag: Arc<AtomicBool>| KeyRow {
+      key: [FlakyComp {
+        val,
+        panic_drop: panic_flag,
+      }],
+      code,
+      db: Arc::downgrade(&db),
+      mutating_under_lock: Arc::clone(&mutating_under_lock),
+      dropped_under_lock: Arc::clone(&dropped_under_lock),
+      row_drops: Arc::clone(&row_drops),
+    };
+
+    {
+      let mut tx = db.write();
+      assert!(
+        tx.rows
+          .insert(mk(1, 100, Arc::new(AtomicBool::new(false))))
+          .unwrap()
+          .is_none()
+      );
+      tx.commit();
+    }
+    assert_eq!(row_drops.load(Ordering::SeqCst), 0);
+
+    {
+      let mut tx = db.write();
+      mutating_under_lock.store(true, Ordering::SeqCst);
+      panic_drop.store(true, Ordering::SeqCst);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.insert(mk(2, 100, Arc::clone(&panic_drop)));
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"flaky-key-drop-boom")
+      );
+      // Rejected row stays owned by `tx` rather than leaking or dropping under the writer lock.
+      assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+      assert_eq!(row_drops.load(Ordering::SeqCst), 0);
+      mutating_under_lock.store(false, Ordering::SeqCst);
+      tx.abort();
+    }
+    assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+    assert_eq!(row_drops.load(Ordering::SeqCst), 1);
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(deadlock_timeout())
+    .expect("panicking owned-key drop deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
 }

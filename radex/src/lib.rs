@@ -70,6 +70,53 @@ pub mod __private {
     index::{PrimaryKey, TableIndex},
     schema::{Schema, SchemaTable},
   };
+
+  /// Drops staged derive-macro commit outputs one by one with `std` panic isolation so a later
+  /// field destructor cannot abort an active unwind or prevent remaining fields from dropping.
+  pub struct DropIsolator {
+    #[cfg(feature = "std")]
+    first_panic: Option<crate::PanicPayload>,
+  }
+
+  impl Default for DropIsolator {
+    #[inline]
+    fn default() -> Self {
+      Self::new()
+    }
+  }
+
+  impl DropIsolator {
+    #[inline]
+    pub const fn new() -> Self {
+      Self {
+        #[cfg(feature = "std")]
+        first_panic: None,
+      }
+    }
+
+    #[inline]
+    pub fn drop_val<T>(&mut self, val: T) {
+      #[cfg(feature = "std")]
+      crate::catch_first_panic(&mut self.first_panic, || drop(val));
+      #[cfg(not(feature = "std"))]
+      {
+        let _ = self;
+        drop(val);
+      }
+    }
+
+    #[inline]
+    pub fn finish(self) {
+      #[cfg(feature = "std")]
+      if let Some(payload) = self.first_panic {
+        if std::thread::panicking() {
+          crate::drop_panic_payload(payload);
+        } else {
+          std::panic::resume_unwind(payload);
+        }
+      }
+    }
+  }
 }
 
 #[cfg(feature = "std")]
