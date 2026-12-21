@@ -102,7 +102,7 @@ struct TxnState<'a, S: Schema> {
 }
 
 #[cfg(feature = "std")]
-fn abort_state<S: Schema>(state: TxnState<'_, S>) {
+fn abort_state<S: Schema>(state: TxnState<'_, S>) -> Option<crate::PanicPayload> {
   let TxnState {
     db: _,
     base_gen: _,
@@ -115,9 +115,7 @@ fn abort_state<S: Schema>(state: TxnState<'_, S>) {
   crate::catch_first_panic_scoped(&mut first_panic, || drop(txn));
   crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
   crate::drop_deferred_lifo(deferred, &mut first_panic);
-  if let Some(payload) = first_panic {
-    crate::finish_drop_panic(payload);
-  }
+  first_panic
 }
 
 /// An active single-threaded write transaction on [`unsync::Radex`](Radex).
@@ -164,8 +162,10 @@ impl<'a, S: Schema> Txn<'a, S> {
   #[inline]
   pub fn abort(mut self) {
     #[cfg(feature = "std")]
-    if let Some(state) = self.state.take() {
-      abort_state(state);
+    if let Some(state) = self.state.take()
+      && let Some(payload) = abort_state(state)
+    {
+      std::panic::resume_unwind(payload);
     }
     #[cfg(not(feature = "std"))]
     drop(self.state.take());
@@ -176,8 +176,10 @@ impl<'a, S: Schema> Txn<'a, S> {
 impl<S: Schema> Drop for Txn<'_, S> {
   #[inline]
   fn drop(&mut self) {
-    if let Some(state) = self.state.take() {
-      abort_state(state);
+    if let Some(state) = self.state.take()
+      && let Some(payload) = abort_state(state)
+    {
+      crate::finish_drop_panic(payload);
     }
   }
 }

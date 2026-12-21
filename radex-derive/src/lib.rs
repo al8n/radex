@@ -424,6 +424,22 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
   };
 
+  let (
+    drop_scope_pause_enter_field,
+    drop_scope_pause_exit_field,
+    drop_scope_pause_enter_init,
+    drop_scope_pause_exit_init,
+  ) = if skip_txn_fields.is_empty() {
+    (quote! {}, quote! {}, quote! {}, quote! {})
+  } else {
+    (
+      quote! { __radex_drop_scope_pause_enter: #priv_mod::DropScopePauseEnter, },
+      quote! { __radex_drop_scope_pause_exit: #priv_mod::DropScopePauseExit, },
+      quote! { __radex_drop_scope_pause_enter: #priv_mod::DropScopePauseEnter::new(), },
+      quote! { __radex_drop_scope_pause_exit: #priv_mod::DropScopePauseExit::new(), },
+    )
+  };
+
   let (drop_scope_enter_field, drop_scope_exit_field, drop_scope_enter_init, drop_scope_exit_init) =
     if fields.is_empty() {
       (quote! {}, quote! {}, quote! {}, quote! {})
@@ -450,8 +466,10 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
-      #drop_scope_enter_field
+      #drop_scope_pause_enter_field
       #(#skip_txn_fields,)*
+      #drop_scope_pause_exit_field
+      #drop_scope_enter_field
       #(#non_skip_txn_fields,)*
       __radex_commit_staging: #staging_ident #ty_generics,
       #drop_scope_exit_field
@@ -463,13 +481,17 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
       #[inline]
       fn begin(&self) -> Self::Txn {
+        // Initialize all infallible drop-scope guards together after every fallible field
+        // initializer so a panicking `begin()` cannot drop an enter guard without its exit guard.
         #txn_ident {
-          #drop_scope_enter_init
           #(#begin_fields,)*
           __radex_commit_staging: #staging_ident {
             __radex_commit_attempted: false,
             #(#staging_init_fields,)*
           },
+          #drop_scope_pause_enter_init
+          #drop_scope_pause_exit_init
+          #drop_scope_enter_init
           #drop_scope_exit_init
         }
       }
@@ -821,6 +843,22 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
+  let (
+    drop_scope_pause_enter_field,
+    drop_scope_pause_exit_field,
+    drop_scope_pause_enter_init,
+    drop_scope_pause_exit_init,
+  ) = if skip_txn_fields.is_empty() {
+    (quote! {}, quote! {}, quote! {}, quote! {})
+  } else {
+    (
+      quote! { __radex_drop_scope_pause_enter: #priv_mod::DropScopePauseEnter, },
+      quote! { __radex_drop_scope_pause_exit: #priv_mod::DropScopePauseExit, },
+      quote! { __radex_drop_scope_pause_enter: #priv_mod::DropScopePauseEnter::new(), },
+      quote! { __radex_drop_scope_pause_exit: #priv_mod::DropScopePauseExit::new(), },
+    )
+  };
+
   let (drop_scope_enter_field, drop_scope_exit_field, drop_scope_enter_init, drop_scope_exit_init) =
     if fields.is_empty() {
       (quote! {}, quote! {}, quote! {}, quote! {})
@@ -847,8 +885,10 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
-      #drop_scope_enter_field
+      #drop_scope_pause_enter_field
       #(#skip_txn_fields,)*
+      #drop_scope_pause_exit_field
+      #drop_scope_enter_field
       #(#non_skip_txn_fields,)*
       __radex_commit_staging: #staging_ident #ty_generics,
       #drop_scope_exit_field
@@ -863,13 +903,17 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       fn begin(&self) -> Self::Txn {
+        // Initialize all infallible drop-scope guards together after every fallible field
+        // initializer so a panicking `begin()` cannot drop an enter guard without its exit guard.
         #txn_ident {
-          #drop_scope_enter_init
           #(#begin_fields,)*
           __radex_commit_staging: #staging_ident {
             __radex_commit_attempted: false,
             #(#staging_init_fields,)*
           },
+          #drop_scope_pause_enter_init
+          #drop_scope_pause_exit_init
+          #drop_scope_enter_init
           #drop_scope_exit_init
         }
       }

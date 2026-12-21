@@ -78,7 +78,51 @@ pub mod __private {
     panic!("derived transaction commit cannot be called more than once")
   }
 
-  /// Zero-sized guard placed as the first field of derived transaction structs to open a `std`
+  /// Zero-sized guard placed before `#[radex(skip)]` fields on derived transaction structs to
+  /// pause outer drop-scope collection while user skipped-field destructors execute.
+  #[derive(Default)]
+  pub struct DropScopePauseEnter {
+    _private: (),
+  }
+
+  impl DropScopePauseEnter {
+    #[inline]
+    pub const fn new() -> Self {
+      Self { _private: () }
+    }
+  }
+
+  #[cfg(feature = "std")]
+  impl core::ops::Drop for DropScopePauseEnter {
+    #[inline]
+    fn drop(&mut self) {
+      crate::push_paused_drop_scope();
+    }
+  }
+
+  /// Zero-sized guard placed after `#[radex(skip)]` fields on derived transaction structs to
+  /// restore outer drop-scope collection once user skipped-field destructors finish.
+  #[derive(Default)]
+  pub struct DropScopePauseExit {
+    _private: (),
+  }
+
+  impl DropScopePauseExit {
+    #[inline]
+    pub const fn new() -> Self {
+      Self { _private: () }
+    }
+  }
+
+  #[cfg(feature = "std")]
+  impl core::ops::Drop for DropScopePauseExit {
+    #[inline]
+    fn drop(&mut self) {
+      crate::pop_paused_drop_scope();
+    }
+  }
+
+  /// Zero-sized guard placed before non-skip fields of derived transaction structs to open a `std`
   /// panic-collecting drop scope before sibling fields begin dropping.
   #[derive(Default)]
   pub struct DropScopeEnter {
@@ -179,6 +223,76 @@ enum DropScopeFrame {
 std::thread_local! {
   static DROP_SCOPES: core::cell::RefCell<std::vec::Vec<DropScopeFrame>> =
     const { core::cell::RefCell::new(std::vec::Vec::new()) };
+  // Destructor-free (`!needs_drop`) per-thread identifier used only if `DROP_SCOPES` has already
+  // been destroyed during thread exit.
+  static THREAD_SCOPE_ID: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "std")]
+struct FallbackDropScopes {
+  next_id: u64,
+  entries: std::vec::Vec<(u64, std::vec::Vec<DropScopeFrame>)>,
+}
+
+#[cfg(feature = "std")]
+static FALLBACK_DROP_SCOPES: std::sync::Mutex<FallbackDropScopes> =
+  std::sync::Mutex::new(FallbackDropScopes {
+    next_id: 1,
+    entries: std::vec::Vec::new(),
+  });
+
+#[cfg(feature = "std")]
+fn with_drop_scopes<R>(
+  create_if_missing: bool,
+  f: impl FnOnce(&mut std::vec::Vec<DropScopeFrame>) -> R,
+) -> Option<R> {
+  if let Ok(res) = DROP_SCOPES.try_with(|scopes| {
+    let mut s = scopes.try_borrow_mut().ok()?;
+    Some(f(&mut s))
+  }) {
+    return res;
+  }
+  // `DROP_SCOPES` was already destroyed during thread exit; fall back to a destructor-free
+  // per-thread slot in `FALLBACK_DROP_SCOPES` and drop the backing `Vec` outside the lock once
+  // the final frame is popped.
+  let mut tid = THREAD_SCOPE_ID.with(core::cell::Cell::get);
+  if tid == 0 && !create_if_missing {
+    return None;
+  }
+  let mut released = None;
+  let out = {
+    let mut guard = FALLBACK_DROP_SCOPES
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if tid == 0 {
+      tid = guard.next_id;
+      guard.next_id = guard.next_id.wrapping_add(1);
+      if guard.next_id == 0 {
+        guard.next_id = 1;
+      }
+      THREAD_SCOPE_ID.with(|cell| cell.set(tid));
+    }
+    if let Some(pos) = guard.entries.iter().position(|(id, _)| *id == tid) {
+      let res = f(&mut guard.entries[pos].1);
+      if guard.entries[pos].1.is_empty() {
+        released = Some(guard.entries.swap_remove(pos).1);
+      }
+      Some(res)
+    } else if create_if_missing {
+      let mut vec = std::vec::Vec::new();
+      let res = f(&mut vec);
+      if !vec.is_empty() {
+        guard.entries.push((tid, vec));
+      } else {
+        released = Some(vec);
+      }
+      Some(res)
+    } else {
+      None
+    }
+  };
+  drop(released);
+  out
 }
 
 /// Safely disposes of a suppressed panic payload, retrying up to a small bound so normal secondary
@@ -208,27 +322,26 @@ fn record_first_panic(first_panic: &mut Option<PanicPayload>, payload: PanicPayl
 #[cfg(feature = "std")]
 #[inline]
 pub(crate) fn has_active_drop_scope() -> bool {
-  DROP_SCOPES
-    .try_with(|scopes| {
-      scopes
-        .try_borrow()
-        .is_ok_and(|s| matches!(s.last(), Some(DropScopeFrame::Active(_))))
-    })
-    .unwrap_or(false)
+  if let Ok(active) = DROP_SCOPES.try_with(|scopes| {
+    scopes
+      .try_borrow()
+      .is_ok_and(|s| matches!(s.last(), Some(DropScopeFrame::Active(_))))
+  }) {
+    return active;
+  }
+  with_drop_scopes(false, |s| {
+    matches!(s.last(), Some(DropScopeFrame::Active(_)))
+  })
+  .unwrap_or(false)
 }
 
 #[cfg(feature = "std")]
 fn push_drop_scope(frame: DropScopeFrame) -> bool {
-  DROP_SCOPES
-    .try_with(|scopes| {
-      if let Ok(mut s) = scopes.try_borrow_mut() {
-        s.push(frame);
-        true
-      } else {
-        false
-      }
-    })
-    .unwrap_or(false)
+  with_drop_scopes(true, |s| {
+    s.push(frame);
+    true
+  })
+  .unwrap_or(false)
 }
 
 #[cfg(feature = "std")]
@@ -238,42 +351,53 @@ pub(crate) fn push_active_drop_scope() {
 }
 
 #[cfg(feature = "std")]
+#[inline]
+pub(crate) fn push_paused_drop_scope() {
+  let _ = push_drop_scope(DropScopeFrame::Paused);
+}
+
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn pop_paused_drop_scope() {
+  let _ = with_drop_scopes(false, |s| {
+    if matches!(s.last(), Some(DropScopeFrame::Paused)) {
+      s.pop();
+    }
+  });
+}
+
+#[cfg(feature = "std")]
 fn pop_active_drop_scope() -> Option<PanicPayload> {
-  DROP_SCOPES
-    .try_with(|scopes| {
-      let mut s = scopes.try_borrow_mut().ok()?;
-      if matches!(s.last(), Some(DropScopeFrame::Active(_))) {
-        match s.pop() {
-          Some(DropScopeFrame::Active(payload)) => payload,
-          _ => None,
-        }
-      } else {
-        None
+  with_drop_scopes(false, |s| {
+    if matches!(s.last(), Some(DropScopeFrame::Active(_))) {
+      match s.pop() {
+        Some(DropScopeFrame::Active(payload)) => payload,
+        _ => None,
       }
-    })
-    .unwrap_or(None)
+    } else {
+      None
+    }
+  })
+  .flatten()
 }
 
 #[cfg(feature = "std")]
 fn try_defer_to_active_drop_scope(payload: PanicPayload) -> Result<(), PanicPayload> {
   let mut payload = Some(payload);
   let mut dispose = None;
-  let handled = DROP_SCOPES
-    .try_with(|scopes| {
-      if let Ok(mut s) = scopes.try_borrow_mut()
-        && let Some(DropScopeFrame::Active(slot)) = s.last_mut()
-      {
-        if slot.is_none() {
-          *slot = payload.take();
-        } else {
-          dispose = payload.take();
-        }
-        true
+  let handled = with_drop_scopes(false, |s| {
+    if let Some(DropScopeFrame::Active(slot)) = s.last_mut() {
+      if slot.is_none() {
+        *slot = payload.take();
       } else {
-        false
+        dispose = payload.take();
       }
-    })
-    .unwrap_or(false);
+      true
+    } else {
+      false
+    }
+  })
+  .unwrap_or(false);
   if let Some(extra) = dispose {
     drop_panic_payload(extra);
   }
@@ -346,13 +470,7 @@ impl Drop for DropScopePauseGuard {
   #[inline]
   fn drop(&mut self) {
     if self.0 {
-      let _ = DROP_SCOPES.try_with(|scopes| {
-        if let Ok(mut s) = scopes.try_borrow_mut()
-          && matches!(s.last(), Some(DropScopeFrame::Paused))
-        {
-          s.pop();
-        }
-      });
+      pop_paused_drop_scope();
     }
   }
 }
