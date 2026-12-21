@@ -2764,6 +2764,812 @@ fn run_nested_derived_teardown_mode(mode: &str) {
       assert!(table_commit_ok.load(Ordering::SeqCst));
       assert!(implicit_dropped.load(Ordering::SeqCst));
     }
+    "explicit-unwind-deferred-index-rows-sync" => {
+      #[derive(Debug)]
+      struct ArcRowInner {
+        id: u64,
+        code: u64,
+        tag: u64,
+        dropped: Arc<AtomicBool>,
+      }
+      impl Drop for ArcRowInner {
+        fn drop(&mut self) {
+          self.dropped.store(true, Ordering::SeqCst);
+          panic!("arc-row-drop-boom");
+        }
+      }
+
+      #[derive(Debug, Clone)]
+      struct ArcRow(Arc<ArcRowInner>);
+      impl CheapClone for ArcRow {}
+
+      struct ArcRowPk;
+      impl PrimaryKey<ArcRow> for ArcRowPk {
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        fn extract(row: &ArcRow) -> Self::Ref<'_> {
+          &row.0.id
+        }
+      }
+
+      struct ArcRowCode;
+      impl KeyExtractor<ArcRow> for ArcRowCode {
+        const NAME: &'static str = "arc.code";
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        fn extract(row: &ArcRow) -> Option<Self::Ref<'_>> {
+          Some(&row.0.code)
+        }
+      }
+
+      struct ArcRowTags;
+      impl radex::MultiKeyExtractor<ArcRow> for ArcRowTags {
+        const NAME: &'static str = "arc.tags";
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        type Iter<'a> = core::iter::Once<&'a u64>;
+        fn extract(row: &ArcRow) -> Self::Iter<'_> {
+          core::iter::once(&row.0.tag)
+        }
+      }
+
+      #[derive(Clone, TableIndex)]
+      #[radex(row = ArcRow, pk = ArcRowPk)]
+      struct AllSyncIdx {
+        uniq: UniqueIndex<ArcRow, ArcRowCode>,
+        sec: SecondaryIndex<ArcRow, ArcRowCode>,
+        multi: radex::MultiIndex<ArcRow, ArcRowTags>,
+      }
+
+      #[derive(Clone, Schema)]
+      struct IndexedSyncSchema {
+        uniq_rows: Table<ArcRow, ArcRowPk, UniqueIndex<ArcRow, ArcRowCode>>,
+        sec_rows: Table<ArcRow, ArcRowPk, SecondaryIndex<ArcRow, ArcRowCode>>,
+        multi_rows: Table<ArcRow, ArcRowPk, radex::MultiIndex<ArcRow, ArcRowTags>>,
+        all_rows: Table<ArcRow, ArcRowPk, AllSyncIdx>,
+      }
+
+      struct ProbeOnUnwind {
+        passed: Arc<AtomicBool>,
+      }
+
+      impl Drop for ProbeOnUnwind {
+        fn drop(&mut self) {
+          assert!(std::thread::panicking());
+
+          let make_schema = || IndexedSyncSchema {
+            uniq_rows: Table::with_indexes(UniqueIndex::new()),
+            sec_rows: Table::with_indexes(SecondaryIndex::new()),
+            multi_rows: Table::with_indexes(radex::MultiIndex::new()),
+            all_rows: Table::with_indexes(AllSyncIdx {
+              uniq: UniqueIndex::new(),
+              sec: SecondaryIndex::new(),
+              multi: radex::MultiIndex::new(),
+            }),
+          };
+
+          // Exercise UniqueIndex, SecondaryIndex, MultiIndex, and composite TableIndex across
+          // explicit `Txn::abort`, `Txn::commit`, and `TableTxn::commit` while unwinding.
+          let mut all_ok = true;
+          for which in 0..4u8 {
+            for do_commit in [false, true] {
+              let db = radex::sync::Radex::new(make_schema());
+              let dropped = Arc::new(AtomicBool::new(false));
+              let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut tx = db.write();
+                let row = ArcRow(Arc::new(ArcRowInner {
+                  id: 1,
+                  code: 10,
+                  tag: 20,
+                  dropped: Arc::clone(&dropped),
+                }));
+                let removed = match which {
+                  0 => {
+                    assert!(tx.uniq_rows.insert(row).unwrap().is_none());
+                    tx.uniq_rows.remove(&1u64).unwrap()
+                  }
+                  1 => {
+                    assert!(tx.sec_rows.insert(row).unwrap().is_none());
+                    tx.sec_rows.remove(&1u64).unwrap()
+                  }
+                  2 => {
+                    assert!(tx.multi_rows.insert(row).unwrap().is_none());
+                    tx.multi_rows.remove(&1u64).unwrap()
+                  }
+                  _ => {
+                    assert!(tx.all_rows.insert(row).unwrap().is_none());
+                    tx.all_rows.remove(&1u64).unwrap()
+                  }
+                };
+                // Drop the returned handle while index `DeferredRows` still retains a clone, so
+                // `DeferredRows` becomes the last owner of the `ArcRowInner`.
+                drop(removed);
+                assert!(!dropped.load(Ordering::SeqCst));
+                if do_commit {
+                  let _ = tx.commit();
+                } else {
+                  tx.abort();
+                }
+              }));
+              let msg = res.err().and_then(|p| p.downcast_ref::<&str>().copied());
+              if msg != Some("arc-row-drop-boom") || !dropped.load(Ordering::SeqCst) {
+                all_ok = false;
+              }
+            }
+          }
+
+          let tbl = Table::<ArcRow, ArcRowPk, SecondaryIndex<ArcRow, ArcRowCode>>::with_indexes(
+            SecondaryIndex::new(),
+          );
+          let dropped = Arc::new(AtomicBool::new(false));
+          let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ttx = tbl.txn();
+            let row = ArcRow(Arc::new(ArcRowInner {
+              id: 1,
+              code: 10,
+              tag: 20,
+              dropped: Arc::clone(&dropped),
+            }));
+            assert!(ttx.insert(row).unwrap().is_none());
+            let removed = ttx.remove(&1u64).unwrap();
+            drop(removed);
+            assert!(!dropped.load(Ordering::SeqCst));
+            let _ = ttx.commit();
+          }));
+          if res.err().and_then(|p| p.downcast_ref::<&str>().copied()) != Some("arc-row-drop-boom")
+            || !dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          self.passed.store(all_ok, Ordering::SeqCst);
+        }
+      }
+
+      let passed = Arc::new(AtomicBool::new(false));
+      let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _probe = ProbeOnUnwind {
+          passed: Arc::clone(&passed),
+        };
+        panic!("outer-unwind");
+      }));
+      assert_eq!(
+        outer.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("outer-unwind")
+      );
+      assert!(passed.load(Ordering::SeqCst));
+    }
+    "explicit-unwind-deferred-index-rows-unsync" => {
+      #[derive(Debug)]
+      struct ArcRowInner {
+        id: u64,
+        code: u64,
+        tag: u64,
+        dropped: Arc<AtomicBool>,
+      }
+      impl Drop for ArcRowInner {
+        fn drop(&mut self) {
+          self.dropped.store(true, Ordering::SeqCst);
+          panic!("arc-row-drop-boom");
+        }
+      }
+
+      #[derive(Debug, Clone)]
+      struct ArcRow(Arc<ArcRowInner>);
+      impl CheapClone for ArcRow {}
+
+      struct ArcRowPk;
+      impl PrimaryKey<ArcRow> for ArcRowPk {
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        fn extract(row: &ArcRow) -> Self::Ref<'_> {
+          &row.0.id
+        }
+      }
+
+      struct ArcRowCode;
+      impl KeyExtractor<ArcRow> for ArcRowCode {
+        const NAME: &'static str = "arc.code";
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        fn extract(row: &ArcRow) -> Option<Self::Ref<'_>> {
+          Some(&row.0.code)
+        }
+      }
+
+      struct ArcRowTags;
+      impl radex::MultiKeyExtractor<ArcRow> for ArcRowTags {
+        const NAME: &'static str = "arc.tags";
+        type Key = u64;
+        type Ref<'a> = &'a u64;
+        type Iter<'a> = core::iter::Once<&'a u64>;
+        fn extract(row: &ArcRow) -> Self::Iter<'_> {
+          core::iter::once(&row.0.tag)
+        }
+      }
+
+      #[derive(Clone, TableIndex)]
+      #[radex(row = ArcRow, pk = ArcRowPk)]
+      struct AllUnsyncIdx {
+        uniq: unsync::UniqueIndex<ArcRow, ArcRowCode>,
+        sec: unsync::SecondaryIndex<ArcRow, ArcRowCode>,
+        multi: unsync::MultiIndex<ArcRow, ArcRowTags>,
+      }
+
+      #[derive(Clone, Schema)]
+      struct IndexedUnsyncSchema {
+        uniq_rows: unsync::Table<ArcRow, ArcRowPk, unsync::UniqueIndex<ArcRow, ArcRowCode>>,
+        sec_rows: unsync::Table<ArcRow, ArcRowPk, unsync::SecondaryIndex<ArcRow, ArcRowCode>>,
+        multi_rows: unsync::Table<ArcRow, ArcRowPk, unsync::MultiIndex<ArcRow, ArcRowTags>>,
+        all_rows: unsync::Table<ArcRow, ArcRowPk, AllUnsyncIdx>,
+      }
+
+      struct ProbeOnUnwind {
+        passed: Arc<AtomicBool>,
+      }
+
+      impl Drop for ProbeOnUnwind {
+        fn drop(&mut self) {
+          assert!(std::thread::panicking());
+
+          let make_schema = || IndexedUnsyncSchema {
+            uniq_rows: unsync::Table::with_indexes(unsync::UniqueIndex::new()),
+            sec_rows: unsync::Table::with_indexes(unsync::SecondaryIndex::new()),
+            multi_rows: unsync::Table::with_indexes(unsync::MultiIndex::new()),
+            all_rows: unsync::Table::with_indexes(AllUnsyncIdx {
+              uniq: unsync::UniqueIndex::new(),
+              sec: unsync::SecondaryIndex::new(),
+              multi: unsync::MultiIndex::new(),
+            }),
+          };
+
+          let mut all_ok = true;
+          for which in 0..4u8 {
+            for do_commit in [false, true] {
+              let db = unsync::Radex::new(make_schema());
+              let dropped = Arc::new(AtomicBool::new(false));
+              let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut tx = db.write();
+                let row = ArcRow(Arc::new(ArcRowInner {
+                  id: 1,
+                  code: 10,
+                  tag: 20,
+                  dropped: Arc::clone(&dropped),
+                }));
+                let removed = match which {
+                  0 => {
+                    assert!(tx.uniq_rows.insert(row).unwrap().is_none());
+                    tx.uniq_rows.remove(&1u64).unwrap()
+                  }
+                  1 => {
+                    assert!(tx.sec_rows.insert(row).unwrap().is_none());
+                    tx.sec_rows.remove(&1u64).unwrap()
+                  }
+                  2 => {
+                    assert!(tx.multi_rows.insert(row).unwrap().is_none());
+                    tx.multi_rows.remove(&1u64).unwrap()
+                  }
+                  _ => {
+                    assert!(tx.all_rows.insert(row).unwrap().is_none());
+                    tx.all_rows.remove(&1u64).unwrap()
+                  }
+                };
+                drop(removed);
+                assert!(!dropped.load(Ordering::SeqCst));
+                if do_commit {
+                  let _ = tx.commit();
+                } else {
+                  tx.abort();
+                }
+              }));
+              let msg = res.err().and_then(|p| p.downcast_ref::<&str>().copied());
+              if msg != Some("arc-row-drop-boom") || !dropped.load(Ordering::SeqCst) {
+                all_ok = false;
+              }
+            }
+          }
+
+          let tbl = unsync::Table::<
+            ArcRow,
+            ArcRowPk,
+            unsync::SecondaryIndex<ArcRow, ArcRowCode>,
+          >::with_indexes(unsync::SecondaryIndex::new());
+          let dropped = Arc::new(AtomicBool::new(false));
+          let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ttx = tbl.txn();
+            let row = ArcRow(Arc::new(ArcRowInner {
+              id: 1,
+              code: 10,
+              tag: 20,
+              dropped: Arc::clone(&dropped),
+            }));
+            assert!(ttx.insert(row).unwrap().is_none());
+            let removed = ttx.remove(&1u64).unwrap();
+            drop(removed);
+            assert!(!dropped.load(Ordering::SeqCst));
+            let _ = ttx.commit();
+          }));
+          if res.err().and_then(|p| p.downcast_ref::<&str>().copied()) != Some("arc-row-drop-boom")
+            || !dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          self.passed.store(all_ok, Ordering::SeqCst);
+        }
+      }
+
+      let passed = Arc::new(AtomicBool::new(false));
+      let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _probe = ProbeOnUnwind {
+          passed: Arc::clone(&passed),
+        };
+        panic!("outer-unwind");
+      }));
+      assert_eq!(
+        outer.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("outer-unwind")
+      );
+      assert!(passed.load(Ordering::SeqCst));
+    }
+    "explicit-unwind-derived-field-order-sync" => {
+      #[derive(Clone, Schema)]
+      struct SkipThenTableSync {
+        #[radex(skip)]
+        skip_meta: NestedSkipMeta,
+        rows: Table<NestedRow, NestedRowPk>,
+      }
+
+      #[derive(Clone, TableIndex)]
+      #[radex(row = NestedRow, pk = NestedRowPk)]
+      struct SkipThenIdxSync {
+        #[radex(skip)]
+        skip_meta: NestedSkipMeta,
+        by_code: UniqueIndex<NestedRow, NestedRowCode>,
+      }
+
+      #[derive(Clone, Schema)]
+      struct SkipThenIdxSchemaSync {
+        rows: Table<NestedRow, NestedRowPk, SkipThenIdxSync>,
+      }
+
+      struct ProbeOnUnwind {
+        next_id: Arc<AtomicUsize>,
+        armed_id: Arc<AtomicUsize>,
+        skip_dropped: Arc<AtomicBool>,
+        row_dropped: Arc<AtomicBool>,
+        passed: Arc<AtomicBool>,
+      }
+
+      impl Drop for ProbeOnUnwind {
+        fn drop(&mut self) {
+          assert!(std::thread::panicking());
+          let mut all_ok = true;
+
+          // Order 1 (Schema): direct `#[radex(skip)]` panics BEFORE `TableTxn` row drops.
+          self.skip_dropped.store(false, Ordering::SeqCst);
+          self.row_dropped.store(false, Ordering::SeqCst);
+          self.armed_id.store(usize::MAX, Ordering::SeqCst);
+          let db1 = radex::sync::Radex::new(SkipThenTableSync {
+            skip_meta: NestedSkipMeta::new(
+              Arc::clone(&self.next_id),
+              Arc::clone(&self.armed_id),
+              Arc::clone(&self.skip_dropped),
+            ),
+            rows: Table::new(),
+          });
+          let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db1.write();
+            assert!(
+              tx.rows
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            self.armed_id.store(tx.skip_meta.id, Ordering::SeqCst);
+            tx.abort();
+          }));
+          if res1.err().and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("skip-meta-drop-boom")
+            || !self.skip_dropped.load(Ordering::SeqCst)
+            || !self.row_dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          // Order 2 (Schema): `TableTxn` row panics BEFORE nested `inner.skip_meta`.
+          self.skip_dropped.store(false, Ordering::SeqCst);
+          self.row_dropped.store(false, Ordering::SeqCst);
+          self.armed_id.store(usize::MAX, Ordering::SeqCst);
+          let db2 = radex::sync::Radex::new(OuterSyncSchema {
+            rows: Table::new(),
+            inner: InnerSyncSchema {
+              skip_meta: NestedSkipMeta::new(
+                Arc::clone(&self.next_id),
+                Arc::clone(&self.armed_id),
+                Arc::clone(&self.skip_dropped),
+              ),
+            },
+          });
+          let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db2.write();
+            assert!(
+              tx.rows
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            self.armed_id.store(tx.inner.skip_meta.id, Ordering::SeqCst);
+            tx.abort();
+          }));
+          if res2.err().and_then(|p| p.downcast_ref::<&str>().copied()) != Some("row-drop-boom")
+            || !self.skip_dropped.load(Ordering::SeqCst)
+            || !self.row_dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          // Order 3 (TableIndex): direct `#[radex(skip)]` panics BEFORE `by_code` deferred row.
+          self.skip_dropped.store(false, Ordering::SeqCst);
+          self.row_dropped.store(false, Ordering::SeqCst);
+          self.armed_id.store(usize::MAX, Ordering::SeqCst);
+          let db3 = radex::sync::Radex::new(SkipThenIdxSchemaSync {
+            rows: Table::with_indexes(SkipThenIdxSync {
+              skip_meta: NestedSkipMeta::new(
+                Arc::clone(&self.next_id),
+                Arc::clone(&self.armed_id),
+                Arc::clone(&self.skip_dropped),
+              ),
+              by_code: UniqueIndex::new(),
+            }),
+          });
+          let res3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db3.write();
+            assert!(
+              tx.rows
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            let dirty_skip_id = self.next_id.load(Ordering::SeqCst) - 1;
+            let mut displaced = tx
+              .rows
+              .insert(NestedRow {
+                id: 1,
+                code: 20,
+                armed: false,
+                dropped: Arc::clone(&self.row_dropped),
+              })
+              .unwrap()
+              .expect("displaced primary row");
+            displaced.armed = false;
+            drop(displaced);
+            self.armed_id.store(dirty_skip_id, Ordering::SeqCst);
+            tx.abort();
+          }));
+          if res3.err().and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("skip-meta-drop-boom")
+            || !self.skip_dropped.load(Ordering::SeqCst)
+            || !self.row_dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          // Order 4 (TableIndex): `by_code` deferred row panics BEFORE nested `inner.skip_meta`.
+          self.skip_dropped.store(false, Ordering::SeqCst);
+          self.row_dropped.store(false, Ordering::SeqCst);
+          self.armed_id.store(usize::MAX, Ordering::SeqCst);
+          let db4 = radex::sync::Radex::new(OuterSyncIdxSchema {
+            rows: Table::with_indexes(OuterSyncIdx {
+              by_code: UniqueIndex::new(),
+              inner: InnerSyncIdx {
+                skip_meta: NestedSkipMeta::new(
+                  Arc::clone(&self.next_id),
+                  Arc::clone(&self.armed_id),
+                  Arc::clone(&self.skip_dropped),
+                ),
+              },
+            }),
+          });
+          let res4 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db4.write();
+            assert!(
+              tx.rows
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            let dirty_skip_id = self.next_id.load(Ordering::SeqCst) - 1;
+            let mut displaced = tx
+              .rows
+              .insert(NestedRow {
+                id: 1,
+                code: 20,
+                armed: false,
+                dropped: Arc::clone(&self.row_dropped),
+              })
+              .unwrap()
+              .expect("displaced primary row");
+            displaced.armed = false;
+            drop(displaced);
+            self.armed_id.store(dirty_skip_id, Ordering::SeqCst);
+            tx.abort();
+          }));
+          if res4.err().and_then(|p| p.downcast_ref::<&str>().copied()) != Some("row-drop-boom")
+            || !self.skip_dropped.load(Ordering::SeqCst)
+            || !self.row_dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          self.passed.store(all_ok, Ordering::SeqCst);
+        }
+      }
+
+      let passed = Arc::new(AtomicBool::new(false));
+      let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _probe = ProbeOnUnwind {
+          next_id: Arc::clone(&next_id),
+          armed_id: Arc::clone(&armed_id),
+          skip_dropped: Arc::clone(&skip_dropped),
+          row_dropped: Arc::clone(&row_dropped),
+          passed: Arc::clone(&passed),
+        };
+        panic!("outer-unwind");
+      }));
+      assert_eq!(
+        outer.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("outer-unwind")
+      );
+      assert!(passed.load(Ordering::SeqCst));
+    }
+    "explicit-unwind-derived-field-order-unsync" => {
+      #[derive(Clone, Schema)]
+      struct SkipThenTableUnsync {
+        #[radex(skip)]
+        skip_meta: NestedSkipMeta,
+        rows: unsync::Table<NestedRow, NestedRowPk>,
+      }
+
+      #[derive(Clone, TableIndex)]
+      #[radex(row = NestedRow, pk = NestedRowPk)]
+      struct SkipThenIdxUnsync {
+        #[radex(skip)]
+        skip_meta: NestedSkipMeta,
+        by_code: unsync::UniqueIndex<NestedRow, NestedRowCode>,
+      }
+
+      #[derive(Clone, Schema)]
+      struct SkipThenIdxSchemaUnsync {
+        rows: unsync::Table<NestedRow, NestedRowPk, SkipThenIdxUnsync>,
+      }
+
+      struct ProbeOnUnwind {
+        next_id: Arc<AtomicUsize>,
+        armed_id: Arc<AtomicUsize>,
+        skip_dropped: Arc<AtomicBool>,
+        row_dropped: Arc<AtomicBool>,
+        passed: Arc<AtomicBool>,
+      }
+
+      impl Drop for ProbeOnUnwind {
+        fn drop(&mut self) {
+          assert!(std::thread::panicking());
+          let mut all_ok = true;
+
+          self.skip_dropped.store(false, Ordering::SeqCst);
+          self.row_dropped.store(false, Ordering::SeqCst);
+          self.armed_id.store(usize::MAX, Ordering::SeqCst);
+          let db1 = unsync::Radex::new(SkipThenTableUnsync {
+            skip_meta: NestedSkipMeta::new(
+              Arc::clone(&self.next_id),
+              Arc::clone(&self.armed_id),
+              Arc::clone(&self.skip_dropped),
+            ),
+            rows: unsync::Table::new(),
+          });
+          let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db1.write();
+            assert!(
+              tx.rows
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            self.armed_id.store(tx.skip_meta.id, Ordering::SeqCst);
+            tx.abort();
+          }));
+          if res1.err().and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("skip-meta-drop-boom")
+            || !self.skip_dropped.load(Ordering::SeqCst)
+            || !self.row_dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          self.skip_dropped.store(false, Ordering::SeqCst);
+          self.row_dropped.store(false, Ordering::SeqCst);
+          self.armed_id.store(usize::MAX, Ordering::SeqCst);
+          let db2 = unsync::Radex::new(OuterUnsyncSchema {
+            rows: unsync::Table::new(),
+            inner: InnerUnsyncSchema {
+              skip_meta: NestedSkipMeta::new(
+                Arc::clone(&self.next_id),
+                Arc::clone(&self.armed_id),
+                Arc::clone(&self.skip_dropped),
+              ),
+            },
+          });
+          let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db2.write();
+            assert!(
+              tx.rows
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            self.armed_id.store(tx.inner.skip_meta.id, Ordering::SeqCst);
+            tx.abort();
+          }));
+          if res2.err().and_then(|p| p.downcast_ref::<&str>().copied()) != Some("row-drop-boom")
+            || !self.skip_dropped.load(Ordering::SeqCst)
+            || !self.row_dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          self.skip_dropped.store(false, Ordering::SeqCst);
+          self.row_dropped.store(false, Ordering::SeqCst);
+          self.armed_id.store(usize::MAX, Ordering::SeqCst);
+          let db3 = unsync::Radex::new(SkipThenIdxSchemaUnsync {
+            rows: unsync::Table::with_indexes(SkipThenIdxUnsync {
+              skip_meta: NestedSkipMeta::new(
+                Arc::clone(&self.next_id),
+                Arc::clone(&self.armed_id),
+                Arc::clone(&self.skip_dropped),
+              ),
+              by_code: unsync::UniqueIndex::new(),
+            }),
+          });
+          let res3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db3.write();
+            assert!(
+              tx.rows
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            let dirty_skip_id = self.next_id.load(Ordering::SeqCst) - 1;
+            let mut displaced = tx
+              .rows
+              .insert(NestedRow {
+                id: 1,
+                code: 20,
+                armed: false,
+                dropped: Arc::clone(&self.row_dropped),
+              })
+              .unwrap()
+              .expect("displaced primary row");
+            displaced.armed = false;
+            drop(displaced);
+            self.armed_id.store(dirty_skip_id, Ordering::SeqCst);
+            tx.abort();
+          }));
+          if res3.err().and_then(|p| p.downcast_ref::<&str>().copied())
+            != Some("skip-meta-drop-boom")
+            || !self.skip_dropped.load(Ordering::SeqCst)
+            || !self.row_dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          self.skip_dropped.store(false, Ordering::SeqCst);
+          self.row_dropped.store(false, Ordering::SeqCst);
+          self.armed_id.store(usize::MAX, Ordering::SeqCst);
+          let db4 = unsync::Radex::new(OuterUnsyncIdxSchema {
+            rows: unsync::Table::with_indexes(OuterUnsyncIdx {
+              by_code: unsync::UniqueIndex::new(),
+              inner: InnerUnsyncIdx {
+                skip_meta: NestedSkipMeta::new(
+                  Arc::clone(&self.next_id),
+                  Arc::clone(&self.armed_id),
+                  Arc::clone(&self.skip_dropped),
+                ),
+              },
+            }),
+          });
+          let res4 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tx = db4.write();
+            assert!(
+              tx.rows
+                .insert(NestedRow {
+                  id: 1,
+                  code: 10,
+                  armed: true,
+                  dropped: Arc::clone(&self.row_dropped),
+                })
+                .unwrap()
+                .is_none()
+            );
+            let dirty_skip_id = self.next_id.load(Ordering::SeqCst) - 1;
+            let mut displaced = tx
+              .rows
+              .insert(NestedRow {
+                id: 1,
+                code: 20,
+                armed: false,
+                dropped: Arc::clone(&self.row_dropped),
+              })
+              .unwrap()
+              .expect("displaced primary row");
+            displaced.armed = false;
+            drop(displaced);
+            self.armed_id.store(dirty_skip_id, Ordering::SeqCst);
+            tx.abort();
+          }));
+          if res4.err().and_then(|p| p.downcast_ref::<&str>().copied()) != Some("row-drop-boom")
+            || !self.skip_dropped.load(Ordering::SeqCst)
+            || !self.row_dropped.load(Ordering::SeqCst)
+          {
+            all_ok = false;
+          }
+
+          self.passed.store(all_ok, Ordering::SeqCst);
+        }
+      }
+
+      let passed = Arc::new(AtomicBool::new(false));
+      let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _probe = ProbeOnUnwind {
+          next_id: Arc::clone(&next_id),
+          armed_id: Arc::clone(&armed_id),
+          skip_dropped: Arc::clone(&skip_dropped),
+          row_dropped: Arc::clone(&row_dropped),
+          passed: Arc::clone(&passed),
+        };
+        panic!("outer-unwind");
+      }));
+      assert_eq!(
+        outer.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("outer-unwind")
+      );
+      assert!(passed.load(Ordering::SeqCst));
+    }
     other => panic!("unexpected nested teardown mode: {other}"),
   }
 }
@@ -2795,6 +3601,10 @@ fn nested_derived_schema_and_table_index_teardown_isolated() {
     "unsync-defer-capture-snapshot-abort-and-drop",
     "explicit-ops-during-unwind-sync",
     "explicit-ops-during-unwind-unsync",
+    "explicit-unwind-deferred-index-rows-sync",
+    "explicit-unwind-deferred-index-rows-unsync",
+    "explicit-unwind-derived-field-order-sync",
+    "explicit-unwind-derived-field-order-unsync",
   ] {
     run_nested_derived_teardown_mode(mode);
   }
@@ -3134,6 +3944,10 @@ fn nested_derived_schema_and_table_index_teardown_subprocess() {
     "unsync-defer-capture-snapshot-abort-and-drop",
     "explicit-ops-during-unwind-sync",
     "explicit-ops-during-unwind-unsync",
+    "explicit-unwind-deferred-index-rows-sync",
+    "explicit-unwind-deferred-index-rows-unsync",
+    "explicit-unwind-derived-field-order-sync",
+    "explicit-unwind-derived-field-order-unsync",
   ] {
     let output = std::process::Command::new(&exe)
       .arg("--exact")

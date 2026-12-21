@@ -308,6 +308,10 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
   let mut skip_txn_fields = Vec::new();
   let mut non_skip_txn_fields = Vec::new();
+  let mut skip_drop_pats = Vec::new();
+  let mut non_skip_drop_pats = Vec::new();
+  let mut skip_drop_stmts = Vec::new();
+  let mut non_skip_drop_stmts = Vec::new();
   let mut staging_fields = Vec::with_capacity(fields.len());
   let mut staging_init_fields = Vec::with_capacity(fields.len());
   let mut staging_drop_stmts = Vec::with_capacity(fields.len());
@@ -317,8 +321,9 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   #[cfg(feature = "watch")]
   let mut notify_fields = Vec::with_capacity(fields.len());
 
-  for f in fields {
+  for (field_idx, f) in fields.iter().enumerate() {
     let fident = f.ident.as_ref().expect("named field");
+    let binding = format_ident!("__radex_field_{field_idx}");
     let fty = &f.ty;
     let fattrs = parse_field_attrs(f)?;
     let cfgs = cfg_attrs(&f.attrs);
@@ -354,6 +359,14 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         #(#cfgs)*
         #fvis #fident: #fty
       });
+      skip_drop_pats.push(quote! {
+        #(#cfgs)*
+        #fident: #binding
+      });
+      skip_drop_stmts.push(quote! {
+        #(#cfgs)*
+        __radex_drop.drop_val(#binding);
+      });
       begin_fields.push(quote! {
         #(#cfgs)*
         #fident: <#fty as #priv_mod::Clone>::clone(&self.#fident)
@@ -368,6 +381,17 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       non_skip_txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: <#fty as #priv_mod::SchemaTable>::Txn
+      });
+      non_skip_drop_pats.push(quote! {
+        #(#cfgs)*
+        #fident: #binding
+      });
+      non_skip_drop_stmts.push(quote! {
+        #(#cfgs)*
+        __radex_drop.drop_val_with(
+          #binding,
+          <#fty as #priv_mod::SchemaTable>::__drop_txn_isolated,
+        );
       });
       begin_fields.push(quote! {
         #(#cfgs)*
@@ -427,17 +451,38 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
   };
 
-  let (drop_scope_enter_field, drop_scope_exit_field, drop_scope_enter_init, drop_scope_exit_init) =
-    if fields.is_empty() {
-      (quote! {}, quote! {}, quote! {}, quote! {})
-    } else {
-      (
-        quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter, },
-        quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit, },
-        quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter::new(), },
-        quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit::new(), },
-      )
-    };
+  let (
+    drop_scope_enter_field,
+    drop_scope_exit_field,
+    drop_scope_enter_init,
+    drop_scope_exit_init,
+    drop_scope_enter_pat,
+    drop_scope_exit_pat,
+    drop_scope_disarm_stmts,
+  ) = if fields.is_empty() {
+    (
+      quote! {},
+      quote! {},
+      quote! {},
+      quote! {},
+      quote! {},
+      quote! {},
+      quote! {},
+    )
+  } else {
+    (
+      quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter, },
+      quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit, },
+      quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter::new(), },
+      quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit::new(), },
+      quote! { __radex_drop_scope_enter, },
+      quote! { __radex_drop_scope_exit, },
+      quote! {
+        __radex_drop_scope_enter.disarm();
+        __radex_drop_scope_exit.disarm();
+      },
+    )
+  };
 
   Ok(quote! {
     #[doc(hidden)]
@@ -493,6 +538,25 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       }
 
       #watch_impl
+
+      #[doc(hidden)]
+      #[inline]
+      #[allow(unused_mut, unused_variables)]
+      fn __drop_txn_isolated(__radex_txn: Self::Txn) {
+        let #txn_ident {
+          #drop_scope_enter_pat
+          #(#skip_drop_pats,)*
+          #(#non_skip_drop_pats,)*
+          __radex_commit_staging,
+          #drop_scope_exit_pat
+        } = __radex_txn;
+        #drop_scope_disarm_stmts
+        let mut __radex_drop = #priv_mod::DropIsolator::new();
+        #(#skip_drop_stmts)*
+        #(#non_skip_drop_stmts)*
+        __radex_drop.drop_val(__radex_commit_staging);
+        __radex_drop.finish();
+      }
     }
 
     #allow_deprecated
@@ -510,6 +574,12 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       }
 
       #schema_table_watch_impl
+
+      #[doc(hidden)]
+      #[inline]
+      fn __drop_txn_isolated(txn: Self::Txn) {
+        <Self as #priv_mod::Schema>::__drop_txn_isolated(txn);
+      }
     }
   })
 }
@@ -631,6 +701,10 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
   let mut skip_txn_fields = Vec::new();
   let mut non_skip_txn_fields = Vec::new();
+  let mut skip_drop_pats = Vec::new();
+  let mut non_skip_drop_pats = Vec::new();
+  let mut skip_drop_stmts = Vec::new();
+  let mut non_skip_drop_stmts = Vec::new();
   let mut staging_fields = Vec::with_capacity(fields.len());
   let mut staging_init_fields = Vec::with_capacity(fields.len());
   let mut staging_drop_stmts = Vec::with_capacity(fields.len());
@@ -649,8 +723,9 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   #[cfg(feature = "watch")]
   let mut notify_stmts = Vec::with_capacity(fields.len());
 
-  for f in fields {
+  for (field_idx, f) in fields.iter().enumerate() {
     let fident = f.ident.as_ref().expect("named field");
+    let binding = format_ident!("__radex_field_{field_idx}");
     let fty = &f.ty;
     let fattrs = parse_field_attrs(f)?;
     let cfgs = cfg_attrs(&f.attrs);
@@ -686,6 +761,14 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #(#cfgs)*
         #fvis #fident: #fty
       });
+      skip_drop_pats.push(quote! {
+        #(#cfgs)*
+        #fident: #binding
+      });
+      skip_drop_stmts.push(quote! {
+        #(#cfgs)*
+        __radex_drop.drop_val(#binding);
+      });
       begin_fields.push(quote! {
         #(#cfgs)*
         #fident: <#fty as #priv_mod::Clone>::clone(&self.#fident)
@@ -700,6 +783,17 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       non_skip_txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::Txn
+      });
+      non_skip_drop_pats.push(quote! {
+        #(#cfgs)*
+        #fident: #binding
+      });
+      non_skip_drop_stmts.push(quote! {
+        #(#cfgs)*
+        __radex_drop.drop_val_with(
+          #binding,
+          <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__drop_txn_isolated,
+        );
       });
       begin_fields.push(quote! {
         #(#cfgs)*
@@ -830,17 +924,38 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
-  let (drop_scope_enter_field, drop_scope_exit_field, drop_scope_enter_init, drop_scope_exit_init) =
-    if fields.is_empty() {
-      (quote! {}, quote! {}, quote! {}, quote! {})
-    } else {
-      (
-        quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter, },
-        quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit, },
-        quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter::new(), },
-        quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit::new(), },
-      )
-    };
+  let (
+    drop_scope_enter_field,
+    drop_scope_exit_field,
+    drop_scope_enter_init,
+    drop_scope_exit_init,
+    drop_scope_enter_pat,
+    drop_scope_exit_pat,
+    drop_scope_disarm_stmts,
+  ) = if fields.is_empty() {
+    (
+      quote! {},
+      quote! {},
+      quote! {},
+      quote! {},
+      quote! {},
+      quote! {},
+      quote! {},
+    )
+  } else {
+    (
+      quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter, },
+      quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit, },
+      quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter::new(), },
+      quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit::new(), },
+      quote! { __radex_drop_scope_enter, },
+      quote! { __radex_drop_scope_exit, },
+      quote! {
+        __radex_drop_scope_enter.disarm();
+        __radex_drop_scope_exit.disarm();
+      },
+    )
+  };
 
   Ok(quote! {
     #[doc(hidden)]
@@ -985,6 +1100,25 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       }
 
       #watch_impl
+
+      #[doc(hidden)]
+      #[inline]
+      #[allow(unused_mut, unused_variables)]
+      fn __drop_txn_isolated(__radex_txn: Self::Txn) {
+        let #txn_ident {
+          #drop_scope_enter_pat
+          #(#skip_drop_pats,)*
+          #(#non_skip_drop_pats,)*
+          __radex_commit_staging,
+          #drop_scope_exit_pat
+        } = __radex_txn;
+        #drop_scope_disarm_stmts
+        let mut __radex_drop = #priv_mod::DropIsolator::new();
+        #(#skip_drop_stmts)*
+        #(#non_skip_drop_stmts)*
+        __radex_drop.drop_val(__radex_commit_staging);
+        __radex_drop.finish();
+      }
     }
   })
 }

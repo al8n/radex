@@ -29,12 +29,12 @@ type UnsyncBucketIndexParts<'a, C, Row> = (
 fn drop_bucket_index_txn_parts<T, S, Row>(
   state: Option<IndexTxnState<T, S>>,
   mut scratch: BucketScratch<Row>,
-  deferred_rows: DeferredRows<Row>,
+  mut deferred_rows: DeferredRows<Row>,
 ) {
   let mut first_panic = None;
   crate::catch_first_panic(&mut first_panic, || drop(state));
   scratch.drop_isolated(&mut first_panic);
-  crate::catch_first_panic(&mut first_panic, || drop(deferred_rows));
+  deferred_rows.drop_isolated(&mut first_panic);
   if let Some(payload) = first_panic {
     crate::finish_drop_panic(payload);
   }

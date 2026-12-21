@@ -641,6 +641,7 @@ impl<Row, IdxTxn> TxnStaging<Row, IdxTxn> {
     &mut self,
     first_panic: &mut Option<crate::PanicPayload>,
     explicit: bool,
+    drop_candidate: fn(IdxTxn),
   ) {
     if let Some(row) = self.pending_row.take() {
       crate::catch_first_panic(first_panic, || drop(row));
@@ -649,10 +650,10 @@ impl<Row, IdxTxn> TxnStaging<Row, IdxTxn> {
       crate::catch_first_panic(first_panic, || drop(row));
     }
     if let Some(candidate) = self.pending_candidate.take() {
-      crate::catch_first_panic_scoped_mode(first_panic, explicit, || drop(candidate));
+      crate::catch_first_panic_scoped_mode(first_panic, explicit, || drop_candidate(candidate));
     }
     while let Some(candidate) = self.deferred_candidates.pop() {
-      crate::catch_first_panic_scoped_mode(first_panic, explicit, || drop(candidate));
+      crate::catch_first_panic_scoped_mode(first_panic, explicit, || drop_candidate(candidate));
     }
   }
 }
@@ -771,7 +772,9 @@ fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
         cleanup,
       }) => {
         crate::catch_first_panic(&mut first_panic, || drop(primary));
-        crate::catch_first_panic_scoped(&mut first_panic, || drop(indexes));
+        if core::mem::needs_drop::<Idx::Txn>() {
+          crate::catch_first_panic_scoped(&mut first_panic, || Idx::__drop_txn_isolated(indexes));
+        }
         crate::catch_first_panic_scoped(&mut first_panic, || drop(cleanup));
       }
       TxnInner::Committed {
@@ -786,12 +789,16 @@ fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
         #[cfg(feature = "watch")]
         crate::catch_first_panic(&mut first_panic, || drop(_dropped_primary));
         crate::catch_first_panic(&mut first_panic, || drop(_committed_primary));
-        crate::catch_first_panic_scoped(&mut first_panic, || drop(_indexes));
+        if let Some(indexes) = _indexes
+          && core::mem::needs_drop::<Idx::Txn>()
+        {
+          crate::catch_first_panic_scoped(&mut first_panic, || Idx::__drop_txn_isolated(indexes));
+        }
         crate::catch_first_panic_scoped(&mut first_panic, || drop(_cleanup));
       }
     }
   }
-  staging.drop_isolated(&mut first_panic, false);
+  staging.drop_isolated(&mut first_panic, false, Idx::__drop_txn_isolated);
   if let Some(payload) = first_panic {
     crate::finish_drop_panic(payload);
   }
@@ -1463,7 +1470,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         #[cfg(feature = "std")]
         if !self.staging.is_empty() {
           let mut first_panic = None;
-          self.staging.drop_isolated(&mut first_panic, true);
+          self
+            .staging
+            .drop_isolated(&mut first_panic, true, Idx::__drop_txn_isolated);
           if let Some(payload) = first_panic {
             let mut resume = Some(payload);
             crate::catch_first_panic_scoped(&mut resume, || drop(table));
@@ -1508,9 +1517,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           let mut first_panic = None;
           #[cfg(feature = "watch")]
           crate::catch_first_panic(&mut first_panic, || drop(dropped_primary));
-          crate::catch_first_panic_scoped_explicit(&mut first_panic, || drop(indexes));
+          if core::mem::needs_drop::<Idx::Txn>() {
+            crate::catch_first_panic_scoped_explicit(&mut first_panic, || {
+              Idx::__drop_txn_isolated(indexes)
+            });
+          }
           crate::catch_first_panic_scoped_explicit(&mut first_panic, || drop(cleanup));
-          self.staging.drop_isolated(&mut first_panic, true);
+          self
+            .staging
+            .drop_isolated(&mut first_panic, true, Idx::__drop_txn_isolated);
           self.invalidated = false;
           if let Some(payload) = first_panic {
             let mut resume = Some(payload);

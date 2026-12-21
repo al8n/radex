@@ -31,6 +31,12 @@ pub trait Schema {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   fn notify_changes_since(&self, old: &Self);
+
+  #[doc(hidden)]
+  #[inline]
+  fn __drop_txn_isolated(txn: Self::Txn) {
+    drop(txn);
+  }
 }
 
 /// Bridge trait implemented by [`Table`](crate::Table) (and any custom sub-schema) so
@@ -50,4 +56,10 @@ pub trait SchemaTable {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   fn notify_table_changes_since(&self, old: &Self);
+
+  #[doc(hidden)]
+  #[inline]
+  fn __drop_txn_isolated(txn: Self::Txn) {
+    drop(txn);
+  }
 }

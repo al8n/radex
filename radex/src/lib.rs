@@ -90,6 +90,12 @@ pub mod __private {
     pub const fn new() -> Self {
       Self { _private: () }
     }
+
+    #[inline]
+    pub fn disarm(self) {
+      #[cfg(feature = "std")]
+      core::mem::forget(self);
+    }
   }
 
   #[cfg(feature = "std")]
@@ -111,6 +117,12 @@ pub mod __private {
     #[inline]
     pub const fn new() -> Self {
       Self { _private: () }
+    }
+
+    #[inline]
+    pub fn disarm(self) {
+      #[cfg(feature = "std")]
+      core::mem::forget(self);
     }
   }
 
@@ -147,12 +159,29 @@ pub mod __private {
 
     #[inline]
     pub fn drop_val<T>(&mut self, val: T) {
+      if !core::mem::needs_drop::<T>() {
+        return;
+      }
       #[cfg(feature = "std")]
       crate::catch_first_panic_scoped(&mut self.first_panic, || drop(val));
       #[cfg(not(feature = "std"))]
       {
         let _ = self;
         drop(val);
+      }
+    }
+
+    #[inline]
+    pub fn drop_val_with<T>(&mut self, val: T, drop_fn: fn(T)) {
+      if !core::mem::needs_drop::<T>() {
+        return;
+      }
+      #[cfg(feature = "std")]
+      crate::catch_first_panic_scoped(&mut self.first_panic, || drop_fn(val));
+      #[cfg(not(feature = "std"))]
+      {
+        let _ = self;
+        drop_fn(val);
       }
     }
 

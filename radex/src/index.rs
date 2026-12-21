@@ -50,11 +50,18 @@ impl<Row> DeferredRows<Row> {
   #[cfg(feature = "std")]
   #[cold]
   #[inline(never)]
+  pub(crate) fn drop_isolated(&mut self, first_panic: &mut Option<crate::PanicPayload>) {
+    while let Some(row) = self._rows.pop() {
+      crate::catch_first_panic(first_panic, || drop(row));
+    }
+  }
+
+  #[cfg(feature = "std")]
+  #[cold]
+  #[inline(never)]
   fn drop_non_empty(&mut self) {
     let mut first_panic = None;
-    while let Some(row) = self._rows.pop() {
-      crate::catch_first_panic(&mut first_panic, || drop(row));
-    }
+    self.drop_isolated(&mut first_panic);
     if let Some(payload) = first_panic {
       crate::finish_drop_panic(payload);
     }
@@ -97,11 +104,11 @@ pub(crate) const fn index_txn_committed() -> ! {
 #[inline(never)]
 pub(crate) fn drop_index_txn_parts<T, S, Row>(
   state: Option<IndexTxnState<T, S>>,
-  deferred_rows: DeferredRows<Row>,
+  mut deferred_rows: DeferredRows<Row>,
 ) {
   let mut first_panic = None;
   crate::catch_first_panic(&mut first_panic, || drop(state));
-  crate::catch_first_panic(&mut first_panic, || drop(deferred_rows));
+  deferred_rows.drop_isolated(&mut first_panic);
   if let Some(payload) = first_panic {
     crate::finish_drop_panic(payload);
   }
@@ -113,12 +120,12 @@ pub(crate) fn drop_index_txn_parts<T, S, Row>(
 fn drop_bucket_index_txn_parts<T, S, Row>(
   state: Option<IndexTxnState<T, S>>,
   mut scratch: BucketScratch<Row>,
-  deferred_rows: DeferredRows<Row>,
+  mut deferred_rows: DeferredRows<Row>,
 ) {
   let mut first_panic = None;
   crate::catch_first_panic(&mut first_panic, || drop(state));
   scratch.drop_isolated(&mut first_panic);
-  crate::catch_first_panic(&mut first_panic, || drop(deferred_rows));
+  deferred_rows.drop_isolated(&mut first_panic);
   if let Some(payload) = first_panic {
     crate::finish_drop_panic(payload);
   }
@@ -477,6 +484,12 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   fn notify_changes_since(&self, old: &Self);
+
+  #[doc(hidden)]
+  #[inline]
+  fn __drop_txn_isolated(txn: Self::Txn) {
+    drop(txn);
+  }
 }
 
 impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
@@ -559,7 +572,7 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
 }
 
 macro_rules! impl_table_index_tuple {
-  ($(($idx:tt, $T:ident)),+ $(,)?) => {
+  ($(($idx:tt, $v:ident, $T:ident)),+ $(,)?) => {
     impl<Row, Pk: PrimaryKey<Row>, $($T: TableIndex<Row, Pk>),+> TableIndex<Row, Pk> for ($($T,)+) {
       type Txn = ($($T::Txn,)+);
       const SUPPORTS_CLEAN_VALIDATION: bool = true $(&& $T::SUPPORTS_CLEAN_VALIDATION)+;
@@ -650,34 +663,56 @@ macro_rules! impl_table_index_tuple {
       fn notify_changes_since(&self, old: &Self) {
         $(self.$idx.notify_changes_since(&old.$idx);)+
       }
+
+      #[doc(hidden)]
+      #[inline]
+      fn __drop_txn_isolated(txn: Self::Txn) {
+        let ($($v,)+) = txn;
+        let mut isolator = crate::__private::DropIsolator::new();
+        $(isolator.drop_val_with($v, $T::__drop_txn_isolated);)+
+        isolator.finish();
+      }
     }
   };
 }
 
-impl_table_index_tuple!((0, I0));
-impl_table_index_tuple!((0, I0), (1, I1));
-impl_table_index_tuple!((0, I0), (1, I1), (2, I2));
-impl_table_index_tuple!((0, I0), (1, I1), (2, I2), (3, I3));
-impl_table_index_tuple!((0, I0), (1, I1), (2, I2), (3, I3), (4, I4));
-impl_table_index_tuple!((0, I0), (1, I1), (2, I2), (3, I3), (4, I4), (5, I5));
+impl_table_index_tuple!((0, i0, I0));
+impl_table_index_tuple!((0, i0, I0), (1, i1, I1));
+impl_table_index_tuple!((0, i0, I0), (1, i1, I1), (2, i2, I2));
+impl_table_index_tuple!((0, i0, I0), (1, i1, I1), (2, i2, I2), (3, i3, I3));
 impl_table_index_tuple!(
-  (0, I0),
-  (1, I1),
-  (2, I2),
-  (3, I3),
-  (4, I4),
-  (5, I5),
-  (6, I6)
+  (0, i0, I0),
+  (1, i1, I1),
+  (2, i2, I2),
+  (3, i3, I3),
+  (4, i4, I4)
 );
 impl_table_index_tuple!(
-  (0, I0),
-  (1, I1),
-  (2, I2),
-  (3, I3),
-  (4, I4),
-  (5, I5),
-  (6, I6),
-  (7, I7)
+  (0, i0, I0),
+  (1, i1, I1),
+  (2, i2, I2),
+  (3, i3, I3),
+  (4, i4, I4),
+  (5, i5, I5)
+);
+impl_table_index_tuple!(
+  (0, i0, I0),
+  (1, i1, I1),
+  (2, i2, I2),
+  (3, i3, I3),
+  (4, i4, I4),
+  (5, i5, I5),
+  (6, i6, I6)
+);
+impl_table_index_tuple!(
+  (0, i0, I0),
+  (1, i1, I1),
+  (2, i2, I2),
+  (3, i3, I3),
+  (4, i4, I4),
+  (5, i5, I5),
+  (6, i6, I6),
+  (7, i7, I7)
 );
 
 /// A unique secondary index mapping `E::Key -> Row` directly over `iradix::sync::Radix`
