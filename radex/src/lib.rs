@@ -153,8 +153,8 @@ impl<F> Drop for DeferredList<F> {
 #[cfg(not(feature = "std"))]
 impl<F> Drop for DeferredList<F> {
   fn drop(&mut self) {
-    while let Some(f) = self.0.pop() {
-      drop(f);
+    if !self.0.is_empty() {
+      DeferredLifoGuard::new(core::mem::take(&mut self.0), core::mem::drop).run();
     }
   }
 }

@@ -1384,3 +1384,108 @@ fn sync_txn_preserves_ref_unwind_safe() {
   assert_eq!(v, 0);
   tx.abort();
 }
+
+#[test]
+fn unsync_deferred_drop_preserves_lifo_order_after_capture_panic() {
+  use core::cell::RefMut;
+
+  struct BorrowOnDrop<'a> {
+    cell: &'a RefCell<u32>,
+    log: &'a RefCell<Vec<&'static str>>,
+  }
+  impl Drop for BorrowOnDrop<'_> {
+    fn drop(&mut self) {
+      let mut v = self.cell.borrow_mut();
+      *v += 1;
+      self.log.borrow_mut().push("outer-borrow");
+    }
+  }
+
+  struct HoldMut<'a> {
+    _guard: RefMut<'a, u32>,
+    log: &'a RefCell<Vec<&'static str>>,
+  }
+  impl Drop for HoldMut<'_> {
+    fn drop(&mut self) {
+      self.log.borrow_mut().push("release-mut");
+    }
+  }
+
+  struct PanicCapture;
+  impl Drop for PanicCapture {
+    fn drop(&mut self) {
+      std::panic::panic_any("capture-drop-boom");
+    }
+  }
+
+  // Test all three uncommitted/stale cleanup paths: abort, implicit drop, and stale commit.
+  for mode in ["abort", "drop", "stale"] {
+    let cell = RefCell::new(0u32);
+    let log = RefCell::new(Vec::new());
+    let ran = RefCell::new(false);
+    let db = unsync::Radex::<MultiTableSchema>::default();
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let ran_ref = &ran;
+      let mut tx = db.write();
+      let outer = BorrowOnDrop {
+        cell: &cell,
+        log: &log,
+      };
+      let holder = HoldMut {
+        _guard: cell.borrow_mut(),
+        log: &log,
+      };
+      let panicker = PanicCapture;
+      tx.defer(move || {
+        let _keep = &outer;
+        *ran_ref.borrow_mut() = true;
+      });
+      tx.defer(move || {
+        let _keep = &holder;
+        *ran_ref.borrow_mut() = true;
+      });
+      tx.defer(move || {
+        let _keep = &panicker;
+        *ran_ref.borrow_mut() = true;
+      });
+      match mode {
+        "abort" => tx.abort(),
+        "drop" => drop(tx),
+        "stale" => {
+          db.write().commit();
+          tx.commit();
+        }
+        _ => unreachable!(),
+      }
+    }));
+
+    assert!(!*ran.borrow(), "callback ran in mode {mode}");
+    assert_eq!(*cell.borrow(), 1, "outer borrow did not run in mode {mode}");
+    assert_eq!(
+      &*log.borrow(),
+      &["release-mut", "outer-borrow"],
+      "wrong LIFO order in mode {mode}"
+    );
+    let payload = res.expect_err("expected panic");
+    if mode == "stale" {
+      // On std, stale_commit panics first and capture panic is suppressed during abort_pre_publish;
+      // on alloc-only, DeferredList drops before stale_commit(), propagating "capture-drop-boom".
+      let msg = payload.downcast_ref::<&str>().copied();
+      assert!(
+        msg == Some("capture-drop-boom")
+          || msg
+            == Some(
+              "cannot commit stale unsync transaction: database was modified since transaction began"
+            ),
+        "unexpected stale panic payload: {msg:?}"
+      );
+    } else {
+      assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"capture-drop-boom"),
+        "wrong panic payload in mode {mode}"
+      );
+    }
+  }
+}
