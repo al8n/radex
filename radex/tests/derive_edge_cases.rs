@@ -3842,6 +3842,11 @@ fn run_nested_derived_teardown_mode(mode: &str) {
         id: u64,
         _inner: Table<BombRow, BombPk>,
       }
+      impl core::fmt::Debug for OuterRow {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+          f.debug_struct("OuterRow").field("id", &self.id).finish()
+        }
+      }
       impl CheapClone for OuterRow {}
 
       struct OuterPk;
@@ -4062,6 +4067,11 @@ fn run_nested_derived_teardown_mode(mode: &str) {
       struct OuterRow {
         id: u64,
         _inner: unsync::Table<BombRow, BombPk>,
+      }
+      impl core::fmt::Debug for OuterRow {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+          f.debug_struct("OuterRow").field("id", &self.id).finish()
+        }
       }
       impl CheapClone for OuterRow {}
 
