@@ -18,3 +18,13 @@ quote = "1"
 radex-derive = { version = "0.1", path = "radex-derive" }
 syn = { version = "2", features = ["full"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
+
+[profile.bench]
+opt-level = 3
+debug = false
+codegen-units = 1
+lto = "thin"
+incremental = false
+debug-assertions = false
+overflow-checks = false
+rpath = false
