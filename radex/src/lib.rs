@@ -642,12 +642,35 @@ impl<C> KeyBufGuard<C> {
 
   #[inline]
   pub(crate) fn clear(&mut self) {
-    self.buf.as_mut().expect("active key buffer").clear();
+    self.truncate(0);
   }
 
   #[inline]
   pub(crate) fn truncate(&mut self, len: usize) {
-    self.buf.as_mut().expect("active key buffer").truncate(len);
+    let buf = self.buf.as_mut().expect("active key buffer");
+    if !core::mem::needs_drop::<C>() {
+      buf.truncate(len);
+      return;
+    }
+    #[cfg(feature = "std")]
+    {
+      if len >= buf.len() {
+        return;
+      }
+      buf[len..].reverse();
+      let mut first_panic = None;
+      while buf.len() > len {
+        let elem = buf.pop().expect("len > target");
+        catch_first_panic(&mut first_panic, || drop(elem));
+      }
+      if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
+      }
+    }
+    #[cfg(not(feature = "std"))]
+    {
+      buf.truncate(len);
+    }
   }
 
   #[inline]
@@ -668,10 +691,34 @@ impl<C> KeyBufGuard<C> {
   }
 
   /// Drops the buffer explicitly on the normal path (strictly before clearing `invalidated` or
-  /// returning rows), letting any destructor panic propagate directly.
+  /// returning rows), letting any destructor panic propagate directly without aborting on
+  /// multiple panicking components.
   #[inline]
   pub(crate) fn drop_now(mut self) {
-    drop(self.buf.take());
+    if !core::mem::needs_drop::<C>() {
+      let _ = self.buf.take();
+      return;
+    }
+    #[cfg(feature = "std")]
+    {
+      if let Some(mut buf) = self.buf.take() {
+        if buf.is_empty() {
+          return;
+        }
+        buf.reverse();
+        let mut first_panic = None;
+        while let Some(elem) = buf.pop() {
+          catch_first_panic(&mut first_panic, || drop(elem));
+        }
+        if let Some(payload) = first_panic {
+          std::panic::resume_unwind(payload);
+        }
+      }
+    }
+    #[cfg(not(feature = "std"))]
+    {
+      let _ = self.buf.take();
+    }
   }
 }
 
@@ -691,15 +738,27 @@ impl<C> Drop for KeyBufGuard<C> {
     if !core::mem::needs_drop::<C>() {
       return;
     }
-    if let Some(buf) = self.buf.take() {
+    if let Some(mut buf) = self.buf.take() {
+      if buf.is_empty() {
+        return;
+      }
+      buf.reverse();
       if std::thread::panicking() {
-        let mut suppressed = None;
-        catch_first_panic(&mut suppressed, || drop(buf));
-        if let Some(payload) = suppressed {
-          drop_panic_payload(payload);
+        while let Some(elem) = buf.pop() {
+          let mut suppressed = None;
+          catch_first_panic(&mut suppressed, || drop(elem));
+          if let Some(payload) = suppressed {
+            drop_panic_payload(payload);
+          }
         }
       } else {
-        drop(buf);
+        let mut first_panic = None;
+        while let Some(elem) = buf.pop() {
+          catch_first_panic(&mut first_panic, || drop(elem));
+        }
+        if let Some(payload) = first_panic {
+          finish_drop_panic(payload);
+        }
       }
     }
   }

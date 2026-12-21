@@ -7235,15 +7235,20 @@ fn non_singleton_bucket_mutation_with_panicking_key_drop_defers_bucket_teardown(
 fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
   use core::{
     cmp::Ordering as CmpOrd,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
   };
   use radex::{TableIndex, UniqueIndex};
 
+  // `panic_drop_mode`:
+  //   0 = disabled
+  //   1 = panic only on `clone_depth == 1 && val == 4` (targets `radex`'s `pk_owned` buffer
+  //       without triggering inside `iradix::Node::insert`'s deeper internal label/first clones)
+  //   2 = panic on any owned copy (`clone_depth >= 1`)
   struct GuardComp {
     val: u8,
-    is_owned_copy: bool,
+    clone_depth: u8,
     panic_on_clone: Arc<AtomicBool>,
-    panic_on_drop: Arc<AtomicBool>,
+    panic_drop_mode: Arc<AtomicU8>,
     drop_count: Arc<AtomicUsize>,
   }
 
@@ -7254,9 +7259,9 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
       }
       Self {
         val: self.val,
-        is_owned_copy: true,
+        clone_depth: self.clone_depth.saturating_add(1),
         panic_on_clone: Arc::clone(&self.panic_on_clone),
-        panic_on_drop: Arc::clone(&self.panic_on_drop),
+        panic_drop_mode: Arc::clone(&self.panic_drop_mode),
         drop_count: Arc::clone(&self.drop_count),
       }
     }
@@ -7281,28 +7286,31 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
 
   impl Drop for GuardComp {
     fn drop(&mut self) {
-      if self.is_owned_copy {
+      if self.clone_depth >= 1 {
         self.drop_count.fetch_add(1, Ordering::SeqCst);
-        if self.panic_on_drop.load(Ordering::SeqCst) {
+        let mode = self.panic_drop_mode.load(Ordering::SeqCst);
+        if mode == 2 || (mode == 1 && self.clone_depth == 1 && self.val == 4) {
           panic!("materialized-key-drop-boom");
         }
       }
     }
   }
 
-  #[derive(Clone)]
-  struct GuardRow {
+  struct GuardRowInner {
     pk: Vec<GuardComp>,
     sec: [GuardComp; 1],
     tags: [[GuardComp; 1]; 1],
     panic_sec_extract: Arc<AtomicBool>,
     panic_multi_extract: Arc<AtomicBool>,
   }
+
+  #[derive(Clone)]
+  struct GuardRow(Arc<GuardRowInner>);
   impl CheapClone for GuardRow {}
   impl core::fmt::Debug for GuardRow {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
       f.debug_struct("GuardRow")
-        .field("pk_len", &self.pk.len())
+        .field("pk_len", &self.0.pk.len())
         .finish()
     }
   }
@@ -7312,7 +7320,7 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
     type Key = [GuardComp];
     type Ref<'a> = &'a [GuardComp];
     fn extract(row: &GuardRow) -> Self::Ref<'_> {
-      row.pk.as_slice()
+      row.0.pk.as_slice()
     }
   }
 
@@ -7322,10 +7330,10 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
     type Key = [GuardComp];
     type Ref<'a> = &'a [GuardComp];
     fn extract(row: &GuardRow) -> Option<Self::Ref<'_>> {
-      if row.panic_sec_extract.load(Ordering::SeqCst) {
+      if row.0.panic_sec_extract.load(Ordering::SeqCst) {
         panic!("validator-extractor-boom");
       }
-      Some(row.sec.as_slice())
+      Some(row.0.sec.as_slice())
     }
   }
 
@@ -7339,10 +7347,11 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
       fn(&'a [GuardComp; 1]) -> &'a [GuardComp],
     >;
     fn extract(row: &GuardRow) -> Self::Iter<'_> {
-      if row.panic_multi_extract.load(Ordering::SeqCst) {
+      if row.0.panic_multi_extract.load(Ordering::SeqCst) {
         panic!("multi-extractor-boom");
       }
       row
+        .0
         .tags
         .iter()
         .map((|a: &[GuardComp; 1]| a.as_slice()) as fn(&[GuardComp; 1]) -> &[GuardComp])
@@ -7358,22 +7367,37 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
 
   let mk_comp = |val: u8,
                  clone_arm: &Arc<AtomicBool>,
-                 drop_arm: &Arc<AtomicBool>,
+                 drop_mode: &Arc<AtomicU8>,
                  drops: &Arc<AtomicUsize>| GuardComp {
     val,
-    is_owned_copy: false,
+    clone_depth: 0,
     panic_on_clone: Arc::clone(clone_arm),
-    panic_on_drop: Arc::clone(drop_arm),
+    panic_drop_mode: Arc::clone(drop_mode),
     drop_count: Arc::clone(drops),
   };
 
-  // 1. Clean and dirty TableTxn::insert where validator panics while pk_owned has a panicking
-  //    Drop component, plus mid-materialization panic and remove_where predicate panic.
+  let mk_row = |pk: Vec<GuardComp>,
+                sec: GuardComp,
+                tag: GuardComp,
+                sec_arm: &Arc<AtomicBool>,
+                multi_arm: &Arc<AtomicBool>| {
+    GuardRow(Arc::new(GuardRowInner {
+      pk,
+      sec: [sec],
+      tags: [[tag]],
+      panic_sec_extract: Arc::clone(sec_arm),
+      panic_multi_extract: Arc::clone(multi_arm),
+    }))
+  };
+
+  // 1. Clean and dirty TableTxn::insert where validator panics while pk_owned has multiple
+  //    panicking Drop components, plus mid-materialization panic, normal-path pk_owned.drop_now()
+  //    propagation, and remove_where predicate panic across multi-row RemovalPlanner buffers.
   macro_rules! verify_table_key_guard {
     ($table_ty:ty) => {{
       for pre_dirty in [false, true] {
         let clone_arm = Arc::new(AtomicBool::new(false));
-        let drop_arm = Arc::new(AtomicBool::new(false));
+        let drop_mode = Arc::new(AtomicU8::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
         let sec_arm = Arc::new(AtomicBool::new(false));
         let multi_arm = Arc::new(AtomicBool::new(false));
@@ -7381,24 +7405,27 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
         let tbl = <$table_ty>::new();
         let mut tx = tbl.txn();
         if pre_dirty {
-          let seed = GuardRow {
-            pk: alloc::vec![mk_comp(9, &clone_arm, &drop_arm, &drops)],
-            sec: [mk_comp(9, &clone_arm, &drop_arm, &drops)],
-            tags: [[mk_comp(9, &clone_arm, &drop_arm, &drops)]],
-            panic_sec_extract: Arc::clone(&sec_arm),
-            panic_multi_extract: Arc::clone(&multi_arm),
-          };
+          let seed = mk_row(
+            alloc::vec![mk_comp(9, &clone_arm, &drop_mode, &drops)],
+            mk_comp(90, &clone_arm, &drop_mode, &drops),
+            mk_comp(90, &clone_arm, &drop_mode, &drops),
+            &sec_arm,
+            &multi_arm,
+          );
           tx.insert(seed).unwrap();
         }
-        let incoming = GuardRow {
-          pk: alloc::vec![mk_comp(1, &clone_arm, &drop_arm, &drops)],
-          sec: [mk_comp(1, &clone_arm, &drop_arm, &drops)],
-          tags: [[mk_comp(1, &clone_arm, &drop_arm, &drops)]],
-          panic_sec_extract: Arc::clone(&sec_arm),
-          panic_multi_extract: Arc::clone(&multi_arm),
-        };
+        let incoming = mk_row(
+          alloc::vec![
+            mk_comp(1, &clone_arm, &drop_mode, &drops),
+            mk_comp(3, &clone_arm, &drop_mode, &drops),
+          ],
+          mk_comp(10, &clone_arm, &drop_mode, &drops),
+          mk_comp(10, &clone_arm, &drop_mode, &drops),
+          &sec_arm,
+          &multi_arm,
+        );
         drops.store(0, Ordering::SeqCst);
-        drop_arm.store(true, Ordering::SeqCst);
+        drop_mode.store(2, Ordering::SeqCst);
         sec_arm.store(true, Ordering::SeqCst);
         assert_msg(
           std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -7406,81 +7433,94 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
           })),
           "validator-extractor-boom",
         );
-        assert!(drops.load(Ordering::SeqCst) >= 1);
-        drop_arm.store(false, Ordering::SeqCst);
+        assert!(drops.load(Ordering::SeqCst) >= 2);
+        drop_mode.store(0, Ordering::SeqCst);
         sec_arm.store(false, Ordering::SeqCst);
 
-        // Mid-materialization panic on 2nd PK component while 1st component panics on drop.
-        let two_comp = GuardRow {
-          pk: alloc::vec![
-            mk_comp(1, &clone_arm, &drop_arm, &drops),
-            mk_comp(2, &clone_arm, &drop_arm, &drops),
+        // Mid-materialization panic on 3rd PK component while 1st & 2nd both panic on drop.
+        let three_comp = mk_row(
+          alloc::vec![
+            mk_comp(1, &clone_arm, &drop_mode, &drops),
+            mk_comp(3, &clone_arm, &drop_mode, &drops),
+            mk_comp(2, &clone_arm, &drop_mode, &drops),
           ],
-          sec: [mk_comp(3, &clone_arm, &drop_arm, &drops)],
-          tags: [[mk_comp(3, &clone_arm, &drop_arm, &drops)]],
-          panic_sec_extract: Arc::clone(&sec_arm),
-          panic_multi_extract: Arc::clone(&multi_arm),
-        };
+          mk_comp(30, &clone_arm, &drop_mode, &drops),
+          mk_comp(30, &clone_arm, &drop_mode, &drops),
+          &sec_arm,
+          &multi_arm,
+        );
         drops.store(0, Ordering::SeqCst);
         clone_arm.store(true, Ordering::SeqCst);
-        drop_arm.store(true, Ordering::SeqCst);
+        drop_mode.store(2, Ordering::SeqCst);
         assert_msg(
           std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = tx.insert(two_comp);
+            let _ = tx.insert(three_comp);
           })),
           "second-comp-clone-boom",
         );
-        assert!(drops.load(Ordering::SeqCst) >= 1);
+        assert!(drops.load(Ordering::SeqCst) >= 2);
         clone_arm.store(false, Ordering::SeqCst);
-        drop_arm.store(false, Ordering::SeqCst);
+        drop_mode.store(0, Ordering::SeqCst);
 
-        // Normal-path pk_owned drop panic still propagates when validation succeeds.
-        let ok_row = GuardRow {
-          pk: alloc::vec![mk_comp(4, &clone_arm, &drop_arm, &drops)],
-          sec: [mk_comp(4, &clone_arm, &drop_arm, &drops)],
-          tags: [[mk_comp(4, &clone_arm, &drop_arm, &drops)]],
-          panic_sec_extract: Arc::clone(&sec_arm),
-          panic_multi_extract: Arc::clone(&multi_arm),
-        };
-        drop_arm.store(true, Ordering::SeqCst);
+        // Normal-path pk_owned.drop_now() panic still propagates when validation and trie inserts
+        // succeed (even with two panicking PK components), leaving tx invalidated.
+        let ok_row = mk_row(
+          alloc::vec![
+            mk_comp(4, &clone_arm, &drop_mode, &drops),
+            mk_comp(4, &clone_arm, &drop_mode, &drops),
+          ],
+          mk_comp(40, &clone_arm, &drop_mode, &drops),
+          mk_comp(40, &clone_arm, &drop_mode, &drops),
+          &sec_arm,
+          &multi_arm,
+        );
+        drops.store(0, Ordering::SeqCst);
+        drop_mode.store(1, Ordering::SeqCst);
         assert_msg(
           std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = tx.insert(ok_row);
           })),
           "materialized-key-drop-boom",
         );
-        drop_arm.store(false, Ordering::SeqCst);
+        assert!(drops.load(Ordering::SeqCst) >= 2);
+        drop_mode.store(0, Ordering::SeqCst);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.len())).is_err());
         drop(tx);
       }
 
-      // remove_where predicate panic after earlier rows materialized PK components into planner.
+      // remove_where predicate panic after rows 1 & 2 materialized multi-component PKs into
+      // RemovalPlanner.data and RemovalPlanner.tip.
       {
         let clone_arm = Arc::new(AtomicBool::new(false));
-        let drop_arm = Arc::new(AtomicBool::new(false));
+        let drop_mode = Arc::new(AtomicU8::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
         let sec_arm = Arc::new(AtomicBool::new(false));
         let multi_arm = Arc::new(AtomicBool::new(false));
         let tbl = <$table_ty>::new();
         let mut tx = tbl.txn();
-        for v in [1u8, 2u8] {
-          let r = GuardRow {
-            pk: alloc::vec![mk_comp(v, &clone_arm, &drop_arm, &drops)],
-            sec: [mk_comp(v, &clone_arm, &drop_arm, &drops)],
-            tags: [[mk_comp(v, &clone_arm, &drop_arm, &drops)]],
-            panic_sec_extract: Arc::clone(&sec_arm),
-            panic_multi_extract: Arc::clone(&multi_arm),
-          };
+        for v in [1u8, 2u8, 3u8] {
+          let r = mk_row(
+            alloc::vec![
+              mk_comp(v, &clone_arm, &drop_mode, &drops),
+              mk_comp(v + 10, &clone_arm, &drop_mode, &drops),
+            ],
+            mk_comp(v + 40, &clone_arm, &drop_mode, &drops),
+            mk_comp(v + 40, &clone_arm, &drop_mode, &drops),
+            &sec_arm,
+            &multi_arm,
+          );
           tx.insert(r).unwrap();
         }
         let tbl = tx.commit();
         let mut tx = tbl.txn();
         let mut seen = 0usize;
-        drop_arm.store(true, Ordering::SeqCst);
         assert_msg(
           std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = tx.remove_where(|_| {
               seen += 1;
-              if seen == 2 {
+              if seen == 3 {
+                drops.store(0, Ordering::SeqCst);
+                drop_mode.store(2, Ordering::SeqCst);
                 panic!("predicate-boom");
               }
               true
@@ -7488,7 +7528,8 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
           })),
           "predicate-boom",
         );
-        drop_arm.store(false, Ordering::SeqCst);
+        assert_eq!(drops.load(Ordering::SeqCst), 7);
+        drop_mode.store(0, Ordering::SeqCst);
         drop(tx);
       }
     }};
@@ -7504,33 +7545,33 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
   macro_rules! verify_index_update_guard {
     ($uniq_ty:ty, $sec_ty:ty, $multi_ty:ty) => {{
       let clone_arm = Arc::new(AtomicBool::new(false));
-      let drop_arm = Arc::new(AtomicBool::new(false));
+      let drop_mode = Arc::new(AtomicU8::new(0));
       let drops = Arc::new(AtomicUsize::new(0));
       let old_sec_arm = Arc::new(AtomicBool::new(false));
       let new_sec_arm = Arc::new(AtomicBool::new(false));
       let old_multi_arm = Arc::new(AtomicBool::new(false));
       let new_multi_arm = Arc::new(AtomicBool::new(false));
 
-      let old_row = GuardRow {
-        pk: alloc::vec![mk_comp(1, &clone_arm, &drop_arm, &drops)],
-        sec: [mk_comp(10, &clone_arm, &drop_arm, &drops)],
-        tags: [[mk_comp(10, &clone_arm, &drop_arm, &drops)]],
-        panic_sec_extract: Arc::clone(&old_sec_arm),
-        panic_multi_extract: Arc::clone(&old_multi_arm),
-      };
-      let new_row = GuardRow {
-        pk: alloc::vec![mk_comp(1, &clone_arm, &drop_arm, &drops)],
-        sec: [mk_comp(11, &clone_arm, &drop_arm, &drops)],
-        tags: [[mk_comp(11, &clone_arm, &drop_arm, &drops)]],
-        panic_sec_extract: Arc::clone(&new_sec_arm),
-        panic_multi_extract: Arc::clone(&new_multi_arm),
-      };
-      let pk = [mk_comp(1, &clone_arm, &drop_arm, &drops)];
+      let old_row = mk_row(
+        alloc::vec![mk_comp(1, &clone_arm, &drop_mode, &drops)],
+        mk_comp(10, &clone_arm, &drop_mode, &drops),
+        mk_comp(10, &clone_arm, &drop_mode, &drops),
+        &old_sec_arm,
+        &old_multi_arm,
+      );
+      let new_row = mk_row(
+        alloc::vec![mk_comp(1, &clone_arm, &drop_mode, &drops)],
+        mk_comp(11, &clone_arm, &drop_mode, &drops),
+        mk_comp(11, &clone_arm, &drop_mode, &drops),
+        &new_sec_arm,
+        &new_multi_arm,
+      );
+      let pk = [mk_comp(1, &clone_arm, &drop_mode, &drops)];
 
       // UniqueIndex validate_update_clean, validate_update, and apply_update.
       let uidx = <$uniq_ty>::new();
       let mut utx = <$uniq_ty as TableIndex<GuardRow, GuardPk>>::begin(&uidx);
-      drop_arm.store(true, Ordering::SeqCst);
+      drop_mode.store(2, Ordering::SeqCst);
       new_sec_arm.store(true, Ordering::SeqCst);
       assert_msg(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -7583,7 +7624,7 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
         "multi-extractor-boom",
       );
       old_multi_arm.store(false, Ordering::SeqCst);
-      drop_arm.store(false, Ordering::SeqCst);
+      drop_mode.store(0, Ordering::SeqCst);
       drop(utx);
       drop(stx);
       drop(mtx);
