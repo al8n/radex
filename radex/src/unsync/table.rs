@@ -218,6 +218,12 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx> {
   }
 }
 
+type DirtyParts<'a, Row, Pk, Idx> = (
+  &'a mut Radix<<<Pk as PrimaryKey<Row>>::Key as RadixKey>::Owned, Row>,
+  &'a mut <Idx as TableIndex<Row, Pk>>::Txn,
+  &'a mut Vec<<<Pk as PrimaryKey<Row>>::Key as RadixKey>::Owned>,
+);
+
 enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
   Clean(Table<Row, Pk, Idx>),
   Dirty {
@@ -340,13 +346,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
   }
 
-  fn ensure_dirty_mut(
-    &mut self,
-  ) -> (
-    &mut Radix<<Pk::Key as RadixKey>::Owned, Row>,
-    &mut Idx::Txn,
-    &mut Vec<<Pk::Key as RadixKey>::Owned>,
-  ) {
+  fn ensure_dirty_mut(&mut self) -> DirtyParts<'_, Row, Pk, Idx> {
     if self.invalidated {
       txn_invalidated();
     }
@@ -374,11 +374,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     &mut self,
     pk_buf: Vec<<Pk::Key as RadixKey>::Owned>,
     pending_indexes: Option<Idx::Txn>,
-  ) -> (
-    &mut Radix<<Pk::Key as RadixKey>::Owned, Row>,
-    &mut Idx::Txn,
-    &mut Vec<<Pk::Key as RadixKey>::Owned>,
-  ) {
+  ) -> DirtyParts<'_, Row, Pk, Idx> {
     if self.invalidated {
       txn_invalidated();
     }
