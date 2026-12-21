@@ -15,6 +15,8 @@ use crate::{
   key::cmp_owned_to_key,
 };
 
+type UnsyncIndexState<C, V> = Option<IndexTxnState<Radix<C, V>, Radix<C, V>>>;
+
 /// Single-threaded (`Rc`-backed) unique secondary index mapping `E::Key -> Row` directly over
 /// `iradix::unsync::Radix` with zero key encoding and zero atomic refcount overhead.
 pub struct UniqueIndex<Row, E: KeyExtractor<Row>> {
@@ -155,9 +157,7 @@ impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
 
 /// Active write transaction handle for an [`unsync::UniqueIndex`](UniqueIndex).
 pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
-  state: Option<
-    IndexTxnState<Radix<<E::Key as RadixKey>::Owned, Row>, Radix<<E::Key as RadixKey>::Owned, Row>>,
-  >,
+  state: UnsyncIndexState<<E::Key as RadixKey>::Owned, Row>,
   deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
@@ -582,12 +582,7 @@ impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
 
 /// Active write transaction handle for an [`unsync::SecondaryIndex`](SecondaryIndex).
 pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
-  state: Option<
-    IndexTxnState<
-      Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-      Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-    >,
-  >,
+  state: UnsyncIndexState<<E::Key as RadixKey>::Owned, Bucket<Row>>,
   deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
@@ -928,12 +923,7 @@ impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
 
 /// Active write transaction handle for an [`unsync::MultiIndex`](MultiIndex).
 pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
-  state: Option<
-    IndexTxnState<
-      Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-      Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-    >,
-  >,
+  state: UnsyncIndexState<<E::Key as RadixKey>::Owned, Bucket<Row>>,
   deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }

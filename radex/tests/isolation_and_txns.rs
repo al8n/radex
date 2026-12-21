@@ -2763,6 +2763,16 @@ fn inline_cheap_clone_rows_never_drop_under_writer_lock_across_all_indexes() {
       total_drops: Arc<AtomicUsize>,
     }
 
+    impl core::fmt::Debug for InlineRow {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InlineRow")
+          .field("id", &self.id)
+          .field("code", &self.code)
+          .field("group", &self.group)
+          .finish()
+      }
+    }
+
     impl Clone for InlineRow {
       fn clone(&self) -> Self {
         Self {

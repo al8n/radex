@@ -79,6 +79,8 @@ pub(crate) enum IndexTxnState<T, S> {
 
 pub(crate) type ActiveIndexParts<'a, T, Row> = (&'a mut T, &'a mut DeferredRows<Row>);
 
+type SyncIndexState<C, V> = Option<IndexTxnState<RadixTxn<C, V>, Radix<C, V>>>;
+
 #[cold]
 #[inline(never)]
 pub(crate) const fn index_txn_committed() -> ! {
@@ -835,12 +837,7 @@ impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
 
 /// Active write transaction handle for a [`UniqueIndex`].
 pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
-  state: Option<
-    IndexTxnState<
-      RadixTxn<<E::Key as RadixKey>::Owned, Row>,
-      Radix<<E::Key as RadixKey>::Owned, Row>,
-    >,
-  >,
+  state: SyncIndexState<<E::Key as RadixKey>::Owned, Row>,
   deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
@@ -1348,12 +1345,7 @@ impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
 
 /// Active write transaction handle for a [`SecondaryIndex`].
 pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
-  state: Option<
-    IndexTxnState<
-      RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-      Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-    >,
-  >,
+  state: SyncIndexState<<E::Key as RadixKey>::Owned, Bucket<Row>>,
   deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
@@ -1774,12 +1766,7 @@ impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
 
 /// Active write transaction handle for a [`MultiIndex`].
 pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
-  state: Option<
-    IndexTxnState<
-      RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-      Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-    >,
-  >,
+  state: SyncIndexState<<E::Key as RadixKey>::Owned, Bucket<Row>>,
   deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
