@@ -12,7 +12,8 @@ use iradix::{
 #[cfg(feature = "watch")]
 use crate::Watched;
 use crate::{
-  Bucket, BucketedIter, Error, ExactBucketIter, QueryKey, RowIter, key::cmp_owned_to_key,
+  Bucket, BucketedIter, Error, ExactBucketIter, QueryKey, RowIter, bucket::BucketScratch,
+  key::cmp_owned_to_key,
 };
 
 /// Displaced secondary-index rows kept alive until transaction teardown after writer unlock.
@@ -35,7 +36,9 @@ impl<Row> DeferredRows<Row> {
 
   #[inline]
   pub(crate) fn push(&mut self, row: Row) {
-    self._rows.push(row);
+    if core::mem::needs_drop::<Row>() {
+      self._rows.push(row);
+    }
   }
 
   #[cfg(feature = "std")]
@@ -81,6 +84,12 @@ pub(crate) type ActiveIndexParts<'a, T, Row> = (&'a mut T, &'a mut DeferredRows<
 
 type SyncIndexState<C, V> = Option<IndexTxnState<RadixTxn<C, V>, Radix<C, V>>>;
 
+type SyncBucketIndexParts<'a, C, Row> = (
+  &'a mut RadixTxn<C, Bucket<Row>>,
+  &'a mut DeferredRows<Row>,
+  &'a mut BucketScratch<Row>,
+);
+
 #[cold]
 #[inline(never)]
 pub(crate) const fn index_txn_committed() -> ! {
@@ -96,6 +105,27 @@ pub(crate) fn drop_index_txn_parts<T, S, Row>(
 ) {
   let mut first_panic = None;
   crate::catch_first_panic(&mut first_panic, || drop(state));
+  crate::catch_first_panic(&mut first_panic, || drop(deferred_rows));
+  if let Some(payload) = first_panic {
+    if std::thread::panicking() {
+      crate::drop_panic_payload(payload);
+    } else {
+      std::panic::resume_unwind(payload);
+    }
+  }
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn drop_bucket_index_txn_parts<T, S, Row>(
+  state: Option<IndexTxnState<T, S>>,
+  mut scratch: BucketScratch<Row>,
+  deferred_rows: DeferredRows<Row>,
+) {
+  let mut first_panic = None;
+  crate::catch_first_panic(&mut first_panic, || drop(state));
+  scratch.drop_isolated(&mut first_panic);
   crate::catch_first_panic(&mut first_panic, || drop(deferred_rows));
   if let Some(payload) = first_panic {
     if std::thread::panicking() {
@@ -1043,14 +1073,16 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
 }
 
 /// Inserts or replaces `row` inside the bucket at `key` in a staged bucket radix transaction,
-/// deferring any displaced row clone into `deferred_rows`.
+/// keeping detached buckets and partial COW clones in `scratch` and deferring any displaced row
+/// clone into `deferred_rows`.
 #[inline]
 fn bucket_txn_insert<Row, Pk, K>(
   trie: &mut RadixTxn<K::Owned, Bucket<Row>>,
   deferred_rows: &mut DeferredRows<Row>,
+  scratch: &mut BucketScratch<Row>,
   key: &K,
   pk: &[<Pk::Key as RadixKey>::Owned],
-  row: Row,
+  row: &Row,
 ) where
   Pk: PrimaryKey<Row>,
   K: RadixKey + ?Sized,
@@ -1058,23 +1090,27 @@ fn bucket_txn_insert<Row, Pk, K>(
 {
   let next = match trie.remove(key) {
     Some(bucket) => {
-      let (next, displaced) = bucket.insert_key_returning::<Pk, _>(pk, row);
-      if let Some(old) = displaced {
+      scratch.set_bucket(bucket);
+      if let Some(old) = scratch.insert_in_place::<Pk, _>(pk, row) {
         deferred_rows.push(old);
       }
-      next
+      scratch
+        .take_bucket()
+        .expect("insert_in_place leaves bucket staged")
     }
-    None => Bucket::single(row),
+    None => Bucket::single(row.cheap_clone()),
   };
   let _ = trie.insert(key, next);
 }
 
-/// Removes `pk` from the bucket at `key` in a staged bucket radix transaction, pruning empty
-/// buckets and deferring any removed row clone into `deferred_rows`.
+/// Removes `pk` from the bucket at `key` in a staged bucket radix transaction, keeping detached
+/// buckets and partial COW clones in `scratch`, pruning empty buckets, and deferring any removed
+/// row clone into `deferred_rows`.
 #[inline]
 fn bucket_txn_remove<Row, Pk, K>(
   trie: &mut RadixTxn<K::Owned, Bucket<Row>>,
   deferred_rows: &mut DeferredRows<Row>,
+  scratch: &mut BucketScratch<Row>,
   key: &K,
   pk: &[<Pk::Key as RadixKey>::Owned],
 ) where
@@ -1083,11 +1119,11 @@ fn bucket_txn_remove<Row, Pk, K>(
   Row: CheapClone,
 {
   if let Some(bucket) = trie.remove(key) {
-    let (remaining, removed) = bucket.remove_key_returning::<Pk, _>(pk);
-    if let Some(old) = removed {
+    scratch.set_bucket(bucket);
+    if let Some(old) = scratch.remove_in_place::<Pk, _>(pk) {
       deferred_rows.push(old);
     }
-    if let Some(remaining) = remaining {
+    if let Some(remaining) = scratch.take_bucket() {
       let _ = trie.insert(key, remaining);
     }
   }
@@ -1346,6 +1382,7 @@ impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
 /// Active write transaction handle for a [`SecondaryIndex`].
 pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
   state: SyncIndexState<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  scratch: BucketScratch<Row>,
   deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
@@ -1354,8 +1391,12 @@ pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
 impl<Row, E: KeyExtractor<Row>> Drop for SecondaryIndexTxn<Row, E> {
   #[inline]
   fn drop(&mut self) {
-    if self.state.is_some() || !self.deferred_rows.is_empty() {
-      drop_index_txn_parts(self.state.take(), core::mem::take(&mut self.deferred_rows));
+    if self.state.is_some() || !self.scratch.is_empty() || !self.deferred_rows.is_empty() {
+      drop_bucket_index_txn_parts(
+        self.state.take(),
+        core::mem::replace(&mut self.scratch, BucketScratch::new()),
+        core::mem::take(&mut self.deferred_rows),
+      );
     }
   }
 }
@@ -1371,11 +1412,9 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndexTxn<Row, E> {
   }
 
   #[inline]
-  fn active_parts_mut(
-    &mut self,
-  ) -> ActiveIndexParts<'_, RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>, Row> {
+  fn active_parts_mut(&mut self) -> SyncBucketIndexParts<'_, <E::Key as RadixKey>::Owned, Row> {
     match self.state.as_mut() {
-      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows),
+      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows, &mut self.scratch),
       Some(IndexTxnState::Committed { .. }) | None => index_txn_committed(),
     }
   }
@@ -1391,6 +1430,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   fn begin(&self) -> Self::Txn {
     SecondaryIndexTxn {
       state: Some(IndexTxnState::Active(self.trie.txn())),
+      scratch: BucketScratch::new(),
       deferred_rows: DeferredRows::new(),
       _marker: PhantomData,
     }
@@ -1452,9 +1492,9 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows) = txn.active_parts_mut();
+    let (trie, deferred_rows, scratch) = txn.active_parts_mut();
     if let Some(key) = extract_owned_key::<Row, E>(row) {
-      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, key.as_slice(), pk, row.cheap_clone());
+      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, key.as_slice(), pk, row);
     }
   }
 
@@ -1462,19 +1502,19 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows) = txn.active_parts_mut();
+    let (trie, deferred_rows, scratch) = txn.active_parts_mut();
     let old_key = extract_owned_key::<Row, E>(old);
     let new_key = extract_owned_key::<Row, E>(new);
     if let Some(ok) = old_key.as_deref() {
       let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
       if unchanged {
-        bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, ok, pk, new.cheap_clone());
+        bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, ok, pk, new);
         return;
       }
-      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, ok, pk);
+      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, scratch, ok, pk);
     }
     if let Some(nk) = new_key.as_deref() {
-      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, nk, pk, new.cheap_clone());
+      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, nk, pk, new);
     }
   }
 
@@ -1482,9 +1522,9 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows) = txn.active_parts_mut();
+    let (trie, deferred_rows, scratch) = txn.active_parts_mut();
     if let Some(ok) = extract_owned_key::<Row, E>(old) {
-      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, ok.as_slice(), pk);
+      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, scratch, ok.as_slice(), pk);
     }
   }
 
@@ -1767,6 +1807,7 @@ impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
 /// Active write transaction handle for a [`MultiIndex`].
 pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
   state: SyncIndexState<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  scratch: BucketScratch<Row>,
   deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
@@ -1775,8 +1816,12 @@ pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
 impl<Row, E: MultiKeyExtractor<Row>> Drop for MultiIndexTxn<Row, E> {
   #[inline]
   fn drop(&mut self) {
-    if self.state.is_some() || !self.deferred_rows.is_empty() {
-      drop_index_txn_parts(self.state.take(), core::mem::take(&mut self.deferred_rows));
+    if self.state.is_some() || !self.scratch.is_empty() || !self.deferred_rows.is_empty() {
+      drop_bucket_index_txn_parts(
+        self.state.take(),
+        core::mem::replace(&mut self.scratch, BucketScratch::new()),
+        core::mem::take(&mut self.deferred_rows),
+      );
     }
   }
 }
@@ -1792,11 +1837,9 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndexTxn<Row, E> {
   }
 
   #[inline]
-  fn active_parts_mut(
-    &mut self,
-  ) -> ActiveIndexParts<'_, RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>, Row> {
+  fn active_parts_mut(&mut self) -> SyncBucketIndexParts<'_, <E::Key as RadixKey>::Owned, Row> {
     match self.state.as_mut() {
-      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows),
+      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows, &mut self.scratch),
       Some(IndexTxnState::Committed { .. }) | None => index_txn_committed(),
     }
   }
@@ -1812,6 +1855,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   fn begin(&self) -> Self::Txn {
     MultiIndexTxn {
       state: Some(IndexTxnState::Active(self.trie.txn())),
+      scratch: BucketScratch::new(),
       deferred_rows: DeferredRows::new(),
       _marker: PhantomData,
     }
@@ -1873,10 +1917,10 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows) = txn.active_parts_mut();
+    let (trie, deferred_rows, scratch) = txn.active_parts_mut();
     let keys = collect_multi_keys::<Row, E>(row);
     for key in keys.iter() {
-      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, key, pk, row.cheap_clone());
+      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, key, pk, row);
     }
   }
 
@@ -1884,11 +1928,13 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows) = txn.active_parts_mut();
+    let (trie, deferred_rows, scratch) = txn.active_parts_mut();
     diff_multi_keys::<Row, E>(old, new, |op| match op {
-      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, ok, pk),
+      MultiKeyOp::Remove(ok) => {
+        bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, scratch, ok, pk)
+      }
       MultiKeyOp::Insert(nk) => {
-        bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, nk, pk, new.cheap_clone())
+        bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, nk, pk, new)
       }
     });
   }
@@ -1897,10 +1943,10 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows) = txn.active_parts_mut();
+    let (trie, deferred_rows, scratch) = txn.active_parts_mut();
     let keys = collect_multi_keys::<Row, E>(old);
     for ok in keys.iter() {
-      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, ok, pk);
+      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, scratch, ok, pk);
     }
   }
 
@@ -1926,5 +1972,26 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   #[inline]
   fn notify_changes_since(&self, old: &Self) {
     self.trie.notify_changes_since(&old.trie);
+  }
+}
+
+#[cfg(test)]
+mod deferred_rows_tests {
+  use std::string::String;
+
+  use super::DeferredRows;
+
+  #[test]
+  fn deferred_rows_skips_drop_free_types_and_retains_drop_types() {
+    let mut copy_rows = DeferredRows::<u64>::new();
+    for i in 0..128 {
+      copy_rows.push(i);
+    }
+    assert!(copy_rows._rows.is_empty());
+    assert_eq!(copy_rows._rows.capacity(), 0);
+
+    let mut drop_rows = DeferredRows::<String>::new();
+    drop_rows.push(String::from("kept"));
+    assert_eq!(drop_rows._rows.len(), 1);
   }
 }

@@ -983,32 +983,58 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       indexes,
       cleanup,
     } = self.ensure_dirty_mut();
-    #[cfg(feature = "watch")]
-    let placeholder = cleanup
-      .base_primary
-      .as_ref()
-      .expect("base primary snapshot present")
-      .txn();
-    #[cfg(not(feature = "watch"))]
-    let placeholder = Radix::new().txn();
-    let snap = core::mem::replace(primary, placeholder).commit();
-    *primary = snap.txn();
-    cleanup.deferred_roots.push(snap);
     let removed_count = if !Idx::NEEDS_PER_ROW_REMOVE {
+      if core::mem::needs_drop::<Row>() {
+        #[cfg(feature = "watch")]
+        let placeholder = cleanup
+          .base_primary
+          .as_ref()
+          .expect("base primary snapshot present")
+          .txn();
+        #[cfg(not(feature = "watch"))]
+        let placeholder = Radix::new().txn();
+        let snap = core::mem::replace(primary, placeholder).commit();
+        *primary = snap.txn();
+        cleanup.deferred_roots.push(snap);
+      }
       primary.delete_prefix(q)
     } else {
-      let start = cleanup.deferred_rows.len();
-      cleanup.deferred_rows.extend(primary.drain_prefix(q));
+      #[cfg(feature = "watch")]
+      let placeholder = cleanup
+        .base_primary
+        .as_ref()
+        .expect("base primary snapshot present")
+        .txn();
+      #[cfg(not(feature = "watch"))]
+      let placeholder = Radix::new().txn();
+      let snap = core::mem::replace(primary, placeholder).commit();
+      *primary = snap.txn();
       let mut pk_buf = Vec::new();
-      for old in &cleanup.deferred_rows[start..] {
-        pk_buf.clear();
-        {
-          let extracted = Pk::extract(old);
-          pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+      if core::mem::needs_drop::<Row>() {
+        cleanup.deferred_roots.push(snap);
+        let snap_ref = cleanup
+          .deferred_roots
+          .last()
+          .expect("just pushed pre-prefix snapshot");
+        for old in snap_ref.descendants_inclusive(q) {
+          pk_buf.clear();
+          {
+            let extracted = Pk::extract(old);
+            pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+          }
+          Idx::remove(indexes, &pk_buf, old);
         }
-        Idx::remove(indexes, &pk_buf, old);
+      } else {
+        for old in snap.descendants_inclusive(q) {
+          pk_buf.clear();
+          {
+            let extracted = Pk::extract(old);
+            pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+          }
+          Idx::remove(indexes, &pk_buf, old);
+        }
       }
-      cleanup.deferred_rows.len() - start
+      primary.delete_prefix(q)
     };
     self.invalidated = false;
     removed_count
@@ -1042,16 +1068,18 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             primary, cleanup, ..
           } = self.ensure_dirty_mut();
           let count = primary.len();
-          #[cfg(feature = "watch")]
-          let fresh = cleanup
-            .base_primary
-            .as_ref()
-            .expect("base primary snapshot present")
-            .txn();
-          #[cfg(not(feature = "watch"))]
-          let fresh = Radix::new().txn();
-          let old_snap = core::mem::replace(primary, fresh).commit();
-          cleanup.deferred_roots.push(old_snap);
+          if core::mem::needs_drop::<Row>() {
+            #[cfg(feature = "watch")]
+            let fresh = cleanup
+              .base_primary
+              .as_ref()
+              .expect("base primary snapshot present")
+              .txn();
+            #[cfg(not(feature = "watch"))]
+            let fresh = Radix::new().txn();
+            let old_snap = core::mem::replace(primary, fresh).commit();
+            cleanup.deferred_roots.push(old_snap);
+          }
           primary.clear();
           self.invalidated = false;
           count
@@ -1060,24 +1088,28 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           let DirtyState {
             primary, cleanup, ..
           } = self.ensure_dirty_mut();
-          #[cfg(feature = "watch")]
-          let placeholder = cleanup
-            .base_primary
-            .as_ref()
-            .expect("base primary snapshot present")
-            .txn();
-          #[cfg(not(feature = "watch"))]
-          let placeholder = Radix::new().txn();
-          let snap = core::mem::replace(primary, placeholder).commit();
-          *primary = snap.txn();
-          cleanup.deferred_roots.push(snap);
+          if core::mem::needs_drop::<Row>() {
+            #[cfg(feature = "watch")]
+            let placeholder = cleanup
+              .base_primary
+              .as_ref()
+              .expect("base primary snapshot present")
+              .txn();
+            #[cfg(not(feature = "watch"))]
+            let placeholder = Radix::new().txn();
+            let snap = core::mem::replace(primary, placeholder).commit();
+            *primary = snap.txn();
+            cleanup.deferred_roots.push(snap);
+          }
           let mut removed = 0;
           ops.for_each_op(|key, exact| {
             if exact {
               // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
               // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
               if let Some(old) = primary.remove(key) {
-                cleanup.deferred_rows.push(old);
+                if core::mem::needs_drop::<Row>() {
+                  cleanup.deferred_rows.push(old);
+                }
                 removed += 1;
               }
             } else {
@@ -1123,17 +1155,26 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let mut removed = 0;
     for pk in &keys_to_remove {
       if let Some(old) = primary.remove(pk.as_slice()) {
-        cleanup.deferred_rows.push(old);
-        let old_ref = cleanup
-          .deferred_rows
-          .last()
-          .expect("just pushed removed row");
-        pk_buf.clear();
-        {
-          let extracted = Pk::extract(old_ref);
-          pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+        if core::mem::needs_drop::<Row>() {
+          cleanup.deferred_rows.push(old);
+          let old_ref = cleanup
+            .deferred_rows
+            .last()
+            .expect("just pushed removed row");
+          pk_buf.clear();
+          {
+            let extracted = Pk::extract(old_ref);
+            pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+          }
+          Idx::remove(indexes, &pk_buf, old_ref);
+        } else {
+          pk_buf.clear();
+          {
+            let extracted = Pk::extract(&old);
+            pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+          }
+          Idx::remove(indexes, &pk_buf, &old);
         }
-        Idx::remove(indexes, &pk_buf, old_ref);
         removed += 1;
       }
     }
@@ -1157,6 +1198,12 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       indexes,
       cleanup,
     } = self.ensure_dirty_mut();
+    if !Idx::NEEDS_PER_ROW_REMOVE && !core::mem::needs_drop::<Row>() {
+      let removed_count = primary.len();
+      primary.clear();
+      self.invalidated = false;
+      return removed_count;
+    }
     #[cfg(feature = "watch")]
     let fresh = cleanup
       .base_primary
@@ -1167,15 +1214,27 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let fresh = Radix::new().txn();
     let old_snap = core::mem::replace(primary, fresh).commit();
     primary.clear();
-    cleanup.deferred_roots.push(old_snap);
-    let old_snap_ref = cleanup
-      .deferred_roots
-      .last()
-      .expect("just pushed pre-clear snapshot");
-    let removed_count = old_snap_ref.len();
-    if Idx::NEEDS_PER_ROW_REMOVE {
+    let removed_count = old_snap.len();
+    if core::mem::needs_drop::<Row>() {
+      cleanup.deferred_roots.push(old_snap);
+      if Idx::NEEDS_PER_ROW_REMOVE {
+        let old_snap_ref = cleanup
+          .deferred_roots
+          .last()
+          .expect("just pushed pre-clear snapshot");
+        let mut pk_buf = Vec::new();
+        for old in old_snap_ref.values() {
+          pk_buf.clear();
+          {
+            let extracted = Pk::extract(old);
+            pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+          }
+          Idx::remove(indexes, &pk_buf, old);
+        }
+      }
+    } else if Idx::NEEDS_PER_ROW_REMOVE {
       let mut pk_buf = Vec::new();
-      for old in old_snap_ref.values() {
+      for old in old_snap.values() {
         pk_buf.clear();
         {
           let extracted = Pk::extract(old);
@@ -1255,10 +1314,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     match self.inner.as_mut() {
       Some(TxnInner::Clean(_)) => {
+        self.invalidated = true;
         let Some(TxnInner::Clean(table)) = self.inner.take() else {
           unreachable!()
         };
-        let committed = table.clone();
         self.inner = Some(TxnInner::Committed {
           #[cfg(feature = "watch")]
           _dropped_primary: None,
@@ -1266,6 +1325,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           _indexes: None,
           _cleanup: None,
         });
+        let Some(TxnInner::Committed { _committed, .. }) = self.inner.as_ref() else {
+          unreachable!()
+        };
+        let committed = _committed.clone();
+        self.invalidated = false;
         committed
       }
       Some(TxnInner::Dirty(dirty)) => {
@@ -1305,12 +1369,16 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         self.inner = Some(TxnInner::Committed {
           #[cfg(feature = "watch")]
           _dropped_primary: dropped_primary,
-          _committed: committed.clone(),
+          _committed: committed,
           _indexes: Some(indexes),
           _cleanup: Some(cleanup),
         });
+        let Some(TxnInner::Committed { _committed, .. }) = self.inner.as_ref() else {
+          unreachable!()
+        };
+        let returned = _committed.clone();
         self.invalidated = false;
-        committed
+        returned
       }
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
     }

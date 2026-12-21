@@ -3224,3 +3224,603 @@ fn committed_table_and_index_txns_panic_cleanly_on_reuse() {
   );
   assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| um.trie())).is_err());
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::{sync::Weak, time::Duration};
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    struct ReentrantRow {
+      id: u64,
+      db: Weak<radex::sync::Radex<ClonePanicIdxSchema>>,
+      drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for ReentrantRow {
+      fn drop(&mut self) {
+        if let Some(db) = self.db.upgrade() {
+          // Deadlocks if triggered while the outer writer mutex is still held.
+          let tx = db.write();
+          tx.abort();
+        }
+        self.drops.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    type RowArc = Arc<ReentrantRow>;
+
+    struct RowPk;
+    impl PrimaryKey<RowArc> for RowPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &RowArc) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    #[derive(Default)]
+    struct PanicOnCloneIndex {
+      panic_on_clone: Arc<AtomicBool>,
+    }
+
+    impl Clone for PanicOnCloneIndex {
+      fn clone(&self) -> Self {
+        if self.panic_on_clone.load(Ordering::SeqCst) {
+          panic!("index-clone-commit-boom");
+        }
+        Self {
+          panic_on_clone: Arc::clone(&self.panic_on_clone),
+        }
+      }
+    }
+
+    impl radex::TableIndex<RowArc, RowPk> for PanicOnCloneIndex {
+      type Txn = Arc<AtomicBool>;
+
+      fn begin(&self) -> Self::Txn {
+        Arc::clone(&self.panic_on_clone)
+      }
+
+      fn validate_insert(_txn: &Self::Txn, _pk: &[u8], _row: &RowArc) -> Result<(), radex::Error> {
+        Ok(())
+      }
+
+      fn validate_update(
+        _txn: &Self::Txn,
+        _pk: &[u8],
+        _old: &RowArc,
+        _new: &RowArc,
+      ) -> Result<(), radex::Error> {
+        Ok(())
+      }
+
+      fn apply_insert(_txn: &mut Self::Txn, _pk: &[u8], _row: &RowArc) {}
+
+      fn apply_update(_txn: &mut Self::Txn, _pk: &[u8], _old: &RowArc, _new: &RowArc) {}
+
+      fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &RowArc) {}
+
+      fn commit(txn: &mut Self::Txn) -> Self {
+        Self {
+          panic_on_clone: Arc::clone(txn),
+        }
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, _old: &Self) {}
+    }
+
+    struct ClonePanicIdxSchema {
+      plain: Table<RowArc, RowPk>,
+      tricky: Table<RowArc, RowPk, PanicOnCloneIndex>,
+    }
+
+    struct ClonePanicIdxTxn {
+      plain: radex::TableTxn<RowArc, RowPk>,
+      tricky: radex::TableTxn<RowArc, RowPk, PanicOnCloneIndex>,
+    }
+
+    impl Schema for ClonePanicIdxSchema {
+      type Txn = ClonePanicIdxTxn;
+
+      fn begin(&self) -> Self::Txn {
+        ClonePanicIdxTxn {
+          plain: self.plain.begin_table(),
+          tricky: self.tricky.begin_table(),
+        }
+      }
+
+      fn commit(txn: &mut Self::Txn) -> Self {
+        Self {
+          plain: Table::commit_table(&mut txn.plain),
+          tricky: Table::commit_table(&mut txn.tricky),
+        }
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.plain.notify_table_changes_since(&old.plain);
+        self.tricky.notify_table_changes_since(&old.tricky);
+      }
+    }
+
+    let panic_on_clone = Arc::new(AtomicBool::new(false));
+    let db = Arc::new(radex::sync::Radex::new(ClonePanicIdxSchema {
+      plain: Table::new(),
+      tricky: Table::with_indexes(PanicOnCloneIndex {
+        panic_on_clone: Arc::clone(&panic_on_clone),
+      }),
+    }));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mk = |id: u64| {
+      Arc::new(ReentrantRow {
+        id,
+        db: Arc::downgrade(&db),
+        drops: Arc::clone(&drops),
+      })
+    };
+
+    // Case 1: Dirty `tricky` table with a cleared transaction-only row; `Idx::clone` panics
+    // during `commit_in_place`. Must unlock before dropping any retained rows.
+    let res_dirty = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = db.write();
+      assert!(tx.tricky.insert(mk(1)).is_ok());
+      assert_eq!(tx.tricky.clear(), 1);
+      panic_on_clone.store(true, Ordering::SeqCst);
+      tx.commit();
+    }));
+    assert_eq!(
+      res_dirty.unwrap_err().downcast_ref::<&str>(),
+      Some(&"index-clone-commit-boom")
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // Case 2: Clean `tricky` table panics in `Idx::clone` after `plain` already committed a
+    // transaction-only row. Must unlock before dropping `plain`'s committed row.
+    panic_on_clone.store(false, Ordering::SeqCst);
+    let res_clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = db.write();
+      assert!(tx.plain.insert(mk(2)).is_ok());
+      panic_on_clone.store(true, Ordering::SeqCst);
+      tx.commit();
+    }));
+    assert_eq!(
+      res_clean.unwrap_err().downcast_ref::<&str>(),
+      Some(&"index-clone-commit-boom")
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    assert!(db.read().plain.is_empty());
+    assert!(db.read().tricky.is_empty());
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(Duration::from_secs(60))
+    .expect("panicking index clone during commit deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_bucket_comparison_and_clone_panics_keep_inline_rows_alive_until_unlock() {
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::{sync::Weak, time::Duration};
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    struct FlakyInlineRow {
+      id: u64,
+      group: &'static str,
+      db: Weak<radex::sync::Radex<FlakySchema>>,
+      panic_pk_on_id: Arc<AtomicUsize>,
+      panic_clone_countdown: Arc<AtomicUsize>,
+      mutating_under_lock: Arc<AtomicBool>,
+      dropped_under_lock: Arc<AtomicUsize>,
+    }
+
+    impl core::fmt::Debug for FlakyInlineRow {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FlakyInlineRow")
+          .field("id", &self.id)
+          .field("group", &self.group)
+          .finish()
+      }
+    }
+
+    impl Clone for FlakyInlineRow {
+      fn clone(&self) -> Self {
+        let prev = self.panic_clone_countdown.load(Ordering::SeqCst);
+        if prev > 0
+          && self
+            .panic_clone_countdown
+            .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+          && prev == 1
+        {
+          panic!("flaky-inline-clone-boom");
+        }
+        Self {
+          id: self.id,
+          group: self.group,
+          db: Weak::clone(&self.db),
+          panic_pk_on_id: Arc::clone(&self.panic_pk_on_id),
+          panic_clone_countdown: Arc::clone(&self.panic_clone_countdown),
+          mutating_under_lock: Arc::clone(&self.mutating_under_lock),
+          dropped_under_lock: Arc::clone(&self.dropped_under_lock),
+        }
+      }
+    }
+
+    impl CheapClone for FlakyInlineRow {}
+
+    impl Drop for FlakyInlineRow {
+      fn drop(&mut self) {
+        if self.mutating_under_lock.load(Ordering::SeqCst) {
+          self.dropped_under_lock.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(db) = self.db.upgrade() {
+          // Deadlocks if triggered while writer mutex is still held.
+          let tx = db.write();
+          tx.abort();
+        }
+      }
+    }
+
+    struct FlakyPk;
+    impl PrimaryKey<FlakyInlineRow> for FlakyPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &FlakyInlineRow) -> Self::Ref<'_> {
+        if row.panic_pk_on_id.load(Ordering::SeqCst) == row.id as usize {
+          panic!("flaky-pk-extract-boom");
+        }
+        &row.id
+      }
+    }
+
+    struct FlakyGroup;
+    impl KeyExtractor<FlakyInlineRow> for FlakyGroup {
+      const NAME: &'static str = "flaky.group";
+      type Key = str;
+      type Ref<'a> = &'a str;
+      fn extract(row: &FlakyInlineRow) -> Option<Self::Ref<'_>> {
+        Some(row.group)
+      }
+    }
+
+    struct FlakySchema {
+      rows: Table<FlakyInlineRow, FlakyPk, SecondaryIndex<FlakyInlineRow, FlakyGroup>>,
+    }
+
+    impl Default for FlakySchema {
+      fn default() -> Self {
+        Self { rows: Table::new() }
+      }
+    }
+
+    struct FlakyTxn {
+      rows: radex::TableTxn<FlakyInlineRow, FlakyPk, SecondaryIndex<FlakyInlineRow, FlakyGroup>>,
+    }
+
+    impl Schema for FlakySchema {
+      type Txn = FlakyTxn;
+
+      fn begin(&self) -> Self::Txn {
+        FlakyTxn {
+          rows: self.rows.begin_table(),
+        }
+      }
+
+      fn commit(txn: &mut Self::Txn) -> Self {
+        Self {
+          rows: Table::commit_table(&mut txn.rows),
+        }
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.rows.notify_table_changes_since(&old.rows);
+      }
+    }
+
+    let db = Arc::new(radex::sync::Radex::<FlakySchema>::default());
+    let panic_pk_on_id = Arc::new(AtomicUsize::new(0));
+    let panic_clone_countdown = Arc::new(AtomicUsize::new(0));
+    let mutating_under_lock = Arc::new(AtomicBool::new(false));
+    let dropped_under_lock = Arc::new(AtomicUsize::new(0));
+
+    let mk = |id: u64, group: &'static str| FlakyInlineRow {
+      id,
+      group,
+      db: Arc::downgrade(&db),
+      panic_pk_on_id: Arc::clone(&panic_pk_on_id),
+      panic_clone_countdown: Arc::clone(&panic_clone_countdown),
+      mutating_under_lock: Arc::clone(&mutating_under_lock),
+      dropped_under_lock: Arc::clone(&dropped_under_lock),
+    };
+
+    // Case 1: Single bucket comparison panic on insert (existing row's Pk::extract panics).
+    {
+      let mut tx = db.write();
+      mutating_under_lock.store(true, Ordering::SeqCst);
+      assert!(tx.rows.insert(mk(1, "solo")).unwrap().is_none());
+      panic_pk_on_id.store(1, Ordering::SeqCst);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.insert(mk(2, "solo"));
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"flaky-pk-extract-boom")
+      );
+      panic_pk_on_id.store(0, Ordering::SeqCst);
+      mutating_under_lock.store(false, Ordering::SeqCst);
+      tx.abort();
+    }
+    assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+
+    // Case 2: Shared Small bucket mid-copy CheapClone panic on insert and remove.
+    {
+      let mut tx = db.write();
+      for id in 1..=6u64 {
+        assert!(tx.rows.insert(mk(id, "small")).unwrap().is_none());
+      }
+      tx.commit();
+    }
+    {
+      let mut tx = db.write();
+      mutating_under_lock.store(true, Ordering::SeqCst);
+      // 1st clone is incoming row into pending_row, 2nd & 3rd clone rows[0..2], 4th panics!
+      panic_clone_countdown.store(4, Ordering::SeqCst);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.insert(mk(10, "small"));
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"flaky-inline-clone-boom")
+      );
+      panic_clone_countdown.store(0, Ordering::SeqCst);
+      mutating_under_lock.store(false, Ordering::SeqCst);
+      tx.abort();
+    }
+    assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+
+    // Case 3: Shared Tree (> 64 rows) mid-copy CheapClone panic on insert & remove.
+    {
+      let mut tx = db.write();
+      for id in 1..=66u64 {
+        assert!(tx.rows.insert(mk(id, "tree")).unwrap().is_none());
+      }
+      tx.commit();
+    }
+    {
+      let mut tx = db.write();
+      mutating_under_lock.store(true, Ordering::SeqCst);
+      panic_clone_countdown.store(5, Ordering::SeqCst);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.insert(mk(200, "tree"));
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"flaky-inline-clone-boom")
+      );
+      panic_clone_countdown.store(0, Ordering::SeqCst);
+      mutating_under_lock.store(false, Ordering::SeqCst);
+      tx.abort();
+    }
+    assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+
+    {
+      let mut tx = db.write();
+      mutating_under_lock.store(true, Ordering::SeqCst);
+      panic_clone_countdown.store(4, Ordering::SeqCst);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.remove(&33u64);
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"flaky-inline-clone-boom")
+      );
+      panic_clone_countdown.store(0, Ordering::SeqCst);
+      mutating_under_lock.store(false, Ordering::SeqCst);
+      tx.abort();
+    }
+    assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+
+    // Clean out DB before teardown.
+    {
+      let mut tx = db.write();
+      let _ = tx.rows.clear();
+      tx.commit();
+    }
+    assert!(db.read().rows.is_empty());
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(Duration::from_secs(60))
+    .expect("bucket comparison/clone panic deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_indexed_remove_prefix_panic_drops_zero_rows_under_writer_lock() {
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::{sync::Weak, time::Duration};
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    struct PrefixInlineRow {
+      key: &'static str,
+      panic_on_remove: bool,
+      db: Weak<radex::sync::Radex<PrefixSchema>>,
+      mutating_under_lock: Arc<AtomicBool>,
+      dropped_under_lock: Arc<AtomicUsize>,
+    }
+
+    impl core::fmt::Debug for PrefixInlineRow {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PrefixInlineRow")
+          .field("key", &self.key)
+          .finish()
+      }
+    }
+
+    impl Clone for PrefixInlineRow {
+      fn clone(&self) -> Self {
+        Self {
+          key: self.key,
+          panic_on_remove: self.panic_on_remove,
+          db: Weak::clone(&self.db),
+          mutating_under_lock: Arc::clone(&self.mutating_under_lock),
+          dropped_under_lock: Arc::clone(&self.dropped_under_lock),
+        }
+      }
+    }
+
+    impl CheapClone for PrefixInlineRow {}
+
+    impl Drop for PrefixInlineRow {
+      fn drop(&mut self) {
+        if self.mutating_under_lock.load(Ordering::SeqCst) {
+          self.dropped_under_lock.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(db) = self.db.upgrade() {
+          let tx = db.write();
+          tx.abort();
+        }
+      }
+    }
+
+    struct PrefixPk;
+    impl PrimaryKey<PrefixInlineRow> for PrefixPk {
+      type Key = str;
+      type Ref<'a> = &'a str;
+      fn extract(row: &PrefixInlineRow) -> Self::Ref<'_> {
+        row.key
+      }
+    }
+
+    #[derive(Clone, Default)]
+    struct PanicOnRemoveIndex;
+
+    impl radex::TableIndex<PrefixInlineRow, PrefixPk> for PanicOnRemoveIndex {
+      type Txn = ();
+
+      fn begin(&self) -> Self::Txn {}
+
+      fn validate_insert(
+        _txn: &Self::Txn,
+        _pk: &[char],
+        _row: &PrefixInlineRow,
+      ) -> Result<(), radex::Error> {
+        Ok(())
+      }
+
+      fn validate_update(
+        _txn: &Self::Txn,
+        _pk: &[char],
+        _old: &PrefixInlineRow,
+        _new: &PrefixInlineRow,
+      ) -> Result<(), radex::Error> {
+        Ok(())
+      }
+
+      fn apply_insert(_txn: &mut Self::Txn, _pk: &[char], _row: &PrefixInlineRow) {}
+
+      fn apply_update(
+        _txn: &mut Self::Txn,
+        _pk: &[char],
+        _old: &PrefixInlineRow,
+        _new: &PrefixInlineRow,
+      ) {
+      }
+
+      fn remove(_txn: &mut Self::Txn, _pk: &[char], old: &PrefixInlineRow) {
+        if old.panic_on_remove {
+          panic!("remove-prefix-idx-boom");
+        }
+      }
+
+      fn commit(_txn: &mut Self::Txn) -> Self {
+        Self
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, _old: &Self) {}
+    }
+
+    struct PrefixSchema {
+      rows: Table<PrefixInlineRow, PrefixPk, PanicOnRemoveIndex>,
+    }
+
+    impl Default for PrefixSchema {
+      fn default() -> Self {
+        Self { rows: Table::new() }
+      }
+    }
+
+    struct PrefixTxn {
+      rows: radex::TableTxn<PrefixInlineRow, PrefixPk, PanicOnRemoveIndex>,
+    }
+
+    impl Schema for PrefixSchema {
+      type Txn = PrefixTxn;
+
+      fn begin(&self) -> Self::Txn {
+        PrefixTxn {
+          rows: self.rows.begin_table(),
+        }
+      }
+
+      fn commit(txn: &mut Self::Txn) -> Self {
+        Self {
+          rows: Table::commit_table(&mut txn.rows),
+        }
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.rows.notify_table_changes_since(&old.rows);
+      }
+    }
+
+    let db = Arc::new(radex::sync::Radex::<PrefixSchema>::default());
+    let mutating_under_lock = Arc::new(AtomicBool::new(false));
+    let dropped_under_lock = Arc::new(AtomicUsize::new(0));
+    let mk = |key: &'static str, panic_on_remove: bool| PrefixInlineRow {
+      key,
+      panic_on_remove,
+      db: Arc::downgrade(&db),
+      mutating_under_lock: Arc::clone(&mutating_under_lock),
+      dropped_under_lock: Arc::clone(&dropped_under_lock),
+    };
+
+    let mut tx = db.write();
+    mutating_under_lock.store(true, Ordering::SeqCst);
+    assert!(tx.rows.insert(mk("p/1", false)).unwrap().is_none());
+    assert!(tx.rows.insert(mk("p/2", true)).unwrap().is_none());
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = tx.rows.remove_prefix("p/");
+    }));
+    assert_eq!(
+      res.unwrap_err().downcast_ref::<&str>(),
+      Some(&"remove-prefix-idx-boom")
+    );
+    mutating_under_lock.store(false, Ordering::SeqCst);
+    assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+    tx.abort();
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(Duration::from_secs(60))
+    .expect("indexed remove_prefix panic deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}
