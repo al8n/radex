@@ -3842,3 +3842,713 @@ fn sync_indexed_remove_prefix_panic_drops_zero_rows_under_writer_lock() {
     .expect("indexed remove_prefix panic deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_clean_validation_rejection_and_panic_defer_candidate_txn_until_unlock() {
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::{sync::Weak, time::Duration};
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CandRow {
+      id: u64,
+      code: u64,
+    }
+    impl CheapClone for CandRow {}
+
+    struct CandPk;
+    impl PrimaryKey<CandRow> for CandPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &CandRow) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct CandCode;
+    impl KeyExtractor<CandRow> for CandCode {
+      const NAME: &'static str = "cand.code";
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &CandRow) -> Option<Self::Ref<'_>> {
+        Some(&row.code)
+      }
+    }
+
+    struct ReentrantCandTxn {
+      db: Weak<radex::sync::Radex<CandSchema>>,
+      panic_on_validate: Arc<AtomicBool>,
+      mutating_under_lock: Arc<AtomicBool>,
+      dropped_under_lock: Arc<AtomicUsize>,
+      candidate_drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for ReentrantCandTxn {
+      fn drop(&mut self) {
+        if self.mutating_under_lock.load(Ordering::SeqCst) {
+          self.dropped_under_lock.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(db) = self.db.upgrade() {
+          // Deadlocks if triggered while the outer writer mutex is still held.
+          let tx = db.write();
+          tx.abort();
+        }
+        self.candidate_drops.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    #[derive(Clone)]
+    struct ReentrantCandIndex {
+      db: Weak<radex::sync::Radex<CandSchema>>,
+      panic_on_validate: Arc<AtomicBool>,
+      mutating_under_lock: Arc<AtomicBool>,
+      dropped_under_lock: Arc<AtomicUsize>,
+      candidate_drops: Arc<AtomicUsize>,
+    }
+
+    impl radex::TableIndex<CandRow, CandPk> for ReentrantCandIndex {
+      type Txn = ReentrantCandTxn;
+      const SUPPORTS_CLEAN_VALIDATION: bool = false;
+
+      fn begin(&self) -> Self::Txn {
+        ReentrantCandTxn {
+          db: Weak::clone(&self.db),
+          panic_on_validate: Arc::clone(&self.panic_on_validate),
+          mutating_under_lock: Arc::clone(&self.mutating_under_lock),
+          dropped_under_lock: Arc::clone(&self.dropped_under_lock),
+          candidate_drops: Arc::clone(&self.candidate_drops),
+        }
+      }
+
+      fn validate_insert(txn: &Self::Txn, _pk: &[u8], _row: &CandRow) -> Result<(), radex::Error> {
+        if txn.panic_on_validate.swap(false, Ordering::SeqCst) {
+          panic!("candidate-validate-boom");
+        }
+        Ok(())
+      }
+
+      fn validate_update(
+        _txn: &Self::Txn,
+        _pk: &[u8],
+        _old: &CandRow,
+        _new: &CandRow,
+      ) -> Result<(), radex::Error> {
+        Ok(())
+      }
+
+      fn apply_insert(_txn: &mut Self::Txn, _pk: &[u8], _row: &CandRow) {}
+
+      fn apply_update(_txn: &mut Self::Txn, _pk: &[u8], _old: &CandRow, _new: &CandRow) {}
+
+      fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &CandRow) {}
+
+      fn commit(txn: &mut Self::Txn) -> Self {
+        Self {
+          db: Weak::clone(&txn.db),
+          panic_on_validate: Arc::clone(&txn.panic_on_validate),
+          mutating_under_lock: Arc::clone(&txn.mutating_under_lock),
+          dropped_under_lock: Arc::clone(&txn.dropped_under_lock),
+          candidate_drops: Arc::clone(&txn.candidate_drops),
+        }
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, _old: &Self) {}
+    }
+
+    type CandIndexes = (radex::UniqueIndex<CandRow, CandCode>, ReentrantCandIndex);
+
+    struct CandSchema {
+      rows: Table<CandRow, CandPk, CandIndexes>,
+    }
+
+    struct CandTxn {
+      rows: radex::TableTxn<CandRow, CandPk, CandIndexes>,
+    }
+
+    impl Schema for CandSchema {
+      type Txn = CandTxn;
+
+      fn begin(&self) -> Self::Txn {
+        CandTxn {
+          rows: self.rows.begin_table(),
+        }
+      }
+
+      fn commit(txn: &mut Self::Txn) -> Self {
+        Self {
+          rows: Table::commit_table(&mut txn.rows),
+        }
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.rows.notify_table_changes_since(&old.rows);
+      }
+    }
+
+    let panic_on_validate = Arc::new(AtomicBool::new(false));
+    let mutating_under_lock = Arc::new(AtomicBool::new(false));
+    let dropped_under_lock = Arc::new(AtomicUsize::new(0));
+    let candidate_drops = Arc::new(AtomicUsize::new(0));
+
+    let db = Arc::new_cyclic(|weak| {
+      radex::sync::Radex::new(CandSchema {
+        rows: Table::with_indexes((
+          radex::UniqueIndex::new(),
+          ReentrantCandIndex {
+            db: Weak::clone(weak),
+            panic_on_validate: Arc::clone(&panic_on_validate),
+            mutating_under_lock: Arc::clone(&mutating_under_lock),
+            dropped_under_lock: Arc::clone(&dropped_under_lock),
+            candidate_drops: Arc::clone(&candidate_drops),
+          },
+        )),
+      })
+    });
+
+    // Seed row 1 with code 100.
+    {
+      let mut tx = db.write();
+      assert!(
+        tx.rows
+          .insert(CandRow { id: 1, code: 100 })
+          .unwrap()
+          .is_none()
+      );
+      tx.commit();
+    }
+    assert_eq!(candidate_drops.swap(0, Ordering::SeqCst), 1);
+
+    // On a clean table: ordinary duplicate rejection, caught validation panic, then valid retry
+    // must all retain candidate index transactions until writer unlock.
+    {
+      let mut tx = db.write();
+      mutating_under_lock.store(true, Ordering::SeqCst);
+
+      let err = tx.rows.insert(CandRow { id: 2, code: 100 }).unwrap_err();
+      assert_eq!(err.into_row(), CandRow { id: 2, code: 100 });
+      assert!(!tx.rows.is_dirty());
+      assert_eq!(candidate_drops.load(Ordering::SeqCst), 0);
+
+      panic_on_validate.store(true, Ordering::SeqCst);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.insert(CandRow { id: 3, code: 300 });
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"candidate-validate-boom")
+      );
+      assert!(!tx.rows.is_dirty());
+      assert_eq!(candidate_drops.load(Ordering::SeqCst), 0);
+
+      assert!(
+        tx.rows
+          .insert(CandRow { id: 4, code: 400 })
+          .unwrap()
+          .is_none()
+      );
+      assert!(tx.rows.is_dirty());
+      assert_eq!(candidate_drops.load(Ordering::SeqCst), 0);
+
+      mutating_under_lock.store(false, Ordering::SeqCst);
+      tx.commit();
+    }
+    assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+    assert_eq!(candidate_drops.load(Ordering::SeqCst), 3);
+    assert_eq!(db.read().rows.len(), 2);
+    assert_eq!(
+      db.read().rows.get(&4u64),
+      Some(&CandRow { id: 4, code: 400 })
+    );
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(Duration::from_secs(60))
+    .expect("clean-validation candidate drop deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sync_phase1_key_and_validation_panics_defer_incoming_row_until_unlock() {
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::{sync::Weak, time::Duration};
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    struct Phase1Row {
+      id: u64,
+      panic_pk: bool,
+      panic_validate: bool,
+      db: Weak<radex::sync::Radex<Phase1Schema>>,
+      mutating_under_lock: Arc<AtomicBool>,
+      dropped_under_lock: Arc<AtomicUsize>,
+      total_drops: Arc<AtomicUsize>,
+    }
+
+    impl core::fmt::Debug for Phase1Row {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Phase1Row").field("id", &self.id).finish()
+      }
+    }
+
+    impl Clone for Phase1Row {
+      fn clone(&self) -> Self {
+        Self {
+          id: self.id,
+          panic_pk: self.panic_pk,
+          panic_validate: self.panic_validate,
+          db: Weak::clone(&self.db),
+          mutating_under_lock: Arc::clone(&self.mutating_under_lock),
+          dropped_under_lock: Arc::clone(&self.dropped_under_lock),
+          total_drops: Arc::clone(&self.total_drops),
+        }
+      }
+    }
+
+    impl CheapClone for Phase1Row {}
+
+    impl Drop for Phase1Row {
+      fn drop(&mut self) {
+        if self.mutating_under_lock.load(Ordering::SeqCst) {
+          self.dropped_under_lock.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(db) = self.db.upgrade() {
+          // Deadlocks if triggered while the outer writer mutex is still held.
+          let tx = db.write();
+          tx.abort();
+        }
+        self.total_drops.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    struct Phase1Pk;
+    impl PrimaryKey<Phase1Row> for Phase1Pk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &Phase1Row) -> Self::Ref<'_> {
+        if row.panic_pk {
+          panic!("phase1-pk-boom");
+        }
+        &row.id
+      }
+    }
+
+    #[derive(Default, Clone)]
+    struct Phase1Index;
+
+    impl radex::TableIndex<Phase1Row, Phase1Pk> for Phase1Index {
+      type Txn = ();
+      const SUPPORTS_CLEAN_VALIDATION: bool = true;
+
+      fn begin(&self) -> Self::Txn {}
+
+      fn validate_insert_clean(&self, _pk: &[u8], row: &Phase1Row) -> Result<(), radex::Error> {
+        if row.panic_validate {
+          panic!("phase1-validate-clean-boom");
+        }
+        Ok(())
+      }
+
+      fn validate_insert(
+        _txn: &Self::Txn,
+        _pk: &[u8],
+        row: &Phase1Row,
+      ) -> Result<(), radex::Error> {
+        if row.panic_validate {
+          panic!("phase1-validate-dirty-boom");
+        }
+        Ok(())
+      }
+
+      fn validate_update(
+        _txn: &Self::Txn,
+        _pk: &[u8],
+        _old: &Phase1Row,
+        _new: &Phase1Row,
+      ) -> Result<(), radex::Error> {
+        Ok(())
+      }
+
+      fn apply_insert(_txn: &mut Self::Txn, _pk: &[u8], _row: &Phase1Row) {}
+
+      fn apply_update(_txn: &mut Self::Txn, _pk: &[u8], _old: &Phase1Row, _new: &Phase1Row) {}
+
+      fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &Phase1Row) {}
+
+      fn commit(_txn: &mut Self::Txn) -> Self {
+        Self
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, _old: &Self) {}
+    }
+
+    struct Phase1Schema {
+      rows: Table<Phase1Row, Phase1Pk, Phase1Index>,
+    }
+
+    impl Default for Phase1Schema {
+      fn default() -> Self {
+        Self { rows: Table::new() }
+      }
+    }
+
+    struct Phase1Txn {
+      rows: radex::TableTxn<Phase1Row, Phase1Pk, Phase1Index>,
+    }
+
+    impl Schema for Phase1Schema {
+      type Txn = Phase1Txn;
+
+      fn begin(&self) -> Self::Txn {
+        Phase1Txn {
+          rows: self.rows.begin_table(),
+        }
+      }
+
+      fn commit(txn: &mut Self::Txn) -> Self {
+        Self {
+          rows: Table::commit_table(&mut txn.rows),
+        }
+      }
+
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.rows.notify_table_changes_since(&old.rows);
+      }
+    }
+
+    let db = Arc::new(radex::sync::Radex::<Phase1Schema>::default());
+    let mutating_under_lock = Arc::new(AtomicBool::new(false));
+    let dropped_under_lock = Arc::new(AtomicUsize::new(0));
+    let total_drops = Arc::new(AtomicUsize::new(0));
+    let mk = |id: u64, panic_pk: bool, panic_validate: bool| Phase1Row {
+      id,
+      panic_pk,
+      panic_validate,
+      db: Arc::downgrade(&db),
+      mutating_under_lock: Arc::clone(&mutating_under_lock),
+      dropped_under_lock: Arc::clone(&dropped_under_lock),
+      total_drops: Arc::clone(&total_drops),
+    };
+
+    {
+      let mut tx = db.write();
+      mutating_under_lock.store(true, Ordering::SeqCst);
+
+      let res_pk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.insert(mk(1, true, false));
+      }));
+      assert_eq!(
+        res_pk.unwrap_err().downcast_ref::<&str>(),
+        Some(&"phase1-pk-boom")
+      );
+      assert!(!tx.rows.is_dirty());
+      assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+
+      let res_clean_val = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.insert(mk(2, false, true));
+      }));
+      assert_eq!(
+        res_clean_val.unwrap_err().downcast_ref::<&str>(),
+        Some(&"phase1-validate-clean-boom")
+      );
+      assert!(!tx.rows.is_dirty());
+      assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+
+      assert!(tx.rows.insert(mk(3, false, false)).unwrap().is_none());
+      assert!(tx.rows.is_dirty());
+      assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+
+      let res_dirty_val = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.rows.insert(mk(4, false, true));
+      }));
+      assert_eq!(
+        res_dirty_val.unwrap_err().downcast_ref::<&str>(),
+        Some(&"phase1-validate-dirty-boom")
+      );
+      assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+
+      assert!(tx.rows.insert(mk(5, false, false)).unwrap().is_none());
+      assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+
+      mutating_under_lock.store(false, Ordering::SeqCst);
+      tx.commit();
+    }
+
+    assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+    assert_eq!(total_drops.load(Ordering::SeqCst), 3);
+    assert_eq!(db.read().rows.len(), 2);
+
+    {
+      let mut tx = db.write();
+      assert_eq!(tx.rows.clear(), 2);
+      tx.commit();
+    }
+    assert_eq!(total_drops.load(Ordering::SeqCst), 5);
+    assert!(db.read().rows.is_empty());
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(Duration::from_secs(60))
+    .expect("phase-1 incoming row drop deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}
+
+#[cfg(all(feature = "std", not(miri)))]
+#[test]
+fn final_snapshot_release_isolates_primary_and_index_drop_panics_subprocess() {
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  const CHILD_ENV: &str = "RADEX_TEST_SNAPSHOT_DROP_CHILD";
+
+  if let Ok(mode) = std::env::var(CHILD_ENV) {
+    struct ArmedRow {
+      id: u64,
+      code: u64,
+      copy_id: usize,
+      next_copy_id: Arc<AtomicUsize>,
+      armed_a: Arc<AtomicUsize>,
+      armed_b: Arc<AtomicUsize>,
+    }
+
+    impl core::fmt::Debug for ArmedRow {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ArmedRow")
+          .field("id", &self.id)
+          .field("code", &self.code)
+          .field("copy_id", &self.copy_id)
+          .finish()
+      }
+    }
+
+    impl Clone for ArmedRow {
+      fn clone(&self) -> Self {
+        let copy_id = self.next_copy_id.fetch_add(1, Ordering::SeqCst);
+        Self {
+          id: self.id,
+          code: self.code,
+          copy_id,
+          next_copy_id: Arc::clone(&self.next_copy_id),
+          armed_a: Arc::clone(&self.armed_a),
+          armed_b: Arc::clone(&self.armed_b),
+        }
+      }
+    }
+
+    impl CheapClone for ArmedRow {}
+
+    impl Drop for ArmedRow {
+      fn drop(&mut self) {
+        let id = self.copy_id;
+        if id != 0
+          && (id == self.armed_a.load(Ordering::SeqCst)
+            || id == self.armed_b.load(Ordering::SeqCst))
+        {
+          panic!("armed-snapshot-copy-{id}");
+        }
+      }
+    }
+
+    struct ArmedPk;
+    impl PrimaryKey<ArmedRow> for ArmedPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &ArmedRow) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct ArmedCode;
+    impl KeyExtractor<ArmedRow> for ArmedCode {
+      const NAME: &'static str = "armed.code";
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &ArmedRow) -> Option<Self::Ref<'_>> {
+        Some(&row.code)
+      }
+    }
+
+    let next_copy_id = Arc::new(AtomicUsize::new(1));
+    let armed_a = Arc::new(AtomicUsize::new(0));
+    let armed_b = Arc::new(AtomicUsize::new(0));
+    let mk_row = || ArmedRow {
+      id: 1,
+      code: 10,
+      copy_id: next_copy_id.fetch_add(1, Ordering::SeqCst),
+      next_copy_id: Arc::clone(&next_copy_id),
+      armed_a: Arc::clone(&armed_a),
+      armed_b: Arc::clone(&armed_b),
+    };
+
+    match mode.as_str() {
+      "sync" => {
+        struct SyncArmedSchema {
+          rows: Table<ArmedRow, ArmedPk, radex::UniqueIndex<ArmedRow, ArmedCode>>,
+        }
+
+        impl Default for SyncArmedSchema {
+          fn default() -> Self {
+            Self { rows: Table::new() }
+          }
+        }
+
+        struct SyncArmedTxn {
+          rows: radex::TableTxn<ArmedRow, ArmedPk, radex::UniqueIndex<ArmedRow, ArmedCode>>,
+        }
+
+        impl Schema for SyncArmedSchema {
+          type Txn = SyncArmedTxn;
+
+          fn begin(&self) -> Self::Txn {
+            SyncArmedTxn {
+              rows: self.rows.begin_table(),
+            }
+          }
+
+          fn commit(txn: &mut Self::Txn) -> Self {
+            Self {
+              rows: Table::commit_table(&mut txn.rows),
+            }
+          }
+
+          #[cfg(feature = "watch")]
+          fn notify_changes_since(&self, old: &Self) {
+            self.rows.notify_table_changes_since(&old.rows);
+          }
+        }
+
+        let db = radex::sync::Radex::<SyncArmedSchema>::default();
+        {
+          let mut tx = db.write();
+          assert!(tx.rows.insert(mk_row()).unwrap().is_none());
+          tx.commit();
+        }
+        let (primary_copy, index_copy) = {
+          let snap = db.read();
+          (
+            snap.rows.get(&1u64).unwrap().copy_id,
+            snap.rows.indexes().get(&10u64).unwrap().copy_id,
+          )
+        };
+        assert_ne!(primary_copy, index_copy);
+        armed_a.store(primary_copy, Ordering::SeqCst);
+        armed_b.store(index_copy, Ordering::SeqCst);
+
+        let deferred_ran = Arc::new(AtomicBool::new(false));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let mut tx = db.write();
+          assert_eq!(tx.rows.clear(), 1);
+          let flag = Arc::clone(&deferred_ran);
+          tx.defer(move || flag.store(true, Ordering::SeqCst));
+          let _ = tx.commit();
+        }));
+        assert!(res.is_err());
+        assert!(deferred_ran.load(Ordering::SeqCst));
+        assert!(db.read().rows.is_empty());
+      }
+      "unsync" => {
+        struct UnsyncArmedSchema {
+          rows: unsync::Table<ArmedRow, ArmedPk, unsync::UniqueIndex<ArmedRow, ArmedCode>>,
+        }
+
+        impl Default for UnsyncArmedSchema {
+          fn default() -> Self {
+            Self {
+              rows: unsync::Table::new(),
+            }
+          }
+        }
+
+        impl Clone for UnsyncArmedSchema {
+          fn clone(&self) -> Self {
+            Self {
+              rows: self.rows.clone(),
+            }
+          }
+        }
+
+        struct UnsyncArmedTxn {
+          rows: unsync::TableTxn<ArmedRow, ArmedPk, unsync::UniqueIndex<ArmedRow, ArmedCode>>,
+        }
+
+        impl Schema for UnsyncArmedSchema {
+          type Txn = UnsyncArmedTxn;
+
+          fn begin(&self) -> Self::Txn {
+            UnsyncArmedTxn {
+              rows: self.rows.begin_table(),
+            }
+          }
+
+          fn commit(txn: &mut Self::Txn) -> Self {
+            Self {
+              rows: unsync::Table::commit_table(&mut txn.rows),
+            }
+          }
+
+          #[cfg(feature = "watch")]
+          fn notify_changes_since(&self, old: &Self) {
+            self.rows.notify_table_changes_since(&old.rows);
+          }
+        }
+
+        let db = unsync::Radex::<UnsyncArmedSchema>::default();
+        {
+          let mut tx = db.write();
+          assert!(tx.rows.insert(mk_row()).unwrap().is_none());
+          tx.commit();
+        }
+        let (primary_copy, index_copy) = {
+          let snap = db.snapshot();
+          (
+            snap.rows.get(&1u64).unwrap().copy_id,
+            snap.rows.indexes().get(&10u64).unwrap().copy_id,
+          )
+        };
+        assert_ne!(primary_copy, index_copy);
+        armed_a.store(primary_copy, Ordering::SeqCst);
+        armed_b.store(index_copy, Ordering::SeqCst);
+
+        let deferred_ran = Arc::new(AtomicBool::new(false));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let mut tx = db.write();
+          assert_eq!(tx.rows.clear(), 1);
+          let flag = Arc::clone(&deferred_ran);
+          tx.defer(move || flag.store(true, Ordering::SeqCst));
+          let _ = tx.commit();
+        }));
+        assert!(res.is_err());
+        assert!(deferred_ran.load(Ordering::SeqCst));
+        assert!(db.snapshot().rows.is_empty());
+      }
+      other => panic!("unexpected mode: {other}"),
+    }
+    return;
+  }
+
+  let exe = std::env::current_exe().expect("test binary path");
+  for mode in ["sync", "unsync"] {
+    let output = std::process::Command::new(&exe)
+      .arg("--exact")
+      .arg("final_snapshot_release_isolates_primary_and_index_drop_panics_subprocess")
+      .env(CHILD_ENV, mode)
+      .output()
+      .expect("spawn snapshot drop isolation subprocess");
+    assert!(
+      output.status.success(),
+      "mode={mode} failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+      output.status,
+      String::from_utf8_lossy(&output.stdout),
+      String::from_utf8_lossy(&output.stderr),
+    );
+  }
+}

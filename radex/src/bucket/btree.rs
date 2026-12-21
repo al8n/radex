@@ -241,7 +241,6 @@ macro_rules! define_btree {
       pub(super) fn insert_in_place<Pk, K>(
         &mut self,
         pk: &K,
-        row: &Row,
         scratch: &mut BTreeScratch<Row>,
       ) -> Option<(Row, $ptr<BTreeNode<Row>>)>
       where
@@ -249,7 +248,7 @@ macro_rules! define_btree {
         K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
-        match Self::insert_rec::<Pk, K>(&mut self.root, pk, row, scratch) {
+        match Self::insert_rec::<Pk, K>(&mut self.root, pk, scratch) {
           InsertOutcome::Replaced => None,
           InsertOutcome::Inserted => {
             self.len += 1;
@@ -273,7 +272,6 @@ macro_rules! define_btree {
       fn insert_rec<Pk, K>(
         node_ptr: &mut $ptr<BTreeNode<Row>>,
         pk: &K,
-        row: &Row,
         scratch: &mut BTreeScratch<Row>,
       ) -> InsertOutcome<Row>
       where
@@ -286,7 +284,6 @@ macro_rules! define_btree {
           cmp_radix_pair(&*r_pk, pk)
         }) {
           Ok(idx) => {
-            scratch.pending_row = Some(row.cheap_clone());
             if let Some(node) = $ptr::get_mut(node_ptr) {
               let new_row = scratch.pending_row.take().expect("staged incoming row");
               let displaced = mem::replace(&mut node.rows[idx], new_row);
@@ -312,7 +309,6 @@ macro_rules! define_btree {
           Err(idx) => {
             let node = make_node_mut(node_ptr, &mut scratch.scratch_rows);
             if node.children.is_empty() {
-              scratch.pending_row = Some(row.cheap_clone());
               let new_row = scratch.pending_row.take().expect("staged incoming row");
               node.rows.insert(idx, new_row);
               if node.rows.len() <= BTREE_MAX_KEYS {
@@ -329,7 +325,7 @@ macro_rules! define_btree {
               };
             }
 
-            match Self::insert_rec::<Pk, K>(&mut node.children[idx], pk, row, scratch) {
+            match Self::insert_rec::<Pk, K>(&mut node.children[idx], pk, scratch) {
               InsertOutcome::Replaced => InsertOutcome::Replaced,
               InsertOutcome::Inserted => InsertOutcome::Inserted,
               InsertOutcome::Split { median, right } => {

@@ -115,7 +115,8 @@ macro_rules! define_bucket_core {
       {
         let mut scratch = BucketScratchCore::new();
         scratch.set_bucket(self);
-        let _ = scratch.insert_in_place::<Pk, K>(pk, &row);
+        scratch.btree.pending_row = Some(row);
+        let _ = scratch.insert_pending_in_place::<Pk, K>(pk);
         scratch
           .take_bucket()
           .expect("insert always leaves a bucket")
@@ -182,6 +183,16 @@ macro_rules! define_bucket_core {
         K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
+        self.btree.pending_row = Some(row.cheap_clone());
+        self.insert_pending_in_place::<Pk, K>(pk)
+      }
+
+      fn insert_pending_in_place<Pk, K>(&mut self, pk: &K) -> Option<Row>
+      where
+        Pk: PrimaryKey<Row>,
+        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        Row: CheapClone,
+      {
         let bucket = self.bucket.as_mut().expect("staged bucket present");
         match &mut bucket.inner {
           BucketInner::Single(existing) => {
@@ -189,7 +200,6 @@ macro_rules! define_bucket_core {
               let existing_pk = Pk::extract(existing);
               cmp_radix_pair(&*existing_pk, pk)
             };
-            self.btree.pending_row = Some(row.cheap_clone());
             let new_row = self.btree.pending_row.take().expect("staged incoming row");
             let Some(BucketCore {
               inner: BucketInner::Single(existing),
@@ -221,7 +231,6 @@ macro_rules! define_bucket_core {
               let r_pk = Pk::extract(r);
               cmp_radix_pair(&*r_pk, pk)
             });
-            self.btree.pending_row = Some(row.cheap_clone());
             match search {
               Ok(idx) => {
                 if let Some(vec) = $ptr::get_mut(rows) {
@@ -297,7 +306,7 @@ macro_rules! define_bucket_core {
             }
           }
           BucketInner::Tree(tree) => {
-            if let Some((median, right)) = tree.insert_in_place::<Pk, K>(pk, row, &mut self.btree) {
+            if let Some((median, right)) = tree.insert_in_place::<Pk, K>(pk, &mut self.btree) {
               let Some(BucketCore {
                 inner: BucketInner::Tree(tree),
               }) = self.bucket.take()

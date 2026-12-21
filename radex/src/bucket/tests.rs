@@ -471,3 +471,82 @@ fn bucket_and_iter_are_covariant_in_row() {
   let ub = shorten_unsync(crate::unsync::Bucket::single("ok"));
   assert_eq!(shorten_unsync_iter(ub.iter()).next(), Some(&"ok"));
 }
+
+#[test]
+fn public_bucket_insert_moves_owned_row_without_cloning() {
+  use core::cell::Cell;
+  use std::rc::Rc;
+
+  struct CountedRow {
+    id: u64,
+    clones: Rc<Cell<usize>>,
+  }
+
+  impl Clone for CountedRow {
+    fn clone(&self) -> Self {
+      self.clones.set(self.clones.get() + 1);
+      Self {
+        id: self.id,
+        clones: Rc::clone(&self.clones),
+      }
+    }
+  }
+
+  impl CheapClone for CountedRow {}
+
+  struct CountedPk;
+  impl PrimaryKey<CountedRow> for CountedPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &CountedRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  // Sync Bucket: Single -> replace -> Small -> Tree -> replace, all unique -> 0 clones.
+  let sync_clones = Rc::new(Cell::new(0usize));
+  let mk_sync = |id: u64, counter: &Rc<Cell<usize>>| CountedRow {
+    id,
+    clones: Rc::clone(counter),
+  };
+  let mut sb = Bucket::single(mk_sync(1, &sync_clones));
+  sb = sb.insert::<CountedPk, _>(&1u64, mk_sync(1, &sync_clones));
+  assert_eq!(sync_clones.get(), 0);
+  for id in 2..=64u64 {
+    sb = sb.insert::<CountedPk, _>(&id, mk_sync(id, &sync_clones));
+  }
+  assert_eq!(sb.tier(), BucketTier::Small);
+  assert_eq!(sync_clones.get(), 0);
+  // Shared Small: existing rows clone for COW, incoming owned row does not clone.
+  let sb_shared_small = sb.clone();
+  let incoming_small_clones = Rc::new(Cell::new(0usize));
+  let _ = sb_shared_small.insert::<CountedPk, _>(&1000u64, mk_sync(1000, &incoming_small_clones));
+  assert_eq!(incoming_small_clones.get(), 0);
+  // Reset counter and promote unique Small -> Tree and insert/replace in unique Tree.
+  sync_clones.set(0);
+  for id in 65..=96u64 {
+    sb = sb.insert::<CountedPk, _>(&id, mk_sync(id, &sync_clones));
+  }
+  assert_eq!(sb.tier(), BucketTier::Tree);
+  sb = sb.insert::<CountedPk, _>(&50u64, mk_sync(50, &sync_clones));
+  assert_eq!(sync_clones.get(), 0);
+  // Shared Tree: existing path nodes clone for COW, incoming owned row does not clone.
+  let sb_shared_tree = sb.clone();
+  let incoming_tree_clones = Rc::new(Cell::new(0usize));
+  let _ = sb_shared_tree.insert::<CountedPk, _>(&2000u64, mk_sync(2000, &incoming_tree_clones));
+  assert_eq!(incoming_tree_clones.get(), 0);
+
+  // Unsync Bucket: same zero-clone invariant for owned inputs across all tiers.
+  let unsync_clones = Rc::new(Cell::new(0usize));
+  let mut ub = crate::unsync::Bucket::single(mk_sync(1, &unsync_clones));
+  ub = ub.insert::<CountedPk, _>(&1u64, mk_sync(1, &unsync_clones));
+  for id in 2..=96u64 {
+    ub = ub.insert::<CountedPk, _>(&id, mk_sync(id, &unsync_clones));
+  }
+  ub = ub.insert::<CountedPk, _>(&50u64, mk_sync(50, &unsync_clones));
+  assert_eq!(unsync_clones.get(), 0);
+  let ub_shared = ub.clone();
+  let incoming_unsync_clones = Rc::new(Cell::new(0usize));
+  let _ = ub_shared.insert::<CountedPk, _>(&2000u64, mk_sync(2000, &incoming_unsync_clones));
+  assert_eq!(incoming_unsync_clones.get(), 0);
+}

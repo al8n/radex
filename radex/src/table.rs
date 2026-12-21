@@ -253,9 +253,26 @@ pub(crate) fn plan_index_free_removals<'a, Row: 'a, Pk: PrimaryKey<Row>>(
 /// - `Pk`: [`PrimaryKey`] extractor identifying the table's unique primary key.
 /// - `Idx`: secondary index container (defaults to `()`; no bound on the type declaration).
 pub struct Table<Row, Pk: PrimaryKey<Row>, Idx = ()> {
-  primary: Radix<<Pk::Key as RadixKey>::Owned, Row>,
-  indexes: Idx,
+  primary: Option<Radix<<Pk::Key as RadixKey>::Owned, Row>>,
+  indexes: Option<Idx>,
   _marker: PhantomData<fn() -> Pk>,
+}
+
+#[cfg(feature = "std")]
+impl<Row, Pk: PrimaryKey<Row>, Idx> Drop for Table<Row, Pk, Idx> {
+  #[inline]
+  fn drop(&mut self) {
+    let primary_may_panic =
+      core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>();
+    let indexes_may_panic = core::mem::needs_drop::<Idx>();
+    if !primary_may_panic && !indexes_may_panic {
+      return;
+    }
+    if !(primary_may_panic && indexes_may_panic) && !std::thread::panicking() {
+      return;
+    }
+    self.drop_isolated();
+  }
 }
 
 impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Table<Row, Pk, Idx> {
@@ -269,22 +286,55 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   /// Creates an empty table with explicitly constructed secondary indexes.
   pub fn with_indexes(indexes: Idx) -> Self {
     Self {
-      primary: Radix::new(),
-      indexes,
+      primary: Some(Radix::new()),
+      indexes: Some(indexes),
       _marker: PhantomData,
+    }
+  }
+
+  #[inline]
+  fn primary_ref(&self) -> &Radix<<Pk::Key as RadixKey>::Owned, Row> {
+    self.primary.as_ref().expect("active table primary")
+  }
+
+  #[inline]
+  fn indexes_ref(&self) -> &Idx {
+    self.indexes.as_ref().expect("active table indexes")
+  }
+
+  #[cfg(feature = "std")]
+  #[cold]
+  #[inline(never)]
+  fn drop_isolated(&mut self) {
+    let mut first_panic = None;
+    if let Some(primary) = self.primary.take() {
+      crate::catch_first_panic(&mut first_panic, || drop(primary));
+    }
+    if let Some(indexes) = self.indexes.take() {
+      crate::catch_first_panic(&mut first_panic, || drop(indexes));
+    }
+    if let Some(payload) = first_panic {
+      if std::thread::panicking() {
+        crate::drop_panic_payload(payload);
+      } else {
+        std::panic::resume_unwind(payload);
+      }
     }
   }
 
   /// Returns the number of rows stored in this table.
   #[inline]
   pub const fn len(&self) -> usize {
-    self.primary.len()
+    match &self.primary {
+      Some(primary) => primary.len(),
+      None => 0,
+    }
   }
 
   /// Returns `true` if the table contains no rows.
   #[inline]
   pub const fn is_empty(&self) -> bool {
-    self.primary.is_empty()
+    self.len() == 0
   }
 
   /// Looks up a row by its primary key using any compatible [`QueryKey`].
@@ -293,31 +343,31 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    self.primary.get(pk.as_query_key())
+    self.primary_ref().get(pk.as_query_key())
   }
 
   /// Returns the row with the smallest primary key, or `None` if the table is empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
-    self.primary.minimum().map(|(_, row)| row)
+    self.primary_ref().minimum().map(|(_, row)| row)
   }
 
   /// Returns the row with the largest primary key, or `None` if the table is empty.
   #[inline]
   pub fn last(&self) -> Option<&Row> {
-    self.primary.maximum().map(|(_, row)| row)
+    self.primary_ref().maximum().map(|(_, row)| row)
   }
 
   /// Iterates over every row in the table in ascending primary-key order.
   #[inline]
   pub fn iter(&self) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row> {
-    RowIter::values(self.primary.values())
+    RowIter::values(self.primary_ref().values())
   }
 
   /// Iterates over every row in the table in descending primary-key order.
   #[inline]
   pub fn iter_rev(&self) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row> {
-    RowIter::values_rev(self.primary.values_rev())
+    RowIter::values_rev(self.primary_ref().values_rev())
   }
 
   /// Iterates over all rows whose primary key starts with `prefix` (inclusive of exact matches),
@@ -327,7 +377,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    RowIter::descendants(self.primary.descendants_inclusive(prefix.as_query_key()))
+    RowIter::descendants(
+      self
+        .primary_ref()
+        .descendants_inclusive(prefix.as_query_key()),
+    )
   }
 
   /// Iterates over all rows whose primary key starts with `prefix` (inclusive of exact matches),
@@ -338,7 +392,8 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
     Q: QueryKey<Pk::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
-    RowIter::descendants_rev(self.primary.descendants_rev(q), self.primary.get(q))
+    let primary = self.primary_ref();
+    RowIter::descendants_rev(primary.descendants_rev(q), primary.get(q))
   }
 
   /// Iterates over all rows whose primary key is `>= lower`, in ascending primary-key order.
@@ -347,7 +402,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    RowIter::range(self.primary.seek_lower_bound(lower.as_query_key()))
+    RowIter::range(self.primary_ref().seek_lower_bound(lower.as_query_key()))
   }
 
   /// Iterates over all rows whose primary key is `<= upper`, in descending primary-key order.
@@ -359,7 +414,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    RowIter::range_rev(self.primary.seek_reverse_lower_bound(upper.as_query_key()))
+    RowIter::range_rev(
+      self
+        .primary_ref()
+        .seek_reverse_lower_bound(upper.as_query_key()),
+    )
   }
 
   /// Returns the row whose primary key is the longest prefix of `key` (inclusive of exact match).
@@ -368,7 +427,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    self.primary.get_ancestor(key.as_query_key())
+    self.primary_ref().get_ancestor(key.as_query_key())
   }
 
   /// Arms a [`Watch`] on `pk` using any compatible [`QueryKey`].
@@ -379,7 +438,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    self.primary.watch(pk.as_query_key())
+    self.primary_ref().watch(pk.as_query_key())
   }
 
   /// Looks up `pk` and arms a [`Watch`] against the same immutable snapshot in one call.
@@ -390,7 +449,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    let (value, watch) = self.primary.get_watch(pk.as_query_key());
+    let (value, watch) = self.primary_ref().get_watch(pk.as_query_key());
     Watched::new(value, watch)
   }
 
@@ -402,7 +461,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
-    self.primary.watch_prefix(prefix.as_query_key())
+    self.primary_ref().watch_prefix(prefix.as_query_key())
   }
 
   /// Iterates over rows whose primary key starts with `prefix` and arms a prefix [`Watch`] against
@@ -418,9 +477,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
     Q: QueryKey<Pk::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
-    let watch = self.primary.watch_prefix(q);
+    let primary = self.primary_ref();
+    let watch = primary.watch_prefix(q);
     Watched::new(
-      RowIter::descendants(self.primary.descendants_inclusive(q)),
+      RowIter::descendants(primary.descendants_inclusive(q)),
       watch,
     )
   }
@@ -431,19 +491,19 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   #[inline]
   pub fn watch_all(&self) -> Watch {
     let empty: &[<Pk::Key as RadixKey>::Owned] = &[];
-    self.primary.watch_prefix(empty)
+    self.primary_ref().watch_prefix(empty)
   }
 
   /// Returns a shared reference to the underlying primary-key radix trie.
   #[inline]
   pub fn primary(&self) -> &Radix<<Pk::Key as RadixKey>::Owned, Row> {
-    &self.primary
+    self.primary_ref()
   }
 
   /// Returns a shared reference to the table's typed secondary indexes.
   #[inline]
   pub fn indexes(&self) -> &Idx {
-    &self.indexes
+    self.indexes_ref()
   }
 }
 
@@ -459,6 +519,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Table<Row, Pk, Idx> {
   {
     TableTxn {
       inner: Some(TxnInner::Clean(self.clone())),
+      staging: TxnStaging::new(),
       invalidated: false,
     }
   }
@@ -468,8 +529,8 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Table<Row, Pk, Idx> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   pub fn notify_changes_since(&self, old: &Self) {
-    self.primary.notify_changes_since(&old.primary);
-    self.indexes.notify_changes_since(&old.indexes);
+    self.primary_ref().notify_changes_since(old.primary_ref());
+    self.indexes_ref().notify_changes_since(old.indexes_ref());
   }
 }
 
@@ -499,8 +560,8 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Clone> Clone for Table<Row, Pk, Idx> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
-      primary: self.primary.clone(),
-      indexes: self.indexes.clone(),
+      primary: Some(self.primary_ref().clone()),
+      indexes: Some(self.indexes_ref().clone()),
       _marker: PhantomData,
     }
   }
@@ -515,40 +576,119 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx> {
   }
 }
 
-/// Retained pre-deletion trie snapshots and displaced rows kept alive until transaction teardown
-/// or after writer-lock release on commit.
-struct DeferredCleanup<C, Row> {
-  #[cfg(feature = "watch")]
-  base_primary: Option<Radix<C, Row>>,
-  /// Single displaced/removed row held inline during fallible secondary-index maintenance so
-  /// normal updates and point removals avoid heap allocation.
-  pending_row: Option<Row>,
-  deferred_roots: Vec<Radix<C, Row>>,
+/// Transaction-owned staging for incoming/removed rows and clean-table validation candidates so
+/// neither rejected validations nor Phase 1 panics drop user values under an outer writer lock.
+pub(crate) struct TxnStaging<Row, IdxTxn> {
+  pub(crate) pending_row: Option<Row>,
   deferred_rows: Vec<Row>,
+  pub(crate) pending_candidate: Option<IdxTxn>,
+  deferred_candidates: Vec<IdxTxn>,
 }
 
-impl<C, Row> DeferredCleanup<C, Row> {
+impl<Row, IdxTxn> TxnStaging<Row, IdxTxn> {
   #[inline]
-  fn from_primary(primary: &Radix<C, Row>) -> Self {
-    #[cfg(not(feature = "watch"))]
-    let _ = primary;
+  pub(crate) const fn new() -> Self {
     Self {
-      #[cfg(feature = "watch")]
-      base_primary: Some(primary.clone()),
       pending_row: None,
-      deferred_roots: Vec::new(),
       deferred_rows: Vec::new(),
+      pending_candidate: None,
+      deferred_candidates: Vec::new(),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn stage_row(&mut self, row: Row) -> &Row {
+    if let Some(prev) = self.pending_row.replace(row)
+      && core::mem::needs_drop::<Row>()
+    {
+      self.deferred_rows.push(prev);
+    }
+    self.pending_row.as_ref().expect("staged row")
+  }
+
+  #[inline]
+  pub(crate) fn take_pending_row(&mut self) -> Row {
+    self.pending_row.take().expect("staged row")
+  }
+
+  #[inline]
+  pub(crate) fn stage_candidate(&mut self, candidate: IdxTxn) {
+    if let Some(prev) = self.pending_candidate.replace(candidate)
+      && core::mem::needs_drop::<IdxTxn>()
+    {
+      self.deferred_candidates.push(prev);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn defer_pending_candidate(&mut self) {
+    if let Some(candidate) = self.pending_candidate.take()
+      && core::mem::needs_drop::<IdxTxn>()
+    {
+      self.deferred_candidates.push(candidate);
     }
   }
 
   #[cfg(feature = "std")]
   #[inline]
-  fn is_empty(&self) -> bool {
-    #[cfg(feature = "watch")]
-    if self.base_primary.is_some() {
-      return false;
+  pub(crate) fn is_empty(&self) -> bool {
+    self.pending_row.is_none()
+      && self.deferred_rows.is_empty()
+      && self.pending_candidate.is_none()
+      && self.deferred_candidates.is_empty()
+  }
+
+  #[cfg(feature = "std")]
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn drop_isolated(&mut self, first_panic: &mut Option<crate::PanicPayload>) {
+    if let Some(row) = self.pending_row.take() {
+      crate::catch_first_panic(first_panic, || drop(row));
     }
-    self.pending_row.is_none() && self.deferred_rows.is_empty() && self.deferred_roots.is_empty()
+    while let Some(row) = self.deferred_rows.pop() {
+      crate::catch_first_panic(first_panic, || drop(row));
+    }
+    if let Some(candidate) = self.pending_candidate.take() {
+      crate::catch_first_panic(first_panic, || drop(candidate));
+    }
+    while let Some(candidate) = self.deferred_candidates.pop() {
+      crate::catch_first_panic(first_panic, || drop(candidate));
+    }
+  }
+}
+
+/// Retained base table snapshot, pre-deletion trie snapshots, and displaced rows kept alive until
+/// transaction teardown or after writer-lock release on commit.
+struct DeferredCleanup<Row, Pk: PrimaryKey<Row>, Idx> {
+  _base_table: Option<Table<Row, Pk, Idx>>,
+  deferred_roots: Vec<Radix<<Pk::Key as RadixKey>::Owned, Row>>,
+  deferred_rows: Vec<Row>,
+}
+
+impl<Row, Pk: PrimaryKey<Row>, Idx> DeferredCleanup<Row, Pk, Idx> {
+  #[inline]
+  fn from_base(base_table: Table<Row, Pk, Idx>) -> Self {
+    Self {
+      _base_table: Some(base_table),
+      deferred_roots: Vec::new(),
+      deferred_rows: Vec::new(),
+    }
+  }
+
+  #[cfg(feature = "watch")]
+  #[inline]
+  fn base_primary(&self) -> &Radix<<Pk::Key as RadixKey>::Owned, Row> {
+    self
+      ._base_table
+      .as_ref()
+      .expect("base table snapshot present")
+      .primary_ref()
+  }
+
+  #[cfg(feature = "std")]
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self._base_table.is_none() && self.deferred_rows.is_empty() && self.deferred_roots.is_empty()
   }
 
   #[cfg(feature = "std")]
@@ -556,18 +696,14 @@ impl<C, Row> DeferredCleanup<C, Row> {
   #[inline(never)]
   fn drop_non_empty(&mut self) {
     let mut first_panic = None;
-    if let Some(row) = self.pending_row.take() {
-      crate::catch_first_panic(&mut first_panic, || drop(row));
-    }
     while let Some(row) = self.deferred_rows.pop() {
       crate::catch_first_panic(&mut first_panic, || drop(row));
     }
     while let Some(root) = self.deferred_roots.pop() {
       crate::catch_first_panic(&mut first_panic, || drop(root));
     }
-    #[cfg(feature = "watch")]
-    if let Some(base_primary) = self.base_primary.take() {
-      crate::catch_first_panic(&mut first_panic, || drop(base_primary));
+    if let Some(base_table) = self._base_table.take() {
+      crate::catch_first_panic(&mut first_panic, || drop(base_table));
     }
     if let Some(payload) = first_panic {
       if std::thread::panicking() {
@@ -580,7 +716,7 @@ impl<C, Row> DeferredCleanup<C, Row> {
 }
 
 #[cfg(feature = "std")]
-impl<C, Row> Drop for DeferredCleanup<C, Row> {
+impl<Row, Pk: PrimaryKey<Row>, Idx> Drop for DeferredCleanup<Row, Pk, Idx> {
   #[inline]
   fn drop(&mut self) {
     if !self.is_empty() {
@@ -592,7 +728,7 @@ impl<C, Row> Drop for DeferredCleanup<C, Row> {
 struct DirtyState<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
   primary: RadixTxn<<Pk::Key as RadixKey>::Owned, Row>,
   indexes: Idx::Txn,
-  cleanup: DeferredCleanup<<Pk::Key as RadixKey>::Owned, Row>,
+  cleanup: DeferredCleanup<Row, Pk, Idx>,
 }
 
 enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
@@ -603,7 +739,7 @@ enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
     _dropped_primary: Option<RadixTxn<<Pk::Key as RadixKey>::Owned, Row>>,
     _committed: Table<Row, Pk, Idx>,
     _indexes: Option<Idx::Txn>,
-    _cleanup: Option<DeferredCleanup<<Pk::Key as RadixKey>::Owned, Row>>,
+    _cleanup: Option<DeferredCleanup<Row, Pk, Idx>>,
   },
 }
 
@@ -613,6 +749,7 @@ enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
 /// [`commit`](Self::commit). Reads through [`get`](Self::get) observe staged uncommitted writes.
 pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> = ()> {
   inner: Option<TxnInner<Row, Pk, Idx>>,
+  staging: TxnStaging<Row, Idx::Txn>,
   /// Set while mutating primary and secondary indexes so a panic mid-mutation renders the
   /// transaction uncommittable without moving or dropping previously staged rows while the
   /// outer writer lock is still held.
@@ -622,39 +759,43 @@ pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> = ()> {
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
-fn drop_txn_inner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
-  inner: TxnInner<Row, Pk, Idx>,
+fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
+  inner: Option<TxnInner<Row, Pk, Idx>>,
+  staging: &mut TxnStaging<Row, Idx::Txn>,
 ) {
   let mut first_panic = None;
-  match inner {
-    TxnInner::Clean(table) => {
-      crate::catch_first_panic(&mut first_panic, || drop(table));
-    }
-    TxnInner::Dirty(DirtyState {
-      primary,
-      indexes,
-      cleanup,
-    }) => {
-      crate::catch_first_panic(&mut first_panic, || drop(primary));
-      crate::catch_first_panic(&mut first_panic, || drop(indexes));
-      crate::catch_first_panic(&mut first_panic, || drop(cleanup));
-    }
-    TxnInner::Committed {
-      #[cfg(feature = "watch")]
-      _dropped_primary,
-      _committed,
-      _indexes,
-      _cleanup,
-    } => {
-      // Drop `_dropped_primary` before `_cleanup` so any retained `base` root stays referenced by
-      // `_cleanup` and all row destructors run through `_cleanup`.
-      #[cfg(feature = "watch")]
-      crate::catch_first_panic(&mut first_panic, || drop(_dropped_primary));
-      crate::catch_first_panic(&mut first_panic, || drop(_committed));
-      crate::catch_first_panic(&mut first_panic, || drop(_indexes));
-      crate::catch_first_panic(&mut first_panic, || drop(_cleanup));
+  if let Some(inner) = inner {
+    match inner {
+      TxnInner::Clean(table) => {
+        crate::catch_first_panic(&mut first_panic, || drop(table));
+      }
+      TxnInner::Dirty(DirtyState {
+        primary,
+        indexes,
+        cleanup,
+      }) => {
+        crate::catch_first_panic(&mut first_panic, || drop(primary));
+        crate::catch_first_panic(&mut first_panic, || drop(indexes));
+        crate::catch_first_panic(&mut first_panic, || drop(cleanup));
+      }
+      TxnInner::Committed {
+        #[cfg(feature = "watch")]
+        _dropped_primary,
+        _committed,
+        _indexes,
+        _cleanup,
+      } => {
+        // Drop `_dropped_primary` before `_cleanup` so any retained `base` root stays referenced by
+        // `_cleanup` and all row destructors run through `_cleanup`.
+        #[cfg(feature = "watch")]
+        crate::catch_first_panic(&mut first_panic, || drop(_dropped_primary));
+        crate::catch_first_panic(&mut first_panic, || drop(_committed));
+        crate::catch_first_panic(&mut first_panic, || drop(_indexes));
+        crate::catch_first_panic(&mut first_panic, || drop(_cleanup));
+      }
     }
   }
+  staging.drop_isolated(&mut first_panic);
   if let Some(payload) = first_panic {
     if std::thread::panicking() {
       crate::drop_panic_payload(payload);
@@ -668,9 +809,18 @@ fn drop_txn_inner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
 impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Drop for TableTxn<Row, Pk, Idx> {
   #[inline]
   fn drop(&mut self) {
-    if let Some(inner) = self.inner.take() {
-      drop_txn_inner(inner);
+    if !core::mem::needs_drop::<Row>()
+      && !core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>()
+      && !core::mem::needs_drop::<Idx>()
+      && !core::mem::needs_drop::<Idx::Txn>()
+    {
+      return;
     }
+    if self.inner.is_none() && self.staging.is_empty() {
+      return;
+    }
+    let inner = self.inner.take();
+    drop_txn_parts(inner, &mut self.staging);
   }
 }
 
@@ -744,7 +894,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       txn_invalidated();
     }
     match self.inner.as_ref() {
-      Some(TxnInner::Clean(table)) => RowIter::values(table.primary.values()),
+      Some(TxnInner::Clean(table)) => RowIter::values(table.primary_ref().values()),
       Some(TxnInner::Dirty(dirty)) => RowIter::values(dirty.primary.values()),
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
     }
@@ -762,7 +912,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     let q = prefix.as_query_key();
     match self.inner.as_ref() {
-      Some(TxnInner::Clean(table)) => RowIter::descendants(table.primary.descendants_inclusive(q)),
+      Some(TxnInner::Clean(table)) => {
+        RowIter::descendants(table.primary_ref().descendants_inclusive(q))
+      }
       Some(TxnInner::Dirty(dirty)) => RowIter::descendants(dirty.primary.descendants_inclusive(q)),
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
     }
@@ -780,7 +932,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     let q = key.as_query_key();
     match self.inner.as_ref() {
-      Some(TxnInner::Clean(table)) => table.primary.get_ancestor(q),
+      Some(TxnInner::Clean(table)) => table.primary_ref().get_ancestor(q),
       Some(TxnInner::Dirty(dirty)) => dirty.primary.get_ancestor(q),
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
     }
@@ -791,13 +943,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       txn_invalidated();
     }
     if let Some(TxnInner::Clean(table)) = &self.inner {
-      let primary = table.primary.txn();
-      let indexes = table.indexes.begin();
-      let cleanup = DeferredCleanup::from_primary(&table.primary);
+      let primary = table.primary_ref().txn();
+      let indexes = table.indexes_ref().begin();
+      let Some(TxnInner::Clean(base_table)) = self.inner.take() else {
+        unreachable!()
+      };
       self.inner = Some(TxnInner::Dirty(DirtyState {
         primary,
         indexes,
-        cleanup,
+        cleanup: DeferredCleanup::from_base(base_table),
       }));
     }
     match self.inner.as_mut() {
@@ -810,28 +964,29 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
   }
 
-  fn ensure_dirty_with_indexes_mut(&mut self, indexes: Idx::Txn) -> &mut DirtyState<Row, Pk, Idx> {
+  fn promote_clean_with_staged_candidate(&mut self) {
     if self.invalidated {
       txn_invalidated();
     }
-    match &self.inner {
-      Some(TxnInner::Clean(table)) => {
-        let primary = table.primary.txn();
-        let cleanup = DeferredCleanup::from_primary(&table.primary);
-        self.inner = Some(TxnInner::Dirty(DirtyState {
-          primary,
-          indexes,
-          cleanup,
-        }));
-      }
+    let primary = match &self.inner {
+      Some(TxnInner::Clean(table)) => table.primary_ref().txn(),
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
       Some(TxnInner::Dirty(_)) => unreachable!(),
-    }
+    };
+    let Some(TxnInner::Clean(base_table)) = self.inner.take() else {
+      unreachable!()
+    };
+    let indexes = self
+      .staging
+      .pending_candidate
+      .take()
+      .expect("staged validation candidate");
+    self.inner = Some(TxnInner::Dirty(DirtyState {
+      primary,
+      indexes,
+      cleanup: DeferredCleanup::from_base(base_table),
+    }));
     self.invalidated = true;
-    match self.inner.as_mut() {
-      Some(TxnInner::Dirty(dirty)) => dirty,
-      Some(TxnInner::Clean(_) | TxnInner::Committed { .. }) | None => unreachable!(),
-    }
   }
 
   /// Atomically inserts or replaces a row, keeping primary and all secondary indexes consistent.
@@ -843,59 +998,105 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   where
     Row: CheapClone,
   {
+    self.staging.stage_row(row);
     if self.invalidated {
       txn_invalidated();
     }
     let pk_owned: Vec<<Pk::Key as RadixKey>::Owned> = {
-      let pk = Pk::extract(&row);
+      let row_ref = self
+        .staging
+        .pending_row
+        .as_ref()
+        .expect("staged incoming row");
+      let pk = Pk::extract(row_ref);
       pk.components().map(Pk::Key::to_owned).collect()
     };
-    let validation = match self.inner.as_ref() {
+    let (has_pending_candidate, is_update) = match self.inner.as_ref() {
       Some(TxnInner::Clean(table)) => {
         if Idx::SUPPORTS_CLEAN_VALIDATION {
-          match table.primary.get(pk_owned.as_slice()) {
+          let row_ref = self
+            .staging
+            .pending_row
+            .as_ref()
+            .expect("staged incoming row");
+          let res = match table.primary_ref().get(pk_owned.as_slice()) {
             Some(old) => table
-              .indexes
-              .validate_update_clean(&pk_owned, old, &row)
-              .map(|()| (None, true)),
+              .indexes_ref()
+              .validate_update_clean(&pk_owned, old, row_ref)
+              .map(|()| (false, true)),
             None => table
-              .indexes
-              .validate_insert_clean(&pk_owned, &row)
-              .map(|()| (None, false)),
+              .indexes_ref()
+              .validate_insert_clean(&pk_owned, row_ref)
+              .map(|()| (false, false)),
+          };
+          match res {
+            Ok(outcome) => outcome,
+            Err(kind) => return Err(InsertError::new(self.staging.take_pending_row(), kind)),
           }
         } else {
-          let candidate = table.indexes.begin();
-          match table.primary.get(pk_owned.as_slice()) {
-            Some(old) => Idx::validate_update(&candidate, &pk_owned, old, &row)
-              .map(|()| (Some(candidate), true)),
-            None => {
-              Idx::validate_insert(&candidate, &pk_owned, &row).map(|()| (Some(candidate), false))
+          let candidate = table.indexes_ref().begin();
+          self.staging.stage_candidate(candidate);
+          let cand_ref = self
+            .staging
+            .pending_candidate
+            .as_ref()
+            .expect("staged validation candidate");
+          let row_ref = self
+            .staging
+            .pending_row
+            .as_ref()
+            .expect("staged incoming row");
+          let res = match table.primary_ref().get(pk_owned.as_slice()) {
+            Some(old) => {
+              Idx::validate_update(cand_ref, &pk_owned, old, row_ref).map(|()| (true, true))
+            }
+            None => Idx::validate_insert(cand_ref, &pk_owned, row_ref).map(|()| (true, false)),
+          };
+          match res {
+            Ok(outcome) => outcome,
+            Err(kind) => {
+              self.staging.defer_pending_candidate();
+              return Err(InsertError::new(self.staging.take_pending_row(), kind));
             }
           }
         }
       }
-      Some(TxnInner::Dirty(dirty)) => match dirty.primary.get(pk_owned.as_slice()) {
-        Some(old) => {
-          Idx::validate_update(&dirty.indexes, &pk_owned, old, &row).map(|()| (None, true))
+      Some(TxnInner::Dirty(dirty)) => {
+        let row_ref = self
+          .staging
+          .pending_row
+          .as_ref()
+          .expect("staged incoming row");
+        let res = match dirty.primary.get(pk_owned.as_slice()) {
+          Some(old) => {
+            Idx::validate_update(&dirty.indexes, &pk_owned, old, row_ref).map(|()| (false, true))
+          }
+          None => Idx::validate_insert(&dirty.indexes, &pk_owned, row_ref).map(|()| (false, false)),
+        };
+        match res {
+          Ok(outcome) => outcome,
+          Err(kind) => return Err(InsertError::new(self.staging.take_pending_row(), kind)),
         }
-        None => Idx::validate_insert(&dirty.indexes, &pk_owned, &row).map(|()| (None, false)),
-      },
+      }
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
     };
-    let (pending_indexes, is_update) = match validation {
-      Ok(res) => res,
-      Err(kind) => return Err(InsertError::new(row, kind)),
-    };
 
-    let DirtyState {
-      primary,
-      indexes,
-      cleanup,
-    } = match pending_indexes {
-      Some(indexes_txn) => self.ensure_dirty_with_indexes_mut(indexes_txn),
-      None => self.ensure_dirty_mut(),
+    if has_pending_candidate {
+      self.promote_clean_with_staged_candidate();
+    } else {
+      let _ = self.ensure_dirty_mut();
+    }
+    let Some(TxnInner::Dirty(DirtyState {
+      primary, indexes, ..
+    })) = self.inner.as_mut()
+    else {
+      unreachable!()
     };
-    let new_ref = cleanup.pending_row.insert(row);
+    let new_ref = self
+      .staging
+      .pending_row
+      .as_ref()
+      .expect("staged incoming row");
     if is_update {
       let old_ref = primary
         .get(pk_owned.as_slice())
@@ -904,7 +1105,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     } else {
       Idx::apply_insert(indexes, &pk_owned, new_ref);
     }
-    let row = cleanup.pending_row.take().expect("pending inserted row");
+    let row = self.staging.take_pending_row();
     let displaced = primary.insert(pk_owned.as_slice(), row);
     self.invalidated = false;
     Ok(displaced)
@@ -922,29 +1123,31 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let pk = pk.as_query_key();
     match self.inner.as_ref() {
       Some(TxnInner::Clean(table)) => {
-        table.primary.get(pk)?;
+        table.primary_ref().get(pk)?;
       }
       Some(TxnInner::Dirty(dirty)) => {
         dirty.primary.get(pk)?;
       }
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
     }
-    let DirtyState {
-      primary,
-      indexes,
-      cleanup,
-    } = self.ensure_dirty_mut();
+    let _ = self.ensure_dirty_mut();
+    let Some(TxnInner::Dirty(DirtyState {
+      primary, indexes, ..
+    })) = self.inner.as_mut()
+    else {
+      unreachable!()
+    };
     let old = primary.remove(pk);
     if Idx::NEEDS_PER_ROW_REMOVE
       && let Some(old_row) = old
     {
-      let old_ref = cleanup.pending_row.insert(old_row);
+      let old_ref = self.staging.stage_row(old_row);
       let old_pk: Vec<<Pk::Key as RadixKey>::Owned> = {
         let extracted = Pk::extract(old_ref);
         extracted.components().map(Pk::Key::to_owned).collect()
       };
       Idx::remove(indexes, &old_pk, old_ref);
-      let removed = cleanup.pending_row.take();
+      let removed = Some(self.staging.take_pending_row());
       self.invalidated = false;
       return removed;
     }
@@ -967,7 +1170,12 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let q = prefix.as_query_key();
     match self.inner.as_ref() {
       Some(TxnInner::Clean(table)) => {
-        if table.primary.descendants_inclusive(q).next().is_none() {
+        if table
+          .primary_ref()
+          .descendants_inclusive(q)
+          .next()
+          .is_none()
+        {
           return 0;
         }
       }
@@ -983,14 +1191,12 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       indexes,
       cleanup,
     } = self.ensure_dirty_mut();
+    let needs_root_defer =
+      core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>();
     let removed_count = if !Idx::NEEDS_PER_ROW_REMOVE {
-      if core::mem::needs_drop::<Row>() {
+      if needs_root_defer {
         #[cfg(feature = "watch")]
-        let placeholder = cleanup
-          .base_primary
-          .as_ref()
-          .expect("base primary snapshot present")
-          .txn();
+        let placeholder = cleanup.base_primary().txn();
         #[cfg(not(feature = "watch"))]
         let placeholder = Radix::new().txn();
         let snap = core::mem::replace(primary, placeholder).commit();
@@ -1000,17 +1206,13 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       primary.delete_prefix(q)
     } else {
       #[cfg(feature = "watch")]
-      let placeholder = cleanup
-        .base_primary
-        .as_ref()
-        .expect("base primary snapshot present")
-        .txn();
+      let placeholder = cleanup.base_primary().txn();
       #[cfg(not(feature = "watch"))]
       let placeholder = Radix::new().txn();
       let snap = core::mem::replace(primary, placeholder).commit();
       *primary = snap.txn();
       let mut pk_buf = Vec::new();
-      if core::mem::needs_drop::<Row>() {
+      if needs_root_defer {
         cleanup.deferred_roots.push(snap);
         let snap_ref = cleanup
           .deferred_roots
@@ -1051,10 +1253,12 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     if self.invalidated {
       txn_invalidated();
     }
+    let needs_root_defer =
+      core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>();
     if !Idx::NEEDS_PER_ROW_REMOVE {
       let plan = match self.inner.as_ref() {
         Some(TxnInner::Clean(table)) => {
-          plan_index_free_removals::<Row, Pk>(table.primary.values(), predicate)
+          plan_index_free_removals::<Row, Pk>(table.primary_ref().values(), predicate)
         }
         Some(TxnInner::Dirty(dirty)) => {
           plan_index_free_removals::<Row, Pk>(dirty.primary.values(), predicate)
@@ -1068,13 +1272,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             primary, cleanup, ..
           } = self.ensure_dirty_mut();
           let count = primary.len();
-          if core::mem::needs_drop::<Row>() {
+          if needs_root_defer {
             #[cfg(feature = "watch")]
-            let fresh = cleanup
-              .base_primary
-              .as_ref()
-              .expect("base primary snapshot present")
-              .txn();
+            let fresh = cleanup.base_primary().txn();
             #[cfg(not(feature = "watch"))]
             let fresh = Radix::new().txn();
             let old_snap = core::mem::replace(primary, fresh).commit();
@@ -1088,13 +1288,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           let DirtyState {
             primary, cleanup, ..
           } = self.ensure_dirty_mut();
-          if core::mem::needs_drop::<Row>() {
+          if needs_root_defer {
             #[cfg(feature = "watch")]
-            let placeholder = cleanup
-              .base_primary
-              .as_ref()
-              .expect("base primary snapshot present")
-              .txn();
+            let placeholder = cleanup.base_primary().txn();
             #[cfg(not(feature = "watch"))]
             let placeholder = Radix::new().txn();
             let snap = core::mem::replace(primary, placeholder).commit();
@@ -1124,7 +1320,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
 
     let keys_to_remove: Vec<Vec<<Pk::Key as RadixKey>::Owned>> = match self.inner.as_ref() {
       Some(TxnInner::Clean(table)) => table
-        .primary
+        .primary_ref()
         .values()
         .filter(|row| predicate(row))
         .map(|row| {
@@ -1198,24 +1394,22 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       indexes,
       cleanup,
     } = self.ensure_dirty_mut();
-    if !Idx::NEEDS_PER_ROW_REMOVE && !core::mem::needs_drop::<Row>() {
+    let needs_root_defer =
+      core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>();
+    if !Idx::NEEDS_PER_ROW_REMOVE && !needs_root_defer {
       let removed_count = primary.len();
       primary.clear();
       self.invalidated = false;
       return removed_count;
     }
     #[cfg(feature = "watch")]
-    let fresh = cleanup
-      .base_primary
-      .as_ref()
-      .expect("base primary snapshot present")
-      .txn();
+    let fresh = cleanup.base_primary().txn();
     #[cfg(not(feature = "watch"))]
     let fresh = Radix::new().txn();
     let old_snap = core::mem::replace(primary, fresh).commit();
     primary.clear();
     let removed_count = old_snap.len();
-    if core::mem::needs_drop::<Row>() {
+    if needs_root_defer {
       cleanup.deferred_roots.push(old_snap);
       if Idx::NEEDS_PER_ROW_REMOVE {
         let old_snap_ref = cleanup
@@ -1259,6 +1453,20 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         let Some(TxnInner::Clean(table)) = self.inner.take() else {
           unreachable!()
         };
+        #[cfg(feature = "std")]
+        if !self.staging.is_empty() {
+          let mut first_panic = None;
+          self.staging.drop_isolated(&mut first_panic);
+          if let Some(payload) = first_panic {
+            if std::thread::panicking() {
+              crate::drop_panic_payload(payload);
+            } else {
+              let mut resume = Some(payload);
+              crate::catch_first_panic(&mut resume, || drop(table));
+              std::panic::resume_unwind(resume.expect("first panic payload preserved"));
+            }
+          }
+        }
         table
       }
       Some(TxnInner::Dirty(dirty)) => {
@@ -1274,30 +1482,45 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         };
         #[cfg(feature = "watch")]
         let (committed_primary, dropped_primary) =
-          if primary.is_empty() && cleanup.base_primary.as_ref().is_some_and(Radix::is_empty) {
-            (
-              cleanup
-                .base_primary
-                .as_ref()
-                .expect("base primary snapshot present")
-                .clone(),
-              Some(primary),
-            )
+          if primary.is_empty() && cleanup.base_primary().is_empty() {
+            (cleanup.base_primary().clone(), Some(primary))
           } else {
             (primary.commit(), None)
           };
         #[cfg(not(feature = "watch"))]
         let committed_primary = primary.commit();
         let committed = Table {
-          primary: committed_primary,
-          indexes: committed_indexes,
+          primary: Some(committed_primary),
+          indexes: Some(committed_indexes),
           _marker: PhantomData,
         };
-        let _cleanup = cleanup;
-        let _indexes = indexes;
-        #[cfg(feature = "watch")]
-        let _dropped_primary = dropped_primary;
-        self.invalidated = false;
+        #[cfg(feature = "std")]
+        {
+          let mut first_panic = None;
+          #[cfg(feature = "watch")]
+          crate::catch_first_panic(&mut first_panic, || drop(dropped_primary));
+          crate::catch_first_panic(&mut first_panic, || drop(indexes));
+          crate::catch_first_panic(&mut first_panic, || drop(cleanup));
+          self.staging.drop_isolated(&mut first_panic);
+          self.invalidated = false;
+          if let Some(payload) = first_panic {
+            if std::thread::panicking() {
+              crate::drop_panic_payload(payload);
+            } else {
+              let mut resume = Some(payload);
+              crate::catch_first_panic(&mut resume, || drop(committed));
+              std::panic::resume_unwind(resume.expect("first panic payload preserved"));
+            }
+          }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+          let _cleanup = cleanup;
+          let _indexes = indexes;
+          #[cfg(feature = "watch")]
+          let _dropped_primary = dropped_primary;
+          self.invalidated = false;
+        }
         committed
       }
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
@@ -1345,25 +1568,18 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         };
         #[cfg(feature = "watch")]
         let (committed_primary, dropped_primary) =
-          if primary.is_empty() && cleanup.base_primary.as_ref().is_some_and(Radix::is_empty) {
+          if primary.is_empty() && cleanup.base_primary().is_empty() {
             // Net None -> None transition: carry `base_primary`'s exact empty-epoch watch slot
             // regardless of intermediate snapshot swaps during bulk deletions.
-            (
-              cleanup
-                .base_primary
-                .as_ref()
-                .expect("base primary snapshot present")
-                .clone(),
-              Some(primary),
-            )
+            (cleanup.base_primary().clone(), Some(primary))
           } else {
             (primary.commit(), None)
           };
         #[cfg(not(feature = "watch"))]
         let committed_primary = primary.commit();
         let committed = Table {
-          primary: committed_primary,
-          indexes: committed_indexes,
+          primary: Some(committed_primary),
+          indexes: Some(committed_indexes),
           _marker: PhantomData,
         };
         self.inner = Some(TxnInner::Committed {
