@@ -107,7 +107,7 @@ macro_rules! define_bucket_core {
         }
       }
 
-      pub(crate) fn insert<Pk, K>(self, pk: &K, row: Row) -> Self
+      pub(crate) fn insert_returning<Pk, K>(self, pk: &K, row: Row) -> (Self, Option<Row>)
       where
         Pk: PrimaryKey<Row>,
         K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
@@ -120,13 +120,19 @@ macro_rules! define_bucket_core {
               cmp_radix_pair(&*existing_pk, pk)
             };
             match ord {
-              Ordering::Equal => Self::single(row),
-              Ordering::Less => Self {
-                inner: BucketInner::Small($ptr::new(vec![existing, row])),
-              },
-              Ordering::Greater => Self {
-                inner: BucketInner::Small($ptr::new(vec![row, existing])),
-              },
+              Ordering::Equal => (Self::single(row), Some(existing)),
+              Ordering::Less => (
+                Self {
+                  inner: BucketInner::Small($ptr::new(vec![existing, row])),
+                },
+                None,
+              ),
+              Ordering::Greater => (
+                Self {
+                  inner: BucketInner::Small($ptr::new(vec![row, existing])),
+                },
+                None,
+              ),
             }
           }
           BucketInner::Small(mut rows) => {
@@ -135,17 +141,35 @@ macro_rules! define_bucket_core {
               cmp_radix_pair(&*r_pk, pk)
             }) {
               Ok(idx) => {
-                $ptr::make_mut(&mut rows)[idx] = row;
-                Self {
-                  inner: BucketInner::Small(rows),
+                if let Some(vec) = $ptr::get_mut(&mut rows) {
+                  let displaced = core::mem::replace(&mut vec[idx], row);
+                  return (
+                    Self {
+                      inner: BucketInner::Small(rows),
+                    },
+                    Some(displaced),
+                  );
                 }
+                let mut cloned = Vec::with_capacity(rows.len());
+                cloned.extend(rows[..idx].iter().map(CheapClone::cheap_clone));
+                cloned.push(row);
+                cloned.extend(rows[idx + 1..].iter().map(CheapClone::cheap_clone));
+                (
+                  Self {
+                    inner: BucketInner::Small($ptr::new(cloned)),
+                  },
+                  None,
+                )
               }
               Err(idx) => {
                 if rows.len() < SMALL_PROMOTE_THRESHOLD {
                   $ptr::make_mut(&mut rows).insert(idx, row);
-                  Self {
-                    inner: BucketInner::Small(rows),
-                  }
+                  (
+                    Self {
+                      inner: BucketInner::Small(rows),
+                    },
+                    None,
+                  )
                 } else {
                   let mut vec = $ptr::try_unwrap(rows).unwrap_or_else(|shared| {
                     let mut cloned = Vec::with_capacity(shared.len() + 1);
@@ -153,20 +177,29 @@ macro_rules! define_bucket_core {
                     cloned
                   });
                   vec.insert(idx, row);
-                  Self {
-                    inner: BucketInner::Tree(BTree::from_sorted_vec(vec)),
-                  }
+                  (
+                    Self {
+                      inner: BucketInner::Tree(BTree::from_sorted_vec(vec)),
+                    },
+                    None,
+                  )
                 }
               }
             }
           }
-          BucketInner::Tree(tree) => Self {
-            inner: BucketInner::Tree(tree.insert::<Pk, K>(pk, row)),
-          },
+          BucketInner::Tree(tree) => {
+            let (tree, displaced) = tree.insert_returning::<Pk, K>(pk, row);
+            (
+              Self {
+                inner: BucketInner::Tree(tree),
+              },
+              displaced,
+            )
+          }
         }
       }
 
-      pub(crate) fn remove<Pk, K>(self, pk: &K) -> Option<Self>
+      pub(crate) fn remove_returning<Pk, K>(self, pk: &K) -> (Option<Self>, Option<Row>)
       where
         Pk: PrimaryKey<Row>,
         K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
@@ -179,9 +212,9 @@ macro_rules! define_bucket_core {
               eq_radix_pair(&*existing_pk, pk)
             };
             if matches {
-              None
+              (None, Some(existing))
             } else {
-              Some(Self::single(existing))
+              (Some(Self::single(existing)), None)
             }
           }
           BucketInner::Small(mut rows) => {
@@ -189,44 +222,70 @@ macro_rules! define_bucket_core {
               let r_pk = Pk::extract(r);
               cmp_radix_pair(&*r_pk, pk)
             }) else {
-              return Some(Self {
-                inner: BucketInner::Small(rows),
-              });
+              return (
+                Some(Self {
+                  inner: BucketInner::Small(rows),
+                }),
+                None,
+              );
             };
             if rows.len() <= 2 {
-              let remaining = match $ptr::try_unwrap(rows) {
+              return match $ptr::try_unwrap(rows) {
                 Ok(mut vec) => {
-                  vec.remove(idx);
-                  vec.pop()
+                  let removed = vec.remove(idx);
+                  let remaining = vec.pop();
+                  (remaining.map(Self::single), Some(removed))
                 }
-                Err(shared) => 1usize
-                  .checked_sub(idx)
-                  .and_then(|i| shared.get(i))
-                  .map(CheapClone::cheap_clone),
+                Err(shared) => {
+                  let remaining = 1usize
+                    .checked_sub(idx)
+                    .and_then(|i| shared.get(i))
+                    .map(CheapClone::cheap_clone);
+                  (remaining.map(Self::single), None)
+                }
               };
-              return remaining.map(Self::single);
             }
-            let vec = $ptr::make_mut(&mut rows);
-            vec.remove(idx);
-            Some(Self {
-              inner: BucketInner::Small(rows),
-            })
+            if let Some(vec) = $ptr::get_mut(&mut rows) {
+              let removed = vec.remove(idx);
+              return (
+                Some(Self {
+                  inner: BucketInner::Small(rows),
+                }),
+                Some(removed),
+              );
+            }
+            let mut cloned = Vec::with_capacity(rows.len() - 1);
+            cloned.extend(rows[..idx].iter().map(CheapClone::cheap_clone));
+            cloned.extend(rows[idx + 1..].iter().map(CheapClone::cheap_clone));
+            (
+              Some(Self {
+                inner: BucketInner::Small($ptr::new(cloned)),
+              }),
+              None,
+            )
           }
           BucketInner::Tree(tree) => {
-            let tree = tree.remove::<Pk, K>(pk)?;
+            let (tree, removed) = tree.remove_returning::<Pk, K>(pk);
+            let Some(tree) = tree else {
+              return (None, removed);
+            };
             if tree.len() <= TREE_DEMOTE_THRESHOLD {
               let mut vec = tree.into_sorted_vec();
-              match vec.len() {
+              let next = match vec.len() {
                 0 => None,
                 1 => vec.pop().map(Self::single),
                 _ => Some(Self {
                   inner: BucketInner::Small($ptr::new(vec)),
                 }),
-              }
+              };
+              (next, removed)
             } else {
-              Some(Self {
-                inner: BucketInner::Tree(tree),
-              })
+              (
+                Some(Self {
+                  inner: BucketInner::Tree(tree),
+                }),
+                removed,
+              )
             }
           }
         }

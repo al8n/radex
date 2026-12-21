@@ -17,35 +17,13 @@ pub trait Schema {
 
   /// Finalizes the working write transaction into the next immutable snapshot.
   ///
+  /// Takes `txn` by mutable reference so displaced rows, pre-deletion snapshots, and an `O(1)`
+  /// clone of any committed tables stay owned by `txn` until the outer database wrapper drops
+  /// `txn` strictly after releasing its writer lock (both on normal commit and on panic).
+  ///
   /// This performs the **commit** phase only and must not fire watch notifications;
   /// [`notify_changes_since`](Self::notify_changes_since) is called after publication.
-  fn commit(txn: Self::Txn) -> Self;
-
-  /// Returns `true` if any table inside `txn` was poisoned by an earlier panic during mutation.
-  ///
-  /// Checked by reference before [`commit_with_cleanup`](Self::commit_with_cleanup) consumes
-  /// `txn`, allowing the database wrapper to release any writer lock before dropping retained
-  /// staged rows. Manual implementations wrapping [`TableTxn`](crate::TableTxn) should delegate
-  /// to [`SchemaTable::is_table_txn_poisoned`]; `#[derive(Schema)]` generates this automatically.
-  #[inline]
-  fn is_txn_poisoned(_txn: &Self::Txn) -> bool {
-    false
-  }
-
-  /// Finalizes `txn` into the next immutable snapshot and passes it to `publish`, keeping any
-  /// displaced rows and detached trie snapshots alive until after `publish` returns.
-  ///
-  /// `sync::Radex` releases its writer lock inside `publish` before returning, ensuring row
-  /// destructors never run while the writer lock is held. Manual implementations wrapping
-  /// [`TableTxn`](crate::TableTxn) should delegate to [`SchemaTable::commit_table_with_cleanup`];
-  /// `#[derive(Schema)]` generates this automatically.
-  #[inline]
-  fn commit_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R
-  where
-    Self: Sized,
-  {
-    publish(Self::commit(txn))
-  }
+  fn commit(txn: &mut Self::Txn) -> Self;
 
   /// Fires watch notifications for every table and index that changed between `old` and `self`.
   ///
@@ -64,24 +42,9 @@ pub trait SchemaTable {
   /// Opens a per-table transaction against this table snapshot.
   fn begin_table(&self) -> Self::Txn;
 
-  /// Finalizes the per-table transaction into the next immutable table snapshot.
-  fn commit_table(txn: Self::Txn) -> Self;
-
-  /// Returns `true` if `txn` was poisoned by an earlier panic during mutation.
-  #[inline]
-  fn is_table_txn_poisoned(_txn: &Self::Txn) -> bool {
-    false
-  }
-
-  /// Finalizes `txn` into the next immutable table snapshot and passes it to `publish`, keeping
-  /// any displaced rows and detached trie snapshots alive until after `publish` returns.
-  #[inline]
-  fn commit_table_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R
-  where
-    Self: Sized,
-  {
-    publish(Self::commit_table(txn))
-  }
+  /// Finalizes the per-table transaction into the next immutable table snapshot, retaining any
+  /// displaced rows and pre-deletion snapshots inside `txn` until `txn` is dropped after unlock.
+  fn commit_table(txn: &mut Self::Txn) -> Self;
 
   /// Fires watch notifications for changes between `old` and `self`.
   #[cfg(feature = "watch")]

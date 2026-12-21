@@ -1361,8 +1361,8 @@ fn custom_index_without_clean_validation_reuses_same_txn_across_validate_and_app
 
     fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &SimpleRow) {}
 
-    fn commit(txn: Self::Txn) -> Self {
-      txn.owner
+    fn commit(txn: &mut Self::Txn) -> Self {
+      txn.owner.clone()
     }
 
     #[cfg(feature = "watch")]
@@ -1566,7 +1566,7 @@ fn shared_refcell_pk_unique_and_clone_never_overlap_on_both_backends() {
 }
 
 #[test]
-fn interrupted_bulk_delete_poisons_table_txn_on_both_backends() {
+fn interrupted_bulk_delete_invalidates_table_txn_on_both_backends() {
   use core::{
     cell::{RefCell, RefMut},
     ops::Deref,
@@ -1615,7 +1615,7 @@ fn interrupted_bulk_delete_poisons_table_txn_on_both_backends() {
   }
 
   // Sync Table: hold a mutable borrow on `sec` so `clear()` panics mid-removal;
-  // catching the panic must leave the transaction poisoned and uncommittable.
+  // catching the panic must leave the transaction invalidated and uncommittable.
   let sec = Rc::new(RefCell::new(77));
   let table = Table::<GuardRow, GuardPk, SecondaryIndex<GuardRow, GuardSec>>::new();
   let mut tx = table.txn();
@@ -1637,7 +1637,7 @@ fn interrupted_bulk_delete_poisons_table_txn_on_both_backends() {
   assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.get("a-1"))).is_err());
   assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.commit())).is_err());
 
-  // Dropping a poisoned transaction without committing must abort cleanly (no double panic).
+  // Dropping an invalidated transaction without committing must abort cleanly (no double panic).
   let mut tx_drop = snap.txn();
   let drop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let _held = sec.borrow_mut();
@@ -1800,8 +1800,8 @@ fn custom_index_receives_owned_pk_without_holding_extractor_guard() {
       txn.calls.set(txn.calls.get() + 1);
     }
 
-    fn commit(txn: Self::Txn) -> Self {
-      txn
+    fn commit(txn: &mut Self::Txn) -> Self {
+      txn.clone()
     }
 
     #[cfg(feature = "watch")]

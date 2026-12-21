@@ -3,7 +3,7 @@ extern crate alloc;
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 use radex::{
-  CheapClone, Error, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema,
+  CheapClone, Error, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema, SchemaTable,
   SecondaryIndex, Table, TableTxn, UniqueIndex, unsync,
 };
 
@@ -74,9 +74,9 @@ impl Schema for TradingSchema {
     }
   }
 
-  fn commit(txn: Self::Txn) -> Self {
+  fn commit(txn: &mut Self::Txn) -> Self {
     Self {
-      orders: txn.orders.commit(),
+      orders: Table::commit_table(&mut txn.orders),
     }
   }
 
@@ -246,9 +246,9 @@ impl Schema for UserSchema {
     }
   }
 
-  fn commit(txn: Self::Txn) -> Self {
+  fn commit(txn: &mut Self::Txn) -> Self {
     Self {
-      users: txn.users.commit(),
+      users: Table::commit_table(&mut txn.users),
     }
   }
 

@@ -202,7 +202,7 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
       base_gen,
       deferred,
       base,
-      txn,
+      mut txn,
     } = self.state.take().expect("active unsync transaction state");
     #[cfg(feature = "std")]
     {
@@ -230,95 +230,52 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
         Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
       };
 
-      let is_poisoned =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::is_txn_poisoned(&txn))) {
-          Ok(poisoned) => poisoned,
+      let next =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn))) {
+          Ok(next) => next,
           Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
         };
-      if is_poisoned {
-        let mut first_panic = None;
-        crate::catch_first_panic(&mut first_panic, || drop(txn));
-        crate::catch_first_panic(&mut first_panic, || drop(base));
-        crate::drop_deferred_lifo(deferred, &mut first_panic);
-        if let Some(payload) = first_panic {
-          crate::drop_panic_payload(payload);
-        }
-        crate::table::poisoned();
-      }
 
-      let mut base = Some(base);
-      let mut first_panic: Option<crate::PanicPayload> = None;
-      let mut published_next: Option<S> = None;
-
-      let commit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        S::commit_with_cleanup(txn, |next| {
-          let mut next = Some(next);
-          let mut published = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            next.as_ref().expect("next snapshot present").clone()
-          })) {
-            Ok(published) => Some(published),
-            Err(payload) => {
-              first_panic = Some(payload);
-              crate::catch_first_panic(&mut first_panic, || drop(next.take()));
-              return;
-            }
-          };
-
-          let prev = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut state = db.state.borrow_mut();
-            if db.generation.get() != base_gen {
-              drop(state);
-              stale_commit();
-            }
-            let prev = core::mem::replace(
-              &mut *state,
-              published.take().expect("published snapshot present"),
-            );
-            db.generation.set(next_gen);
-            drop(state);
-            prev
-          })) {
-            Ok(prev) => prev,
-            Err(payload) => {
-              first_panic = Some(payload);
-              crate::catch_first_panic(&mut first_panic, || drop(published.take()));
-              crate::catch_first_panic(&mut first_panic, || drop(next.take()));
-              return;
-            }
-          };
-
-          published_next = next;
-          #[cfg(feature = "watch")]
-          if let Some(ref next_ref) = published_next {
-            crate::catch_first_panic(&mut first_panic, || next_ref.notify_changes_since(&prev));
+      let mut published =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| next.clone())) {
+          Ok(published) => Some(published),
+          Err(payload) => {
+            let mut first_panic = Some(payload);
+            crate::catch_first_panic(&mut first_panic, || drop(next));
+            abort_pre_publish(first_panic, txn, base, deferred);
           }
-          crate::catch_first_panic(&mut first_panic, || drop(prev));
-          crate::catch_first_panic(&mut first_panic, || drop(base.take()));
-        });
-      }));
+        };
 
-      if let Err(payload) = commit_res {
-        if first_panic.is_none() {
-          first_panic = Some(payload);
-        } else {
-          crate::drop_panic_payload(payload);
+      let prev = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut state = db.state.borrow_mut();
+        if db.generation.get() != base_gen {
+          drop(state);
+          stale_commit();
         }
-      }
-
-      let Some(next) = published_next else {
-        if let Some(base) = base.take() {
-          crate::catch_first_panic(&mut first_panic, || drop(base));
+        let prev = core::mem::replace(
+          &mut *state,
+          published.take().expect("published snapshot present"),
+        );
+        db.generation.set(next_gen);
+        drop(state);
+        prev
+      })) {
+        Ok(prev) => prev,
+        Err(payload) => {
+          let mut first_panic = Some(payload);
+          crate::catch_first_panic(&mut first_panic, || drop(published.take()));
+          crate::catch_first_panic(&mut first_panic, || drop(next));
+          abort_pre_publish(first_panic, txn, base, deferred);
         }
-        crate::drop_deferred_lifo(deferred, &mut first_panic);
-        if let Some(payload) = first_panic {
-          std::panic::resume_unwind(payload);
-        }
-        panic!("Schema::commit_with_cleanup returned without invoking publish");
       };
 
-      if let Some(base) = base.take() {
-        crate::catch_first_panic(&mut first_panic, || drop(base));
-      }
+      let mut first_panic = None;
+      #[cfg(feature = "watch")]
+      crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));
+      crate::catch_first_panic(&mut first_panic, || drop(prev));
+      crate::catch_first_panic(&mut first_panic, || drop(txn));
+      crate::catch_first_panic(&mut first_panic, || drop(base));
+
       if let Some(payload) = crate::run_deferred_lifo(deferred, |f| f(), first_panic) {
         let mut resume = Some(payload);
         crate::catch_first_panic(&mut resume, || drop(next));
@@ -347,52 +304,30 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
           panic!("unsync transaction generation overflow");
         }
       };
-      if S::is_txn_poisoned(&txn) {
-        drop(txn);
-        drop(base);
-        drop(deferred);
-        crate::table::poisoned();
-      }
-      let mut post_publish_guard = None;
-      let mut deferred = Some(deferred);
-      let mut base = Some(base);
-      let mut stale = false;
-      let published_next = S::commit_with_cleanup(txn, |next| {
-        let published = next.clone();
-        let prev = {
-          let mut state = db.state.borrow_mut();
-          if db.generation.get() != base_gen {
-            drop(state);
-            drop(published);
-            drop(next);
-            stale = true;
-            return None;
-          }
-          let prev = core::mem::replace(&mut *state, published);
-          db.generation.set(next_gen);
-          prev
-        };
-        post_publish_guard = Some(crate::DeferredLifoGuard::new(
-          deferred.take().expect("deferred list present").into_vec(),
-          |f| f(),
-        ));
-        #[cfg(feature = "watch")]
-        next.notify_changes_since(&prev);
-        drop(prev);
-        drop(base.take());
-        Some(next)
-      });
-      if stale {
-        drop(base.take());
-        drop(deferred.take());
-        stale_commit();
-      }
-      let next =
-        published_next.expect("Schema::commit_with_cleanup returned without invoking publish");
-      drop(base.take());
-      if let Some(guard) = post_publish_guard.take() {
-        guard.run();
-      }
+      let next = S::commit(&mut txn);
+      let published = next.clone();
+      let prev = {
+        let mut state = db.state.borrow_mut();
+        if db.generation.get() != base_gen {
+          drop(state);
+          drop(published);
+          drop(next);
+          drop(txn);
+          drop(base);
+          drop(deferred);
+          stale_commit();
+        }
+        let prev = core::mem::replace(&mut *state, published);
+        db.generation.set(next_gen);
+        prev
+      };
+      let guard = crate::DeferredLifoGuard::new(deferred.into_vec(), |f| f());
+      #[cfg(feature = "watch")]
+      next.notify_changes_since(&prev);
+      drop(prev);
+      drop(txn);
+      drop(base);
+      guard.run();
       next
     }
   }

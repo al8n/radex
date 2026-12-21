@@ -305,17 +305,10 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let mut txn_fields = Vec::with_capacity(fields.len());
   let mut begin_fields = Vec::with_capacity(fields.len());
   let mut commit_fields = Vec::with_capacity(fields.len());
-  let mut poisoned_checks = Vec::with_capacity(fields.len());
-  let mut cleanup_slots = Vec::with_capacity(fields.len());
-  let mut cleanup_build_fields = Vec::with_capacity(fields.len());
-  let mut cleanup_wrappers = Vec::with_capacity(fields.len());
-  let mut direct_build_fields = Vec::with_capacity(fields.len());
-  let mut direct_tables: Vec<(&Ident, &Type, Ident)> = Vec::with_capacity(fields.len());
-  let mut has_cfg_table_field = false;
   #[cfg(feature = "watch")]
   let mut notify_fields = Vec::with_capacity(fields.len());
 
-  for (idx, f) in fields.iter().enumerate() {
+  for f in fields {
     let fident = f.ident.as_ref().expect("named field");
     let fty = &f.ty;
     let fattrs = parse_field_attrs(f)?;
@@ -337,22 +330,9 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       });
       commit_fields.push(quote! {
         #(#cfgs)*
-        #fident: txn.#fident
-      });
-      cleanup_build_fields.push(quote! {
-        #(#cfgs)*
-        #fident: __radex_txn.#fident
-      });
-      direct_build_fields.push(quote! {
-        #(#cfgs)*
-        #fident: __radex_txn.#fident
+        #fident: <#fty as #priv_mod::Clone>::clone(&txn.#fident)
       });
     } else {
-      let slot_ident = format_ident!("__radex_slot_{idx}");
-      let val_ident = format_ident!("__radex_val_{idx}");
-      if !cfgs.is_empty() {
-        has_cfg_table_field = true;
-      }
       txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: <#fty as #priv_mod::SchemaTable>::Txn
@@ -363,40 +343,8 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       });
       commit_fields.push(quote! {
         #(#cfgs)*
-        #fident: <#fty as #priv_mod::SchemaTable>::commit_table(txn.#fident)
+        #fident: <#fty as #priv_mod::SchemaTable>::commit_table(&mut txn.#fident)
       });
-      poisoned_checks.push(quote! {
-        #(#cfgs)*
-        {
-          __radex_poisoned = __radex_poisoned
-            || <#fty as #priv_mod::SchemaTable>::is_table_txn_poisoned(&__radex_txn.#fident);
-        }
-      });
-      cleanup_slots.push(quote! {
-        #(#cfgs)*
-        let #slot_ident: #priv_mod::core::cell::Cell<#priv_mod::core::option::Option<#fty>> =
-          #priv_mod::core::cell::Cell::new(#priv_mod::core::option::Option::None);
-      });
-      cleanup_build_fields.push(quote! {
-        #(#cfgs)*
-        #fident: #slot_ident.take().expect("committed table present")
-      });
-      cleanup_wrappers.push(quote! {
-        #(#cfgs)*
-        let __radex_next = || {
-          <#fty as #priv_mod::SchemaTable>::commit_table_with_cleanup(
-            __radex_txn.#fident,
-            |__radex_val| {
-              #slot_ident.set(#priv_mod::core::option::Option::Some(__radex_val));
-              __radex_next()
-            },
-          )
-        };
-      });
-      direct_build_fields.push(quote! {
-        #fident: #val_ident
-      });
-      direct_tables.push((fident, fty, val_ident));
       #[cfg(feature = "watch")]
       notify_fields.push(quote! {
         #(#cfgs)*
@@ -404,53 +352,6 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       });
     }
   }
-  cleanup_wrappers.reverse();
-
-  let is_txn_poisoned_body = if poisoned_checks.is_empty() {
-    quote!(false)
-  } else {
-    quote! {
-      let mut __radex_poisoned = false;
-      #(#poisoned_checks)*
-      __radex_poisoned
-    }
-  };
-
-  let commit_with_cleanup_body = if has_cfg_table_field {
-    quote! {
-      #[inline]
-      fn __radex_run<__RadexOut>(
-        __radex_f: impl #priv_mod::core::ops::FnOnce() -> __RadexOut,
-      ) -> __RadexOut {
-        __radex_f()
-      }
-      #(#cleanup_slots)*
-      let __radex_next = || {
-        __radex_publish(Self {
-          #(#cleanup_build_fields,)*
-        })
-      };
-      #(#cleanup_wrappers)*
-      __radex_run(__radex_next)
-    }
-  } else {
-    let mut nested = quote! {
-      __radex_publish(Self {
-        #(#direct_build_fields,)*
-      })
-    };
-    for (fident, fty, val_ident) in direct_tables.into_iter().rev() {
-      nested = quote! {
-        <#fty as #priv_mod::SchemaTable>::commit_table_with_cleanup(
-          __radex_txn.#fident,
-          |#val_ident| {
-            #nested
-          },
-        )
-      };
-    }
-    nested
-  };
 
   #[cfg(feature = "watch")]
   let watch_impl = quote! {
@@ -495,25 +396,10 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
       #[inline]
       #[allow(unused_variables)]
-      fn commit(txn: Self::Txn) -> Self {
+      fn commit(txn: &mut Self::Txn) -> Self {
         Self {
           #(#commit_fields,)*
         }
-      }
-
-      #[inline]
-      #[allow(unused_variables, unused_mut)]
-      fn is_txn_poisoned(__radex_txn: &Self::Txn) -> #priv_mod::core::primitive::bool {
-        #is_txn_poisoned_body
-      }
-
-      #[inline]
-      #[allow(unused_variables)]
-      fn commit_with_cleanup<__RadexR>(
-        __radex_txn: Self::Txn,
-        __radex_publish: impl #priv_mod::core::ops::FnOnce(Self) -> __RadexR,
-      ) -> __RadexR {
-        #commit_with_cleanup_body
       }
 
       #watch_impl
@@ -529,21 +415,8 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       }
 
       #[inline]
-      fn commit_table(txn: Self::Txn) -> Self {
+      fn commit_table(txn: &mut Self::Txn) -> Self {
         <Self as #priv_mod::Schema>::commit(txn)
-      }
-
-      #[inline]
-      fn is_table_txn_poisoned(txn: &Self::Txn) -> #priv_mod::core::primitive::bool {
-        <Self as #priv_mod::Schema>::is_txn_poisoned(txn)
-      }
-
-      #[inline]
-      fn commit_table_with_cleanup<__RadexR>(
-        txn: Self::Txn,
-        publish: impl #priv_mod::core::ops::FnOnce(Self) -> __RadexR,
-      ) -> __RadexR {
-        <Self as #priv_mod::Schema>::commit_with_cleanup(txn, publish)
       }
 
       #schema_table_watch_impl
@@ -698,7 +571,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       });
       commit_fields.push(quote! {
         #(#cfgs)*
-        #fident: txn.#fident
+        #fident: <#fty as #priv_mod::Clone>::clone(&txn.#fident)
       });
     } else {
       txn_fields.push(quote! {
@@ -747,7 +620,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       });
       commit_fields.push(quote! {
         #(#cfgs)*
-        #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::commit(txn.#fident)
+        #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::commit(&mut txn.#fident)
       });
       #[cfg(feature = "watch")]
       notify_stmts.push(quote! {
@@ -924,7 +797,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
-      fn commit(txn: Self::Txn) -> Self {
+      fn commit(txn: &mut Self::Txn) -> Self {
         Self {
           #(#commit_fields,)*
         }

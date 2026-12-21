@@ -165,82 +165,37 @@ impl<'a, S: Schema> Txn<'a, S> {
     let TxnState {
       db,
       guard,
-      txn,
+      mut txn,
       base,
       deferred,
     } = self.state.take().expect("active sync transaction state");
     let deferred = deferred.into_vec();
 
-    // Check table invalidation by reference before consuming `txn` so a rejected commit unlocks
-    // the writer mutex before any staged rows are dropped.
-    let is_poisoned =
-      match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::is_txn_poisoned(&txn))) {
-        Ok(poisoned) => poisoned,
+    // Commit by mutable reference so `txn` stays owned here across both normal commits and panics;
+    // the writer mutex is always released before `txn`, `prev`, `base`, or deferred captures drop.
+    let committed =
+      match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn))) {
+        Ok(committed) => committed,
         Err(payload) => {
           drop(guard);
           let mut first_panic = Some(payload);
           crate::catch_first_panic(&mut first_panic, || drop(txn));
           crate::catch_first_panic(&mut first_panic, || drop(base));
           crate::drop_deferred_lifo(deferred, &mut first_panic);
-          std::panic::resume_unwind(first_panic.expect("poison check panic payload preserved"));
+          std::panic::resume_unwind(first_panic.expect("pre-publication panic payload preserved"));
         }
       };
-    if is_poisoned {
-      drop(guard);
-      let mut first_panic = None;
-      crate::catch_first_panic(&mut first_panic, || drop(txn));
-      crate::catch_first_panic(&mut first_panic, || drop(base));
-      crate::drop_deferred_lifo(deferred, &mut first_panic);
-      if let Some(payload) = first_panic {
-        crate::drop_panic_payload(payload);
-      }
-      crate::table::poisoned();
-    }
 
-    let mut guard = Some(guard);
-    let mut base = Some(base);
-    let mut first_panic: Option<crate::PanicPayload> = None;
-    let mut published_next: Option<Arc<S>> = None;
+    let next = Arc::new(committed);
+    let prev = db.state.swap(Arc::clone(&next));
+    let mut first_panic = None;
+    #[cfg(feature = "watch")]
+    crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));
+    drop(guard);
+    crate::catch_first_panic(&mut first_panic, || drop(prev));
+    crate::catch_first_panic(&mut first_panic, || drop(txn));
+    crate::catch_first_panic(&mut first_panic, || drop(base));
 
-    let commit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      S::commit_with_cleanup(txn, |committed| {
-        let next = Arc::new(committed);
-        let prev = db.state.swap(Arc::clone(&next));
-        #[cfg(feature = "watch")]
-        crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));
-        drop(guard.take());
-        published_next = Some(next);
-        crate::catch_first_panic(&mut first_panic, || drop(prev));
-        crate::catch_first_panic(&mut first_panic, || drop(base.take()));
-      });
-    }));
-
-    // Ensure the writer mutex is always released before tearing down remaining state, even if a
-    // custom `Schema::commit_with_cleanup` panicked before invoking `publish`.
-    drop(guard.take());
-
-    if let Err(payload) = commit_res {
-      if first_panic.is_none() {
-        first_panic = Some(payload);
-      } else {
-        crate::drop_panic_payload(payload);
-      }
-    }
-
-    let Some(next) = published_next else {
-      if let Some(base) = base.take() {
-        crate::catch_first_panic(&mut first_panic, || drop(base));
-      }
-      crate::drop_deferred_lifo(deferred, &mut first_panic);
-      if let Some(payload) = first_panic {
-        std::panic::resume_unwind(payload);
-      }
-      panic!("Schema::commit_with_cleanup returned without invoking publish");
-    };
-
-    if let Some(base) = base.take() {
-      crate::catch_first_panic(&mut first_panic, || drop(base));
-    }
     if let Some(payload) = crate::run_deferred_lifo(deferred, |f| f(), first_panic) {
       let mut resume = Some(payload);
       crate::catch_first_panic(&mut resume, || drop(next));

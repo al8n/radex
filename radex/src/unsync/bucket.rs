@@ -77,19 +77,18 @@ impl<Row> Bucket<Row> {
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    self.insert_key::<Pk, _>(pk.as_query_key(), row)
+    self.insert_key_returning::<Pk, _>(pk.as_query_key(), row).0
   }
 
   #[inline]
-  pub(crate) fn insert_key<Pk, K>(self, pk: &K, row: Row) -> Self
+  pub(crate) fn insert_key_returning<Pk, K>(self, pk: &K, row: Row) -> (Self, Option<Row>)
   where
     Pk: PrimaryKey<Row>,
     K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
     Row: CheapClone,
   {
-    Self {
-      core: self.core.insert::<Pk, K>(pk, row),
-    }
+    let (core, displaced) = self.core.insert_returning::<Pk, K>(pk, row);
+    (Self { core }, displaced)
   }
 
   /// Removes the row matching `pk` (using any compatible [`QueryKey`]) from this bucket,
@@ -101,17 +100,18 @@ impl<Row> Bucket<Row> {
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    self.remove_key::<Pk, _>(pk.as_query_key())
+    self.remove_key_returning::<Pk, _>(pk.as_query_key()).0
   }
 
   #[inline]
-  pub(crate) fn remove_key<Pk, K>(self, pk: &K) -> Option<Self>
+  pub(crate) fn remove_key_returning<Pk, K>(self, pk: &K) -> (Option<Self>, Option<Row>)
   where
     Pk: PrimaryKey<Row>,
     K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
     Row: CheapClone,
   {
-    self.core.remove::<Pk, K>(pk).map(|core| Self { core })
+    let (core, removed) = self.core.remove_returning::<Pk, K>(pk);
+    (core.map(|core| Self { core }), removed)
   }
 }
 

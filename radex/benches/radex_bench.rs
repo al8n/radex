@@ -28,8 +28,8 @@ mod bench_impl {
 
   use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
   use radex::{
-    CheapClone, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema, SecondaryIndex,
-    Table, TableTxn, UniqueIndex, sync::Radex, unsync,
+    CheapClone, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema, SchemaTable,
+    SecondaryIndex, Table, TableTxn, UniqueIndex, sync::Radex, unsync,
   };
 
   const PROBE_LEN: usize = 256;
@@ -112,9 +112,9 @@ mod bench_impl {
       }
     }
 
-    fn commit(txn: Self::Txn) -> Self {
+    fn commit(txn: &mut Self::Txn) -> Self {
       Self {
-        orders: txn.orders.commit(),
+        orders: Table::commit_table(&mut txn.orders),
       }
     }
 
@@ -144,9 +144,9 @@ mod bench_impl {
       }
     }
 
-    fn commit(txn: Self::Txn) -> Self {
+    fn commit(txn: &mut Self::Txn) -> Self {
       Self {
-        orders: txn.orders.commit(),
+        orders: Table::commit_table(&mut txn.orders),
       }
     }
 
@@ -243,9 +243,9 @@ mod bench_impl {
       }
     }
 
-    fn commit(txn: Self::Txn) -> Self {
+    fn commit(txn: &mut Self::Txn) -> Self {
       Self {
-        services: txn.services.commit(),
+        services: Table::commit_table(&mut txn.services),
       }
     }
 
@@ -304,7 +304,7 @@ mod bench_impl {
         })
         .expect("primary insert succeeds");
     }
-    PrimaryOnlySchema::commit(tx)
+    PrimaryOnlySchema::commit(&mut tx)
   }
 
   fn build_churn_schema(count: usize) -> ChurnSchema {
@@ -320,7 +320,7 @@ mod bench_impl {
         })
         .expect("churn insert succeeds");
     }
-    ChurnSchema::commit(tx)
+    ChurnSchema::commit(&mut tx)
   }
 
   fn build_service_schema(count: usize) -> ServiceSchema {
@@ -331,7 +331,7 @@ mod bench_impl {
         .insert(make_service_row(i, 1))
         .expect("service insert succeeds");
     }
-    ServiceSchema::commit(tx)
+    ServiceSchema::commit(&mut tx)
   }
 
   fn deterministic_u64_probes(seed: u64, upper: u64) -> [u64; PROBE_LEN] {

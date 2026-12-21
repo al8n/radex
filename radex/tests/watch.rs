@@ -94,21 +94,11 @@ impl Schema for WatchSchema {
     }
   }
 
-  fn commit(txn: Self::Txn) -> Self {
+  fn commit(txn: &mut Self::Txn) -> Self {
     Self {
-      entries: Table::commit_table(txn.entries),
-      other: Table::commit_table(txn.other),
+      entries: Table::commit_table(&mut txn.entries),
+      other: Table::commit_table(&mut txn.other),
     }
-  }
-
-  fn is_txn_poisoned(txn: &Self::Txn) -> bool {
-    Table::is_table_txn_poisoned(&txn.entries) || Table::is_table_txn_poisoned(&txn.other)
-  }
-
-  fn commit_with_cleanup<R>(txn: Self::Txn, publish: impl FnOnce(Self) -> R) -> R {
-    Table::commit_table_with_cleanup(txn.entries, |entries| {
-      Table::commit_table_with_cleanup(txn.other, |other| publish(Self { entries, other }))
-    })
   }
 
   fn notify_changes_since(&self, old: &Self) {
@@ -406,9 +396,9 @@ fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
       }
     }
 
-    fn commit(txn: Self::Txn) -> Self {
+    fn commit(txn: &mut Self::Txn) -> Self {
       Self {
-        entries: unsync::Table::commit_table(txn.entries),
+        entries: unsync::Table::commit_table(&mut txn.entries),
       }
     }
 
@@ -552,9 +542,9 @@ fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
       }
     }
 
-    fn commit(txn: Self::Txn) -> Self {
+    fn commit(txn: &mut Self::Txn) -> Self {
       Self {
-        entries: Table::commit_table(txn.entries),
+        entries: Table::commit_table(&mut txn.entries),
         generation: Arc::new(()),
       }
     }

@@ -15,6 +15,95 @@ use crate::{
   Bucket, BucketedIter, Error, ExactBucketIter, QueryKey, RowIter, key::cmp_owned_to_key,
 };
 
+/// Displaced secondary-index rows kept alive until transaction teardown after writer unlock.
+pub(crate) struct DeferredRows<Row> {
+  _rows: Vec<Row>,
+}
+
+impl<Row> Default for DeferredRows<Row> {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl<Row> DeferredRows<Row> {
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self { _rows: Vec::new() }
+  }
+
+  #[inline]
+  pub(crate) fn push(&mut self, row: Row) {
+    self._rows.push(row);
+  }
+
+  #[cfg(feature = "std")]
+  #[inline]
+  pub(crate) const fn is_empty(&self) -> bool {
+    self._rows.is_empty()
+  }
+
+  #[cfg(feature = "std")]
+  #[cold]
+  #[inline(never)]
+  fn drop_non_empty(&mut self) {
+    let mut first_panic = None;
+    while let Some(row) = self._rows.pop() {
+      crate::catch_first_panic(&mut first_panic, || drop(row));
+    }
+    if let Some(payload) = first_panic {
+      if std::thread::panicking() {
+        crate::drop_panic_payload(payload);
+      } else {
+        std::panic::resume_unwind(payload);
+      }
+    }
+  }
+}
+
+#[cfg(feature = "std")]
+impl<Row> Drop for DeferredRows<Row> {
+  #[inline]
+  fn drop(&mut self) {
+    if !self._rows.is_empty() {
+      self.drop_non_empty();
+    }
+  }
+}
+
+pub(crate) enum IndexTxnState<T, S> {
+  Active(T),
+  Committed { _snapshot: S },
+}
+
+pub(crate) type ActiveIndexParts<'a, T, Row> = (&'a mut T, &'a mut DeferredRows<Row>);
+
+#[cold]
+#[inline(never)]
+pub(crate) const fn index_txn_committed() -> ! {
+  panic!("index transaction has already been committed")
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+pub(crate) fn drop_index_txn_parts<T, S, Row>(
+  state: Option<IndexTxnState<T, S>>,
+  deferred_rows: DeferredRows<Row>,
+) {
+  let mut first_panic = None;
+  crate::catch_first_panic(&mut first_panic, || drop(state));
+  crate::catch_first_panic(&mut first_panic, || drop(deferred_rows));
+  if let Some(payload) = first_panic {
+    if std::thread::panicking() {
+      crate::drop_panic_payload(payload);
+    } else {
+      std::panic::resume_unwind(payload);
+    }
+  }
+}
+
 /// Key-count threshold below which [`MultiIndex`] update diffing uses a linear scan over the
 /// collected key buffer; above this threshold, keys are sorted and deduplicated for
 /// `O((M + N) log N)` diffing.
@@ -331,7 +420,10 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
     Row: CheapClone;
 
   /// Finalizes staged mutations into the next immutable index set without firing watches.
-  fn commit(txn: Self::Txn) -> Self;
+  ///
+  /// Takes `txn` by mutable reference so displaced rows and an `O(1)` clone of the committed
+  /// index remain owned by `txn` until the outer database wrapper drops `txn` after unlock.
+  fn commit(txn: &mut Self::Txn) -> Self;
 
   /// Fires watch notifications for every index that changed between `old` and `self`.
   #[cfg(feature = "watch")]
@@ -411,7 +503,7 @@ impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   }
 
   #[inline]
-  fn commit(_txn: Self::Txn) -> Self {}
+  fn commit(_txn: &mut Self::Txn) -> Self {}
 
   #[cfg(feature = "watch")]
   #[inline]
@@ -501,8 +593,8 @@ macro_rules! impl_table_index_tuple {
       }
 
       #[inline]
-      fn commit(txn: Self::Txn) -> Self {
-        ($($T::commit(txn.$idx),)+)
+      fn commit(txn: &mut Self::Txn) -> Self {
+        ($($T::commit(&mut txn.$idx),)+)
       }
 
       #[cfg(feature = "watch")]
@@ -743,15 +835,44 @@ impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
 
 /// Active write transaction handle for a [`UniqueIndex`].
 pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
-  trie: RadixTxn<<E::Key as RadixKey>::Owned, Row>,
+  state: Option<
+    IndexTxnState<
+      RadixTxn<<E::Key as RadixKey>::Owned, Row>,
+      Radix<<E::Key as RadixKey>::Owned, Row>,
+    >,
+  >,
+  deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
+}
+
+#[cfg(feature = "std")]
+impl<Row, E: KeyExtractor<Row>> Drop for UniqueIndexTxn<Row, E> {
+  #[inline]
+  fn drop(&mut self) {
+    if self.state.is_some() || !self.deferred_rows.is_empty() {
+      drop_index_txn_parts(self.state.take(), core::mem::take(&mut self.deferred_rows));
+    }
+  }
 }
 
 impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
   /// Returns a shared reference to the staged radix transaction.
   #[inline]
   pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Row> {
-    &self.trie
+    match self.state.as_ref() {
+      Some(IndexTxnState::Active(trie)) => trie,
+      Some(IndexTxnState::Committed { .. }) | None => index_txn_committed(),
+    }
+  }
+
+  #[inline]
+  fn active_parts_mut(
+    &mut self,
+  ) -> ActiveIndexParts<'_, RadixTxn<<E::Key as RadixKey>::Owned, Row>, Row> {
+    match self.state.as_mut() {
+      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows),
+      Some(IndexTxnState::Committed { .. }) | None => index_txn_committed(),
+    }
   }
 }
 
@@ -762,7 +883,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   #[inline]
   fn begin(&self) -> Self::Txn {
     UniqueIndexTxn {
-      trie: self.trie.txn(),
+      state: Some(IndexTxnState::Active(self.trie.txn())),
+      deferred_rows: DeferredRows::new(),
       _marker: PhantomData,
     }
   }
@@ -813,11 +935,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     _pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
   ) -> Result<(), Error> {
+    let trie = txn.trie();
     match E::extract(row) {
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
       Some(key) => {
-        if txn.trie.get(&*key).is_some() {
+        if trie.get(&*key).is_some() {
           Err(Error::unique_violation(E::NAME))
         } else {
           Ok(())
@@ -832,6 +955,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     old: &Row,
     new: &Row,
   ) -> Result<(), Error> {
+    let trie = txn.trie();
     let old_key = extract_owned_key::<Row, E>(old);
     match E::extract(new) {
       None if E::ALLOW_MISSING => Ok(()),
@@ -840,7 +964,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
         let unchanged = old_key
           .as_deref()
           .is_some_and(|ok| cmp_owned_to_key(ok, &*new_key) == Ordering::Equal);
-        if unchanged || txn.trie.get(&*new_key).is_none() {
+        if unchanged || trie.get(&*new_key).is_none() {
           Ok(())
         } else {
           Err(Error::unique_violation(E::NAME))
@@ -854,8 +978,11 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   where
     Row: CheapClone,
   {
-    if let Some(key) = extract_owned_key::<Row, E>(row) {
-      txn.trie.insert(key.as_slice(), row.cheap_clone());
+    let (trie, deferred_rows) = txn.active_parts_mut();
+    if let Some(key) = extract_owned_key::<Row, E>(row)
+      && let Some(replaced) = trie.insert(key.as_slice(), row.cheap_clone())
+    {
+      deferred_rows.push(replaced);
     }
   }
 
@@ -864,16 +991,19 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   where
     Row: CheapClone,
   {
+    let (trie, deferred_rows) = txn.active_parts_mut();
     let old_key = extract_owned_key::<Row, E>(old);
     let new_key = extract_owned_key::<Row, E>(new);
     if let Some(ok) = old_key.as_deref() {
       let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
-      if !unchanged {
-        txn.trie.remove(ok);
+      if !unchanged && let Some(removed) = trie.remove(ok) {
+        deferred_rows.push(removed);
       }
     }
-    if let Some(nk) = new_key.as_deref() {
-      txn.trie.insert(nk, new.cheap_clone());
+    if let Some(nk) = new_key.as_deref()
+      && let Some(replaced) = trie.insert(nk, new.cheap_clone())
+    {
+      deferred_rows.push(replaced);
     }
   }
 
@@ -882,15 +1012,28 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   where
     Row: CheapClone,
   {
-    if let Some(ok) = extract_owned_key::<Row, E>(old) {
-      txn.trie.remove(ok.as_slice());
+    let (trie, deferred_rows) = txn.active_parts_mut();
+    if let Some(ok) = extract_owned_key::<Row, E>(old)
+      && let Some(removed) = trie.remove(ok.as_slice())
+    {
+      deferred_rows.push(removed);
     }
   }
 
   #[inline]
-  fn commit(txn: Self::Txn) -> Self {
+  fn commit(txn: &mut Self::Txn) -> Self {
+    if !matches!(txn.state, Some(IndexTxnState::Active(_))) {
+      index_txn_committed();
+    }
+    let Some(IndexTxnState::Active(trie)) = txn.state.take() else {
+      unreachable!()
+    };
+    let trie = trie.commit();
+    txn.state = Some(IndexTxnState::Committed {
+      _snapshot: trie.clone(),
+    });
     Self {
-      trie: txn.trie.commit(),
+      trie,
       _marker: PhantomData,
     }
   }
@@ -902,10 +1045,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   }
 }
 
-/// Inserts or replaces `row` inside the bucket at `key` in a staged bucket radix transaction.
+/// Inserts or replaces `row` inside the bucket at `key` in a staged bucket radix transaction,
+/// deferring any displaced row clone into `deferred_rows`.
 #[inline]
 fn bucket_txn_insert<Row, Pk, K>(
   trie: &mut RadixTxn<K::Owned, Bucket<Row>>,
+  deferred_rows: &mut DeferredRows<Row>,
   key: &K,
   pk: &[<Pk::Key as RadixKey>::Owned],
   row: Row,
@@ -915,17 +1060,24 @@ fn bucket_txn_insert<Row, Pk, K>(
   Row: CheapClone,
 {
   let next = match trie.remove(key) {
-    Some(bucket) => bucket.insert_key::<Pk, _>(pk, row),
+    Some(bucket) => {
+      let (next, displaced) = bucket.insert_key_returning::<Pk, _>(pk, row);
+      if let Some(old) = displaced {
+        deferred_rows.push(old);
+      }
+      next
+    }
     None => Bucket::single(row),
   };
-  trie.insert(key, next);
+  let _ = trie.insert(key, next);
 }
 
 /// Removes `pk` from the bucket at `key` in a staged bucket radix transaction, pruning empty
-/// buckets.
+/// buckets and deferring any removed row clone into `deferred_rows`.
 #[inline]
 fn bucket_txn_remove<Row, Pk, K>(
   trie: &mut RadixTxn<K::Owned, Bucket<Row>>,
+  deferred_rows: &mut DeferredRows<Row>,
   key: &K,
   pk: &[<Pk::Key as RadixKey>::Owned],
 ) where
@@ -933,10 +1085,14 @@ fn bucket_txn_remove<Row, Pk, K>(
   K: RadixKey + ?Sized,
   Row: CheapClone,
 {
-  if let Some(bucket) = trie.remove(key)
-    && let Some(remaining) = bucket.remove_key::<Pk, _>(pk)
-  {
-    trie.insert(key, remaining);
+  if let Some(bucket) = trie.remove(key) {
+    let (remaining, removed) = bucket.remove_key_returning::<Pk, _>(pk);
+    if let Some(old) = removed {
+      deferred_rows.push(old);
+    }
+    if let Some(remaining) = remaining {
+      let _ = trie.insert(key, remaining);
+    }
   }
 }
 
@@ -1192,15 +1348,44 @@ impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
 
 /// Active write transaction handle for a [`SecondaryIndex`].
 pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
-  trie: RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  state: Option<
+    IndexTxnState<
+      RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+      Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+    >,
+  >,
+  deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
+}
+
+#[cfg(feature = "std")]
+impl<Row, E: KeyExtractor<Row>> Drop for SecondaryIndexTxn<Row, E> {
+  #[inline]
+  fn drop(&mut self) {
+    if self.state.is_some() || !self.deferred_rows.is_empty() {
+      drop_index_txn_parts(self.state.take(), core::mem::take(&mut self.deferred_rows));
+    }
+  }
 }
 
 impl<Row, E: KeyExtractor<Row>> SecondaryIndexTxn<Row, E> {
   /// Returns a shared reference to the staged radix transaction.
   #[inline]
   pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>> {
-    &self.trie
+    match self.state.as_ref() {
+      Some(IndexTxnState::Active(trie)) => trie,
+      Some(IndexTxnState::Committed { .. }) | None => index_txn_committed(),
+    }
+  }
+
+  #[inline]
+  fn active_parts_mut(
+    &mut self,
+  ) -> ActiveIndexParts<'_, RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>, Row> {
+    match self.state.as_mut() {
+      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows),
+      Some(IndexTxnState::Committed { .. }) | None => index_txn_committed(),
+    }
   }
 }
 
@@ -1213,7 +1398,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   #[inline]
   fn begin(&self) -> Self::Txn {
     SecondaryIndexTxn {
-      trie: self.trie.txn(),
+      state: Some(IndexTxnState::Active(self.trie.txn())),
+      deferred_rows: DeferredRows::new(),
       _marker: PhantomData,
     }
   }
@@ -1244,10 +1430,11 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   }
 
   fn validate_insert(
-    _txn: &Self::Txn,
+    txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
   ) -> Result<(), Error> {
+    let _ = txn.trie();
     if !E::ALLOW_MISSING && E::extract(row).is_none() {
       Err(Error::missing_key(E::NAME))
     } else {
@@ -1256,11 +1443,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   }
 
   fn validate_update(
-    _txn: &Self::Txn,
+    txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _old: &Row,
     new: &Row,
   ) -> Result<(), Error> {
+    let _ = txn.trie();
     if !E::ALLOW_MISSING && E::extract(new).is_none() {
       Err(Error::missing_key(E::NAME))
     } else {
@@ -1272,8 +1460,9 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
+    let (trie, deferred_rows) = txn.active_parts_mut();
     if let Some(key) = extract_owned_key::<Row, E>(row) {
-      bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, key.as_slice(), pk, row.cheap_clone());
+      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, key.as_slice(), pk, row.cheap_clone());
     }
   }
 
@@ -1281,18 +1470,19 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
+    let (trie, deferred_rows) = txn.active_parts_mut();
     let old_key = extract_owned_key::<Row, E>(old);
     let new_key = extract_owned_key::<Row, E>(new);
     if let Some(ok) = old_key.as_deref() {
       let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
       if unchanged {
-        bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, ok, pk, new.cheap_clone());
+        bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, ok, pk, new.cheap_clone());
         return;
       }
-      bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk);
+      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, ok, pk);
     }
     if let Some(nk) = new_key.as_deref() {
-      bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, nk, pk, new.cheap_clone());
+      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, nk, pk, new.cheap_clone());
     }
   }
 
@@ -1300,15 +1490,26 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
+    let (trie, deferred_rows) = txn.active_parts_mut();
     if let Some(ok) = extract_owned_key::<Row, E>(old) {
-      bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok.as_slice(), pk);
+      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, ok.as_slice(), pk);
     }
   }
 
   #[inline]
-  fn commit(txn: Self::Txn) -> Self {
+  fn commit(txn: &mut Self::Txn) -> Self {
+    if !matches!(txn.state, Some(IndexTxnState::Active(_))) {
+      index_txn_committed();
+    }
+    let Some(IndexTxnState::Active(trie)) = txn.state.take() else {
+      unreachable!()
+    };
+    let trie = trie.commit();
+    txn.state = Some(IndexTxnState::Committed {
+      _snapshot: trie.clone(),
+    });
     Self {
-      trie: txn.trie.commit(),
+      trie,
       _marker: PhantomData,
     }
   }
@@ -1573,15 +1774,44 @@ impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
 
 /// Active write transaction handle for a [`MultiIndex`].
 pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
-  trie: RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  state: Option<
+    IndexTxnState<
+      RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+      Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+    >,
+  >,
+  deferred_rows: DeferredRows<Row>,
   _marker: PhantomData<fn() -> (Row, E)>,
+}
+
+#[cfg(feature = "std")]
+impl<Row, E: MultiKeyExtractor<Row>> Drop for MultiIndexTxn<Row, E> {
+  #[inline]
+  fn drop(&mut self) {
+    if self.state.is_some() || !self.deferred_rows.is_empty() {
+      drop_index_txn_parts(self.state.take(), core::mem::take(&mut self.deferred_rows));
+    }
+  }
 }
 
 impl<Row, E: MultiKeyExtractor<Row>> MultiIndexTxn<Row, E> {
   /// Returns a shared reference to the staged radix transaction.
   #[inline]
   pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>> {
-    &self.trie
+    match self.state.as_ref() {
+      Some(IndexTxnState::Active(trie)) => trie,
+      Some(IndexTxnState::Committed { .. }) | None => index_txn_committed(),
+    }
+  }
+
+  #[inline]
+  fn active_parts_mut(
+    &mut self,
+  ) -> ActiveIndexParts<'_, RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>, Row> {
+    match self.state.as_mut() {
+      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows),
+      Some(IndexTxnState::Committed { .. }) | None => index_txn_committed(),
+    }
   }
 }
 
@@ -1594,7 +1824,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   #[inline]
   fn begin(&self) -> Self::Txn {
     MultiIndexTxn {
-      trie: self.trie.txn(),
+      state: Some(IndexTxnState::Active(self.trie.txn())),
+      deferred_rows: DeferredRows::new(),
       _marker: PhantomData,
     }
   }
@@ -1625,10 +1856,11 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   }
 
   fn validate_insert(
-    _txn: &Self::Txn,
+    txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     row: &Row,
   ) -> Result<(), Error> {
+    let _ = txn.trie();
     if !E::ALLOW_MISSING && E::extract(row).next().is_none() {
       Err(Error::missing_key(E::NAME))
     } else {
@@ -1637,11 +1869,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   }
 
   fn validate_update(
-    _txn: &Self::Txn,
+    txn: &Self::Txn,
     _pk: &[<Pk::Key as RadixKey>::Owned],
     _old: &Row,
     new: &Row,
   ) -> Result<(), Error> {
+    let _ = txn.trie();
     if !E::ALLOW_MISSING && E::extract(new).next().is_none() {
       Err(Error::missing_key(E::NAME))
     } else {
@@ -1653,9 +1886,10 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
+    let (trie, deferred_rows) = txn.active_parts_mut();
     let keys = collect_multi_keys::<Row, E>(row);
     for key in keys.iter() {
-      bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, key, pk, row.cheap_clone());
+      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, key, pk, row.cheap_clone());
     }
   }
 
@@ -1663,10 +1897,11 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
+    let (trie, deferred_rows) = txn.active_parts_mut();
     diff_multi_keys::<Row, E>(old, new, |op| match op {
-      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk),
+      MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, ok, pk),
       MultiKeyOp::Insert(nk) => {
-        bucket_txn_insert::<Row, Pk, _>(&mut txn.trie, nk, pk, new.cheap_clone())
+        bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, nk, pk, new.cheap_clone())
       }
     });
   }
@@ -1675,16 +1910,27 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
+    let (trie, deferred_rows) = txn.active_parts_mut();
     let keys = collect_multi_keys::<Row, E>(old);
     for ok in keys.iter() {
-      bucket_txn_remove::<Row, Pk, _>(&mut txn.trie, ok, pk);
+      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, ok, pk);
     }
   }
 
   #[inline]
-  fn commit(txn: Self::Txn) -> Self {
+  fn commit(txn: &mut Self::Txn) -> Self {
+    if !matches!(txn.state, Some(IndexTxnState::Active(_))) {
+      index_txn_committed();
+    }
+    let Some(IndexTxnState::Active(trie)) = txn.state.take() else {
+      unreachable!()
+    };
+    let trie = trie.commit();
+    txn.state = Some(IndexTxnState::Committed {
+      _snapshot: trie.clone(),
+    });
     Self {
-      trie: txn.trie.commit(),
+      trie,
       _marker: PhantomData,
     }
   }

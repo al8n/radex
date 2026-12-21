@@ -470,11 +470,13 @@ fn derive_table_index_propagates_supports_clean_validation() {
 
     fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &Row) {}
 
-    fn commit(txn: Self::Txn) -> Self {
-      txn.seen_inserts.set(txn.seen_inserts.get() + txn.staged);
+    fn commit(txn: &mut Self::Txn) -> Self {
+      txn
+        .seen_inserts
+        .set(txn.seen_inserts.get() + core::mem::take(&mut txn.staged));
       Self {
-        begins: txn.begins,
-        seen_inserts: txn.seen_inserts,
+        begins: Rc::clone(&txn.begins),
+        seen_inserts: Rc::clone(&txn.seen_inserts),
       }
     }
 
@@ -780,7 +782,7 @@ fn derive_table_index_propagates_needs_per_row_remove_and_validate_owned() {
       assert_eq!(pk, old.0.borrow_mut().0.to_be_bytes().as_slice());
     }
 
-    fn commit(_txn: Self::Txn) -> Self {
+    fn commit(_txn: &mut Self::Txn) -> Self {
       Self
     }
 
