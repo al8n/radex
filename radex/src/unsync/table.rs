@@ -353,13 +353,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     if let TxnInner::Clean(table) = &self.inner {
       let primary = table.primary.clone();
       let indexes = table.indexes.begin();
+      self.invalidated = true;
       self.inner = TxnInner::Dirty {
         primary,
         indexes,
         pk_buf: Vec::new(),
       };
+    } else {
+      self.invalidated = true;
     }
-    self.invalidated = true;
     match &mut self.inner {
       TxnInner::Dirty {
         primary,
@@ -385,6 +387,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           Some(indexes) => indexes,
           None => table.indexes.begin(),
         };
+        self.invalidated = true;
         self.inner = TxnInner::Dirty {
           primary,
           indexes,
@@ -393,7 +396,6 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       }
       TxnInner::Dirty { .. } => unreachable!(),
     }
-    self.invalidated = true;
     match &mut self.inner {
       TxnInner::Dirty {
         primary,
@@ -442,6 +444,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             Some(old) => Idx::apply_update(indexes, pk_buf.as_slice(), old, &row),
             None => Idx::apply_insert(indexes, pk_buf.as_slice(), &row),
           }
+          drop(row);
           trim_scratch(pk_buf);
           self.invalidated = false;
           Ok(prev)
@@ -476,6 +479,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             Some(old) => Idx::apply_update(indexes, pk_buf.as_slice(), old, &row),
             None => Idx::apply_insert(indexes, pk_buf.as_slice(), &row),
           }
+          drop(row);
           trim_scratch(pk_buf);
           self.invalidated = false;
           Ok(prev)
@@ -505,6 +509,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           Some(old) => Idx::apply_update(indexes, pk_buf.as_slice(), old, &row),
           None => Idx::apply_insert(indexes, pk_buf.as_slice(), &row),
         }
+        drop(row);
         trim_scratch(pk_buf);
         self.invalidated = false;
         Ok(prev)
@@ -644,6 +649,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           });
           trim_scratch(pk_buf);
         }
+        drop(ops);
         self.invalidated = false;
         removed
       }

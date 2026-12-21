@@ -1470,15 +1470,23 @@ fn optional_unique_index_clone_drop_panic_invalidates_composite_txn() {
         .is_err()
       );
 
-      // Case 2: apply_insert with None key panics while dropping unused clone; composite cannot commit.
+      // Case 2a: apply_insert with None key does not clone or drop a row in UniqueIndex.
       let mut txn2 = <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::begin(&idx);
       arm.set(true);
+      <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::apply_insert(
+        &mut txn2,
+        &pk1,
+        &new_none_row,
+      );
+      assert!(arm.get());
+
+      // Case 2b: apply_insert overwriting an existing key panics while dropping the displaced
+      // clone before invalidated is cleared; composite cannot commit.
+      arm.set(false);
+      <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::apply_insert(&mut txn2, &pk1, &old_row);
+      arm.set(true);
       let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::apply_insert(
-          &mut txn2,
-          &pk1,
-          &new_none_row,
-        );
+        <$idx_ty as TableIndex<DropPanicCloneRow, RowPk>>::apply_insert(&mut txn2, &pk1, &old_row);
       }));
       assert_eq!(
         res2.unwrap_err().downcast_ref::<&str>(),
@@ -1507,4 +1515,397 @@ fn optional_unique_index_clone_drop_panic_invalidates_composite_txn() {
     ),
     (unsync::UniqueIndex::new(), unsync::SecondaryIndex::new())
   );
+}
+
+#[test]
+fn unique_index_unchanged_key_update_drops_displaced_row_after_extractor_guard() {
+  use radex::{TableIndex, UniqueIndex};
+
+  #[derive(Debug)]
+  struct SharedCellRow {
+    id: u64,
+    key: u64,
+    rev: u64,
+    shared: Rc<RefCell<u64>>,
+  }
+
+  impl Clone for SharedCellRow {
+    fn clone(&self) -> Self {
+      Self {
+        id: self.id,
+        key: self.key,
+        rev: self.rev,
+        shared: Rc::clone(&self.shared),
+      }
+    }
+  }
+
+  impl CheapClone for SharedCellRow {}
+
+  impl Drop for SharedCellRow {
+    fn drop(&mut self) {
+      // Mutably borrows the exact RefCell borrowed by `SharedCellKey::extract`.
+      *self.shared.borrow_mut() += 1;
+    }
+  }
+
+  struct RowPk;
+  impl PrimaryKey<SharedCellRow> for RowPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &SharedCellRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct SharedCellKey;
+  impl KeyExtractor<SharedCellRow> for SharedCellKey {
+    const NAME: &'static str = "shared_cell.unique";
+    type Key = u64;
+    type Ref<'a> = core::cell::RefMut<'a, u64>;
+    fn extract(row: &SharedCellRow) -> Option<Self::Ref<'_>> {
+      let mut guard = row.shared.borrow_mut();
+      *guard = row.key;
+      Some(guard)
+    }
+  }
+
+  let shared = Rc::new(RefCell::new(0u64));
+  let mk = |rev: u64, key: u64| SharedCellRow {
+    id: 1,
+    key,
+    rev,
+    shared: Rc::clone(&shared),
+  };
+
+  // Sync Table + UniqueIndex: unchanged-key update and changed-key update must not borrow-conflict.
+  let tbl = Table::<SharedCellRow, RowPk, UniqueIndex<SharedCellRow, SharedCellKey>>::new();
+  let mut tx = tbl.txn();
+  tx.insert(mk(1, 42)).unwrap();
+  tx.insert(mk(2, 42)).unwrap();
+  let snap1 = tx.commit();
+  assert_eq!(snap1.indexes().get(&42u64).unwrap().rev, 2);
+
+  let mut tx = snap1.txn();
+  tx.insert(mk(3, 42)).unwrap();
+  tx.insert(mk(4, 99)).unwrap();
+  let snap2 = tx.commit();
+  assert!(snap2.indexes().get(&42u64).is_none());
+  assert_eq!(snap2.indexes().get(&99u64).unwrap().rev, 4);
+
+  // Direct sync UniqueIndex::apply_insert overwrite must also drop displaced row after guard.
+  let mut u_txn =
+    <UniqueIndex<SharedCellRow, SharedCellKey> as TableIndex<SharedCellRow, RowPk>>::begin(
+      snap2.indexes(),
+    );
+  let pk1 = 1u64.to_be_bytes();
+  <UniqueIndex<SharedCellRow, SharedCellKey> as TableIndex<SharedCellRow, RowPk>>::apply_insert(
+    &mut u_txn,
+    &pk1,
+    &mk(5, 99),
+  );
+  let u_idx =
+    <UniqueIndex<SharedCellRow, SharedCellKey> as TableIndex<SharedCellRow, RowPk>>::commit(u_txn);
+  assert_eq!(u_idx.get(&99u64).unwrap().rev, 5);
+
+  // Unsync Table + unsync::UniqueIndex: exact same unchanged-key and overwrite checks.
+  let utbl =
+    unsync::Table::<SharedCellRow, RowPk, unsync::UniqueIndex<SharedCellRow, SharedCellKey>>::new();
+  let mut utx = utbl.txn();
+  utx.insert(mk(1, 42)).unwrap();
+  utx.insert(mk(2, 42)).unwrap();
+  let usnap1 = utx.commit();
+  assert_eq!(usnap1.indexes().get(&42u64).unwrap().rev, 2);
+
+  let mut utx = usnap1.txn();
+  utx.insert(mk(3, 42)).unwrap();
+  utx.insert(mk(4, 99)).unwrap();
+  let usnap2 = utx.commit();
+  assert!(usnap2.indexes().get(&42u64).is_none());
+  assert_eq!(usnap2.indexes().get(&99u64).unwrap().rev, 4);
+
+  let mut uu_txn = <unsync::UniqueIndex<SharedCellRow, SharedCellKey> as TableIndex<
+    SharedCellRow,
+    RowPk,
+  >>::begin(usnap2.indexes());
+  <unsync::UniqueIndex<SharedCellRow, SharedCellKey> as TableIndex<SharedCellRow, RowPk>>::apply_insert(
+    &mut uu_txn,
+    &pk1,
+    &mk(5, 99),
+  );
+  let uu_idx = <unsync::UniqueIndex<SharedCellRow, SharedCellKey> as TableIndex<
+    SharedCellRow,
+    RowPk,
+  >>::commit(uu_txn);
+  assert_eq!(uu_idx.get(&99u64).unwrap().rev, 5);
+}
+
+#[test]
+fn table_txn_insert_row_drop_panic_invalidates_txn() {
+  use core::cell::Cell;
+  use radex::{Error, RadixKey, TableIndex};
+
+  #[derive(Debug)]
+  struct OrigDropPanicRow {
+    id: u64,
+    arm: Rc<Cell<bool>>,
+    is_clone: bool,
+  }
+
+  impl Clone for OrigDropPanicRow {
+    fn clone(&self) -> Self {
+      Self {
+        id: self.id,
+        arm: Rc::clone(&self.arm),
+        is_clone: true,
+      }
+    }
+  }
+
+  impl CheapClone for OrigDropPanicRow {}
+
+  impl Drop for OrigDropPanicRow {
+    fn drop(&mut self) {
+      if !self.is_clone && self.arm.replace(false) {
+        panic!("input-row-drop-boom");
+      }
+    }
+  }
+
+  struct RowPk;
+  impl PrimaryKey<OrigDropPanicRow> for RowPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &OrigDropPanicRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  #[derive(Clone, Default)]
+  struct NoCleanIndex;
+  impl TableIndex<OrigDropPanicRow, RowPk> for NoCleanIndex {
+    type Txn = ();
+    const SUPPORTS_CLEAN_VALIDATION: bool = false;
+    fn begin(&self) -> Self::Txn {}
+    fn validate_insert(
+      _txn: &Self::Txn,
+      _pk: &[<u64 as RadixKey>::Owned],
+      _row: &OrigDropPanicRow,
+    ) -> Result<(), Error> {
+      Ok(())
+    }
+    fn validate_update(
+      _txn: &Self::Txn,
+      _pk: &[<u64 as RadixKey>::Owned],
+      _old: &OrigDropPanicRow,
+      _new: &OrigDropPanicRow,
+    ) -> Result<(), Error> {
+      Ok(())
+    }
+    fn apply_insert(
+      _txn: &mut Self::Txn,
+      _pk: &[<u64 as RadixKey>::Owned],
+      _row: &OrigDropPanicRow,
+    ) {
+    }
+    fn apply_update(
+      _txn: &mut Self::Txn,
+      _pk: &[<u64 as RadixKey>::Owned],
+      _old: &OrigDropPanicRow,
+      _new: &OrigDropPanicRow,
+    ) {
+    }
+    fn remove(_txn: &mut Self::Txn, _pk: &[<u64 as RadixKey>::Owned], _old: &OrigDropPanicRow) {}
+    fn commit(_txn: Self::Txn) -> Self {
+      Self
+    }
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  macro_rules! check_table_paths {
+    ($tbl_fast:expr, $tbl_fallback:expr) => {{
+      let arm = Rc::new(Cell::new(false));
+      let mk = |id: u64| OrigDropPanicRow {
+        id,
+        arm: Rc::clone(&arm),
+        is_clone: false,
+      };
+
+      // Clean fast path:
+      let tbl = $tbl_fast;
+      let mut tx = tbl.txn();
+      arm.set(true);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.insert(mk(1));
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"input-row-drop-boom")
+      );
+      assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.commit())).is_err());
+
+      // Clean fallback path (SUPPORTS_CLEAN_VALIDATION = false):
+      let tbl2 = $tbl_fallback;
+      let mut tx2 = tbl2.txn();
+      arm.set(true);
+      let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx2.insert(mk(1));
+      }));
+      assert_eq!(
+        res2.unwrap_err().downcast_ref::<&str>(),
+        Some(&"input-row-drop-boom")
+      );
+      assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx2.commit())).is_err());
+
+      // Dirty path:
+      let mut tx3 = tbl.txn();
+      arm.set(false);
+      tx3.insert(mk(1)).unwrap();
+      arm.set(true);
+      let res3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx3.insert(mk(2));
+      }));
+      assert_eq!(
+        res3.unwrap_err().downcast_ref::<&str>(),
+        Some(&"input-row-drop-boom")
+      );
+      assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx3.commit())).is_err());
+    }};
+  }
+
+  check_table_paths!(
+    Table::<OrigDropPanicRow, RowPk, ()>::new(),
+    Table::<OrigDropPanicRow, RowPk, NoCleanIndex>::new()
+  );
+  check_table_paths!(
+    unsync::Table::<OrigDropPanicRow, RowPk, ()>::new(),
+    unsync::Table::<OrigDropPanicRow, RowPk, NoCleanIndex>::new()
+  );
+}
+
+#[test]
+fn table_txn_remove_where_ops_drop_panic_invalidates_txn() {
+  use core::cell::Cell;
+
+  #[derive(Debug)]
+  struct PanicComp {
+    byte: u8,
+    arm: Rc<Cell<bool>>,
+  }
+
+  impl Clone for PanicComp {
+    fn clone(&self) -> Self {
+      Self {
+        byte: self.byte,
+        arm: Rc::clone(&self.arm),
+      }
+    }
+  }
+
+  impl PartialEq for PanicComp {
+    fn eq(&self, other: &Self) -> bool {
+      self.byte == other.byte
+    }
+  }
+  impl Eq for PanicComp {}
+
+  impl PartialOrd for PanicComp {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+      Some(self.cmp(other))
+    }
+  }
+  impl Ord for PanicComp {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+      self.byte.cmp(&other.byte)
+    }
+  }
+
+  impl Drop for PanicComp {
+    fn drop(&mut self) {
+      if self.byte == 1 && self.arm.replace(false) {
+        panic!("ops-comp-drop-boom");
+      }
+    }
+  }
+
+  #[derive(Debug)]
+  struct CompRow {
+    key: [u8; 2],
+    arm_stage: Rc<Cell<bool>>,
+    arm: Rc<Cell<bool>>,
+  }
+
+  impl Clone for CompRow {
+    fn clone(&self) -> Self {
+      Self {
+        key: self.key,
+        arm_stage: Rc::clone(&self.arm_stage),
+        arm: Rc::clone(&self.arm),
+      }
+    }
+  }
+
+  impl CheapClone for CompRow {}
+
+  impl Drop for CompRow {
+    fn drop(&mut self) {
+      if self.key[1] == 0 && self.arm_stage.replace(false) {
+        self.arm.set(true);
+      }
+    }
+  }
+
+  struct CompPk;
+  impl PrimaryKey<CompRow> for CompPk {
+    type Key = [PanicComp];
+    type Ref<'a> = Vec<PanicComp>;
+    fn extract(row: &CompRow) -> Self::Ref<'_> {
+      alloc::vec![
+        PanicComp {
+          byte: row.key[0],
+          arm: Rc::clone(&row.arm),
+        },
+        PanicComp {
+          byte: row.key[1],
+          arm: Rc::clone(&row.arm),
+        },
+      ]
+    }
+  }
+
+  macro_rules! check_remove_where {
+    ($tbl_expr:expr) => {{
+      let arm_stage = Rc::new(Cell::new(false));
+      let arm = Rc::new(Cell::new(false));
+      let mk = |b1: u8| CompRow {
+        key: [1, b1],
+        arm_stage: Rc::clone(&arm_stage),
+        arm: Rc::clone(&arm),
+      };
+
+      let tbl = $tbl_expr;
+      let mut tx = tbl.txn();
+      tx.insert(mk(0)).unwrap();
+      tx.insert(mk(1)).unwrap();
+      tx.insert(mk(2)).unwrap();
+
+      // Deleting `[1, 0]` keeps two sibling leaves (`[1, 1]` and `[1, 2]`) under shared parent
+      // prefix `[1]`, so the trie never drops or path-compresses `[1]`, while `ops` owns `[1, 0]`.
+      // Dropping uniquely-owned removed row `[1, 0]` arms `arm` so `drop(ops)` triggers
+      // `PanicComp::drop` on `byte == 1` strictly before `invalidated = false`.
+      arm_stage.set(true);
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tx.remove_where(|row| row.key[1] == 0)
+      }));
+      assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"ops-comp-drop-boom")
+      );
+      assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.commit())).is_err());
+    }};
+  }
+
+  check_remove_where!(Table::<CompRow, CompPk, ()>::new());
+  check_remove_where!(unsync::Table::<CompRow, CompPk, ()>::new());
 }

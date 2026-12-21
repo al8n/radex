@@ -952,10 +952,17 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
     txn.invalidated = true;
     {
-      let cloned = row.cheap_clone();
-      if let Some(key) = E::extract(row) {
-        txn.trie.insert(&*key, cloned);
+      let UniqueIndexTxn { trie, key_buf, .. } = txn;
+      let has_key = if let Some(key) = E::extract(row) {
+        fill_owned_key(key_buf, &*key);
+        true
+      } else {
+        false
+      };
+      if has_key {
+        trie.insert(key_buf.as_slice(), row.cheap_clone());
       }
+      trim_scratch(key_buf);
     }
     txn.invalidated = false;
   }
@@ -970,6 +977,13 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
     txn.invalidated = true;
     {
+      enum UniqueUpdateAction {
+        None,
+        RemoveOld,
+        ReplaceInKeyBuf,
+        RemoveOldAndInsertAlt,
+      }
+
       let UniqueIndexTxn {
         trie,
         key_buf,
@@ -982,28 +996,34 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
       } else {
         false
       };
-      let mut pending_row = Some(new.cheap_clone());
-      let mut remove_old = has_old;
-      let mut insert_new = false;
-      if let Some(nk) = E::extract(new) {
-        if !has_old || cmp_owned_to_key(key_buf, &*nk) == Ordering::Equal {
-          trie.insert(&*nk, pending_row.take().expect("row present"));
-          remove_old = false;
+      let action = if let Some(nk) = E::extract(new) {
+        if !has_old {
+          fill_owned_key(key_buf, &*nk);
+          UniqueUpdateAction::ReplaceInKeyBuf
+        } else if cmp_owned_to_key(key_buf, &*nk) == Ordering::Equal {
+          UniqueUpdateAction::ReplaceInKeyBuf
         } else {
           fill_owned_key(alt_key_buf, &*nk);
-          insert_new = true;
+          UniqueUpdateAction::RemoveOldAndInsertAlt
+        }
+      } else if has_old {
+        UniqueUpdateAction::RemoveOld
+      } else {
+        UniqueUpdateAction::None
+      };
+      match action {
+        UniqueUpdateAction::None => {}
+        UniqueUpdateAction::RemoveOld => {
+          trie.remove(key_buf.as_slice());
+        }
+        UniqueUpdateAction::ReplaceInKeyBuf => {
+          trie.insert(key_buf.as_slice(), new.cheap_clone());
+        }
+        UniqueUpdateAction::RemoveOldAndInsertAlt => {
+          trie.remove(key_buf.as_slice());
+          trie.insert(alt_key_buf.as_slice(), new.cheap_clone());
         }
       }
-      if remove_old {
-        trie.remove(key_buf.as_slice());
-      }
-      if insert_new {
-        trie.insert(
-          alt_key_buf.as_slice(),
-          pending_row.take().expect("row present"),
-        );
-      }
-      drop(pending_row);
       trim_scratch(key_buf);
       trim_scratch(alt_key_buf);
     }
