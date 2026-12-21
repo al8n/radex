@@ -675,7 +675,16 @@ impl<C> KeyBufGuard<C> {
 
   #[inline]
   pub(crate) fn extend<I: IntoIterator<Item = C>>(&mut self, iter: I) {
-    self.buf.as_mut().expect("active key buffer").extend(iter);
+    let buf = self.buf.as_mut().expect("active key buffer");
+    if !core::mem::needs_drop::<C>() {
+      buf.extend(iter);
+      return;
+    }
+    let iter = iter.into_iter();
+    buf.reserve(iter.size_hint().0);
+    for item in iter {
+      buf.push(item);
+    }
   }
 
   #[inline]
@@ -683,11 +692,15 @@ impl<C> KeyBufGuard<C> {
   where
     C: Clone,
   {
-    self
-      .buf
-      .as_mut()
-      .expect("active key buffer")
-      .extend_from_slice(other);
+    let buf = self.buf.as_mut().expect("active key buffer");
+    if !core::mem::needs_drop::<C>() {
+      buf.extend_from_slice(other);
+      return;
+    }
+    buf.reserve(other.len());
+    for item in other {
+      buf.push(item.clone());
+    }
   }
 
   /// Drops the buffer explicitly on the normal path (strictly before clearing `invalidated` or

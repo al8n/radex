@@ -7642,3 +7642,539 @@ fn panicking_validation_or_extractor_isolates_materialized_key_buffer_drop() {
     unsync::MultiIndex<GuardRow, GuardMultiKey>
   );
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn key_buf_guard_extend_reserves_before_obtaining_element() {
+  use core::{
+    cmp::Ordering as CmpOrd,
+    sync::atomic::{AtomicBool, Ordering},
+  };
+
+  struct HintComp {
+    val: u8,
+    is_owned: bool,
+    panic_on_drop: Arc<AtomicBool>,
+  }
+  impl Clone for HintComp {
+    fn clone(&self) -> Self {
+      Self {
+        val: self.val,
+        is_owned: true,
+        panic_on_drop: Arc::clone(&self.panic_on_drop),
+      }
+    }
+  }
+  impl PartialEq for HintComp {
+    fn eq(&self, other: &Self) -> bool {
+      self.val == other.val
+    }
+  }
+  impl Eq for HintComp {}
+  impl PartialOrd for HintComp {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+      Some(self.cmp(other))
+    }
+  }
+  impl Ord for HintComp {
+    fn cmp(&self, other: &Self) -> CmpOrd {
+      self.val.cmp(&other.val)
+    }
+  }
+  impl Drop for HintComp {
+    fn drop(&mut self) {
+      if self.is_owned && self.panic_on_drop.load(Ordering::SeqCst) {
+        panic!("hint-comp-drop-boom");
+      }
+    }
+  }
+
+  struct HintKey {
+    comps: Vec<HintComp>,
+    panic_first_hint: Arc<AtomicBool>,
+    panic_after_yield_hint: Arc<AtomicBool>,
+    panic_second_next: Arc<AtomicBool>,
+  }
+
+  struct HintIter<'a> {
+    slice: &'a [HintComp],
+    idx: usize,
+    panic_first_hint: &'a AtomicBool,
+    panic_after_yield_hint: &'a AtomicBool,
+    panic_second_next: &'a AtomicBool,
+  }
+
+  impl<'a> Iterator for HintIter<'a> {
+    type Item = &'a HintComp;
+
+    fn next(&mut self) -> Option<Self::Item> {
+      if self.idx == 1 && self.panic_second_next.load(Ordering::SeqCst) {
+        panic!("second-next-boom");
+      }
+      let item = self.slice.get(self.idx)?;
+      self.idx += 1;
+      Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+      if self.idx == 0 && self.panic_first_hint.load(Ordering::SeqCst) {
+        panic!("initial-size-hint-boom");
+      }
+      if self.idx > 0 && self.panic_after_yield_hint.load(Ordering::SeqCst) {
+        panic!("post-yield-size-hint-boom");
+      }
+      (0, None)
+    }
+  }
+
+  impl RadixKey for HintKey {
+    type Component<'a> = &'a HintComp;
+    type Owned = HintComp;
+    type Iter<'a> = HintIter<'a>;
+
+    fn components(&self) -> Self::Iter<'_> {
+      HintIter {
+        slice: self.comps.as_slice(),
+        idx: 0,
+        panic_first_hint: &self.panic_first_hint,
+        panic_after_yield_hint: &self.panic_after_yield_hint,
+        panic_second_next: &self.panic_second_next,
+      }
+    }
+
+    fn to_owned(c: Self::Component<'_>) -> Self::Owned {
+      c.clone()
+    }
+
+    fn compare(owned: &Self::Owned, walked: Self::Component<'_>) -> CmpOrd {
+      owned.cmp(walked)
+    }
+  }
+
+  #[derive(Clone)]
+  struct HintRow(Arc<HintKey>);
+  impl CheapClone for HintRow {}
+
+  struct HintPk;
+  impl PrimaryKey<HintRow> for HintPk {
+    type Key = HintKey;
+    type Ref<'a> = &'a HintKey;
+    fn extract(row: &HintRow) -> Self::Ref<'_> {
+      &row.0
+    }
+  }
+
+  let assert_msg = |res: std::thread::Result<()>, expected: &str| {
+    assert_eq!(
+      res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+      Some(expected)
+    );
+  };
+
+  macro_rules! verify_hint_extend {
+    ($table_ty:ty) => {{
+      let drop_arm = Arc::new(AtomicBool::new(false));
+      let first_hint = Arc::new(AtomicBool::new(false));
+      let after_yield_hint = Arc::new(AtomicBool::new(true));
+      let second_next = Arc::new(AtomicBool::new(false));
+      let mk = |vals: &[u8]| {
+        HintRow(Arc::new(HintKey {
+          comps: vals
+            .iter()
+            .map(|&val| HintComp {
+              val,
+              is_owned: false,
+              panic_on_drop: Arc::clone(&drop_arm),
+            })
+            .collect(),
+          panic_first_hint: Arc::clone(&first_hint),
+          panic_after_yield_hint: Arc::clone(&after_yield_hint),
+          panic_second_next: Arc::clone(&second_next),
+        }))
+      };
+
+      // 1. `KeyBufGuard::extend` calls `size_hint` only before obtaining any element, so an
+      //    iterator whose `size_hint` would panic if polled after `next()` succeeds cleanly.
+      let tbl = <$table_ty>::new();
+      let mut tx = tbl.txn();
+      assert!(tx.insert(mk(&[1, 2, 3])).is_ok());
+      assert_eq!(tx.len(), 1);
+
+      // 2. A panic in the initial `size_hint()` runs before any owned component is produced.
+      drop_arm.store(true, Ordering::SeqCst);
+      first_hint.store(true, Ordering::SeqCst);
+      assert_msg(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = tx.insert(mk(&[4, 5]));
+        })),
+        "initial-size-hint-boom",
+      );
+      first_hint.store(false, Ordering::SeqCst);
+
+      // 3. A panic in `next()` on the 2nd component isolates dropping the 1st owned component.
+      second_next.store(true, Ordering::SeqCst);
+      assert_msg(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = tx.insert(mk(&[6, 7]));
+        })),
+        "second-next-boom",
+      );
+      second_next.store(false, Ordering::SeqCst);
+      drop_arm.store(false, Ordering::SeqCst);
+      drop(tx);
+    }};
+  }
+
+  verify_hint_extend!(Table<HintRow, HintPk>);
+  verify_hint_extend!(unsync::Table<HintRow, HintPk>);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn bucket_comparisons_guard_temporary_and_avoid_internal_clones() {
+  use core::{
+    cmp::Ordering as CmpOrd,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  };
+
+  struct CmpComp {
+    val: u8,
+    is_owned: bool,
+    clones: Arc<AtomicUsize>,
+    panic_on_cmp: Arc<AtomicBool>,
+    panic_on_drop: Arc<AtomicBool>,
+  }
+  impl Clone for CmpComp {
+    fn clone(&self) -> Self {
+      self.clones.fetch_add(1, Ordering::SeqCst);
+      Self {
+        val: self.val,
+        is_owned: true,
+        clones: Arc::clone(&self.clones),
+        panic_on_cmp: Arc::clone(&self.panic_on_cmp),
+        panic_on_drop: Arc::clone(&self.panic_on_drop),
+      }
+    }
+  }
+  impl PartialEq for CmpComp {
+    fn eq(&self, other: &Self) -> bool {
+      self.cmp(other) == CmpOrd::Equal
+    }
+  }
+  impl Eq for CmpComp {}
+  impl PartialOrd for CmpComp {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+      Some(self.cmp(other))
+    }
+  }
+  impl Ord for CmpComp {
+    fn cmp(&self, other: &Self) -> CmpOrd {
+      if self.panic_on_cmp.load(Ordering::SeqCst) {
+        panic!("cmp-boom");
+      }
+      self.val.cmp(&other.val)
+    }
+  }
+  impl Drop for CmpComp {
+    fn drop(&mut self) {
+      if self.is_owned && self.panic_on_drop.load(Ordering::SeqCst) {
+        panic!("cmp-comp-drop-boom");
+      }
+    }
+  }
+
+  struct CmpRowInner {
+    pk: [CmpComp; 1],
+    sec: u64,
+  }
+  #[derive(Clone)]
+  struct CmpRow(Arc<CmpRowInner>);
+  impl CheapClone for CmpRow {}
+  impl core::fmt::Debug for CmpRow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.debug_struct("CmpRow").field("sec", &self.0.sec).finish()
+    }
+  }
+
+  struct CmpPk;
+  impl PrimaryKey<CmpRow> for CmpPk {
+    type Key = [CmpComp];
+    type Ref<'a> = &'a [CmpComp];
+    fn extract(row: &CmpRow) -> Self::Ref<'_> {
+      row.0.pk.as_slice()
+    }
+  }
+  struct CmpSec;
+  impl KeyExtractor<CmpRow> for CmpSec {
+    const NAME: &'static str = "cmp.sec";
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &CmpRow) -> Option<Self::Ref<'_>> {
+      Some(&row.0.sec)
+    }
+  }
+
+  let mk_comp = |val: u8,
+                 clones: &Arc<AtomicUsize>,
+                 cmp_arm: &Arc<AtomicBool>,
+                 drop_arm: &Arc<AtomicBool>| CmpComp {
+    val,
+    is_owned: false,
+    clones: Arc::clone(clones),
+    panic_on_cmp: Arc::clone(cmp_arm),
+    panic_on_drop: Arc::clone(drop_arm),
+  };
+  let mk_row = |val: u8,
+                sec: u64,
+                clones: &Arc<AtomicUsize>,
+                cmp_arm: &Arc<AtomicBool>,
+                drop_arm: &Arc<AtomicBool>| {
+    CmpRow(Arc::new(CmpRowInner {
+      pk: [mk_comp(val, clones, cmp_arm, drop_arm)],
+      sec,
+    }))
+  };
+
+  let assert_msg = |res: std::thread::Result<()>, expected: &str| {
+    assert_eq!(
+      res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+      Some(expected)
+    );
+  };
+
+  // 1. Public Bucket::{get, insert, remove} guard the temporary owned component during `cmp`.
+  macro_rules! verify_public_bucket {
+    ($bucket_ty:ty) => {{
+      let clones = Arc::new(AtomicUsize::new(0));
+      let cmp_arm = Arc::new(AtomicBool::new(false));
+      let drop_arm = Arc::new(AtomicBool::new(false));
+      let r1 = mk_row(1, 7, &clones, &cmp_arm, &drop_arm);
+      let r2 = mk_row(2, 7, &clones, &cmp_arm, &drop_arm);
+      let q = [mk_comp(2, &clones, &cmp_arm, &drop_arm)];
+      let b = <$bucket_ty>::single(r1);
+
+      cmp_arm.store(true, Ordering::SeqCst);
+      drop_arm.store(true, Ordering::SeqCst);
+      assert_msg(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = b.get::<CmpPk, _>(q.as_slice());
+        })),
+        "cmp-boom",
+      );
+      assert_msg(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = b.clone().insert::<CmpPk, _>(q.as_slice(), r2.clone());
+        })),
+        "cmp-boom",
+      );
+      assert_msg(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = b.clone().remove::<CmpPk, _>(q.as_slice());
+        })),
+        "cmp-boom",
+      );
+      cmp_arm.store(false, Ordering::SeqCst);
+      drop_arm.store(false, Ordering::SeqCst);
+    }};
+  }
+
+  verify_public_bucket!(radex::Bucket<CmpRow>);
+  verify_public_bucket!(unsync::Bucket<CmpRow>);
+
+  // 2. Internal SecondaryIndex bucket insertion & batch removal use `cmp_owned_to_key` (no extra
+  //    temporary component clones) and isolate unwinds when `cmp` + `drop` both panic.
+  macro_rules! verify_table_bucket_cmp {
+    ($table_ty:ty, $idx_ty:ty) => {{
+      let clones = Arc::new(AtomicUsize::new(0));
+      let cmp_arm = Arc::new(AtomicBool::new(false));
+      let drop_arm = Arc::new(AtomicBool::new(false));
+      let tbl = <$table_ty>::new();
+      let mut tx = tbl.txn();
+      tx.insert(mk_row(1, 7, &clones, &cmp_arm, &drop_arm))
+        .unwrap();
+      let tbl = tx.commit();
+
+      // Inserting a second row into the occupied bucket at sec=7 compares against row 1's PK.
+      let mut tx2 = tbl.txn();
+      let r2 = mk_row(2, 7, &clones, &cmp_arm, &drop_arm);
+      tx2.insert(r2).unwrap();
+      let tbl2 = tx2.commit();
+
+      // `remove_prefix` invokes `bucket_txn_remove_group` -> `cur.contains_pk`.
+      let mut tx3 = tbl2.txn();
+      clones.store(0, Ordering::SeqCst);
+      let empty_prefix: &[CmpComp] = &[];
+      assert_eq!(tx3.remove_prefix(empty_prefix), 2);
+      // Only `pk_buf` materialization clones occur (1 per row = 2), ZERO clones inside `contains_pk`!
+      assert_eq!(clones.load(Ordering::SeqCst), 2);
+      let done = tx3.commit();
+      assert!(done.is_empty());
+      assert!(done.indexes().is_empty());
+
+      // Panicking `cmp` + panicking `drop` during occupied-bucket `apply_insert` does not abort.
+      let mut stx = <$idx_ty as radex::TableIndex<CmpRow, CmpPk>>::begin(tbl.indexes());
+      let r3 = mk_row(3, 7, &clones, &cmp_arm, &drop_arm);
+      let pk3 = [mk_comp(3, &clones, &cmp_arm, &drop_arm)];
+      cmp_arm.store(true, Ordering::SeqCst);
+      drop_arm.store(true, Ordering::SeqCst);
+      assert_msg(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          <$idx_ty as radex::TableIndex<CmpRow, CmpPk>>::apply_insert(&mut stx, pk3.as_slice(), &r3);
+        })),
+        "cmp-boom",
+      );
+      cmp_arm.store(false, Ordering::SeqCst);
+      drop_arm.store(false, Ordering::SeqCst);
+      drop(stx);
+    }};
+  }
+
+  verify_table_bucket_cmp!(
+    Table<CmpRow, CmpPk, SecondaryIndex<CmpRow, CmpSec>>,
+    SecondaryIndex<CmpRow, CmpSec>
+  );
+  verify_table_bucket_cmp!(
+    unsync::Table<CmpRow, CmpPk, unsync::SecondaryIndex<CmpRow, CmpSec>>,
+    unsync::SecondaryIndex<CmpRow, CmpSec>
+  );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn removal_planner_finish_propagates_drop_panic_during_outer_unwind() {
+  use core::{
+    cmp::Ordering as CmpOrd,
+    sync::atomic::{AtomicBool, Ordering},
+  };
+
+  // Panics only when `clone_depth == 2` (the copies owned by `RemovalPlanner::{data, tip}`),
+  // letting `key_buf` (`clone_depth == 1`) drop cleanly so the panic fires inside
+  // `RemovalPlanner::finish()` itself.
+  struct PlanComp {
+    val: u8,
+    clone_depth: u8,
+    panic_depth2: Arc<AtomicBool>,
+  }
+  impl Clone for PlanComp {
+    fn clone(&self) -> Self {
+      Self {
+        val: self.val,
+        clone_depth: self.clone_depth.saturating_add(1),
+        panic_depth2: Arc::clone(&self.panic_depth2),
+      }
+    }
+  }
+  impl PartialEq for PlanComp {
+    fn eq(&self, other: &Self) -> bool {
+      self.val == other.val
+    }
+  }
+  impl Eq for PlanComp {}
+  impl PartialOrd for PlanComp {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+      Some(self.cmp(other))
+    }
+  }
+  impl Ord for PlanComp {
+    fn cmp(&self, other: &Self) -> CmpOrd {
+      self.val.cmp(&other.val)
+    }
+  }
+  impl Drop for PlanComp {
+    fn drop(&mut self) {
+      if self.clone_depth == 2 && self.panic_depth2.load(Ordering::SeqCst) {
+        panic!("planner-key-drop-boom");
+      }
+    }
+  }
+
+  struct PlanRowInner {
+    id: u8,
+    pk: [PlanComp; 1],
+  }
+  #[derive(Clone)]
+  struct PlanRow(Arc<PlanRowInner>);
+  impl CheapClone for PlanRow {}
+
+  struct PlanPk;
+  impl PrimaryKey<PlanRow> for PlanPk {
+    type Key = [PlanComp];
+    type Ref<'a> = &'a [PlanComp];
+    fn extract(row: &PlanRow) -> Self::Ref<'_> {
+      row.0.pk.as_slice()
+    }
+  }
+
+  struct OnUnwind<F: FnOnce()>(Option<F>);
+  impl<F: FnOnce()> Drop for OnUnwind<F> {
+    fn drop(&mut self) {
+      if let Some(f) = self.0.take() {
+        f();
+      }
+    }
+  }
+
+  macro_rules! verify_planner_finish {
+    ($table_ty:ty) => {{
+      for remove_all in [true, false] {
+        let panic_depth2 = Arc::new(AtomicBool::new(false));
+        let mk_row = |id: u8| {
+          PlanRow(Arc::new(PlanRowInner {
+            id,
+            pk: [PlanComp {
+              val: id,
+              clone_depth: 0,
+              panic_depth2: Arc::clone(&panic_depth2),
+            }],
+          }))
+        };
+        let tbl = <$table_ty>::new();
+        let mut init = tbl.txn();
+        assert!(init.insert(mk_row(1)).is_ok());
+        if !remove_all {
+          assert!(init.insert(mk_row(2)).is_ok());
+        }
+        let committed = init.commit();
+        let expected_len = committed.len();
+
+        let observed_msg = Arc::new(std::sync::Mutex::new(None::<&'static str>));
+        let observed_len = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let observed_msg_c = Arc::clone(&observed_msg);
+        let observed_len_c = Arc::clone(&observed_len);
+        let panic_depth2_c = Arc::clone(&panic_depth2);
+
+        let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+          let _guard = OnUnwind(Some(move || {
+            assert!(std::thread::panicking());
+            let mut tx = committed.txn();
+            panic_depth2_c.store(true, Ordering::SeqCst);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+              if remove_all {
+                tx.remove_where(|_| true)
+              } else {
+                tx.remove_where(|r| r.0.id == 1)
+              }
+            }));
+            panic_depth2_c.store(false, Ordering::SeqCst);
+            let msg = res
+              .err()
+              .and_then(|p| p.downcast_ref::<&'static str>().copied());
+            *observed_msg_c.lock().unwrap() = msg;
+            observed_len_c.store(tx.len(), Ordering::SeqCst);
+            drop(tx);
+          }));
+          panic!("outer-unwind");
+        }));
+        assert_eq!(
+          outer.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some("outer-unwind")
+        );
+        assert_eq!(*observed_msg.lock().unwrap(), Some("planner-key-drop-boom"));
+        assert_eq!(observed_len.load(Ordering::SeqCst), expected_len);
+      }
+    }};
+  }
+
+  verify_planner_finish!(Table<PlanRow, PlanPk>);
+  verify_planner_finish!(unsync::Table<PlanRow, PlanPk>);
+}

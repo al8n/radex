@@ -210,15 +210,20 @@ impl<'a, Row, C: Ord + Clone> RemovalPlanner<'a, Row, C> {
 
   fn finish(mut self) -> RemovalPlan<C> {
     if !self.has_selected {
+      self.tip.drop_now();
+      self.data.drop_now();
       return RemovalPlan::Empty;
     }
     if !self.has_kept {
+      self.tip.drop_now();
+      self.data.drop_now();
       return RemovalPlan::RemoveAll;
     }
     if self.entries.len() > self.finalized_ops {
       debug_assert!(self.left_guard >= 1);
       self.collapse_tail(self.left_guard);
     }
+    self.tip.drop_now();
     RemovalPlan::Ops(CompactRemovalOps {
       entries: self.entries,
       data: self.data,
@@ -738,6 +743,31 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> DeferredCleanup<Row, Pk, Idx> {
       .last()
       .unwrap_or_else(|| self.base_primary())
   }
+
+  #[inline]
+  fn split_latest_and_rows(
+    &mut self,
+  ) -> (&Radix<<Pk::Key as RadixKey>::Owned, Row>, &mut Vec<Row>) {
+    let latest = self.deferred_roots.last().unwrap_or_else(|| {
+      self
+        ._base_table
+        .as_ref()
+        .expect("base table snapshot present")
+        .primary_ref()
+    });
+    (latest, &mut self.deferred_rows)
+  }
+}
+
+#[inline]
+fn sole_descendant_in<'a, C, Row, K>(primary: &'a RadixTxn<C, Row>, prefix: &K) -> Option<&'a Row>
+where
+  C: Ord,
+  K: RadixKey<Owned = C> + ?Sized,
+{
+  let mut it = primary.descendants_inclusive(prefix);
+  let only = it.next()?;
+  it.next().is_none().then_some(only)
 }
 
 #[inline]
@@ -752,13 +782,75 @@ where
 {
   let mut cur_iter = primary.descendants_inclusive(prefix);
   let mut snap_iter = snap.descendants_inclusive(prefix);
-  loop {
-    match (cur_iter.next(), snap_iter.next()) {
-      (Some(cur), Some(orig)) if core::ptr::eq(cur, orig) => {}
-      (None, None) => return true,
-      _ => return false,
+  if core::mem::needs_drop::<C>() {
+    let Some(first_cur) = cur_iter.next() else {
+      return true;
+    };
+    if cur_iter.next().is_none() {
+      return snap_iter.any(|orig| core::ptr::eq(first_cur, orig));
+    }
+    let mut cur_iter = primary.descendants_inclusive(prefix);
+    loop {
+      match (cur_iter.next(), snap_iter.next()) {
+        (Some(cur), Some(orig)) if core::ptr::eq(cur, orig) => {}
+        (None, None) => return true,
+        _ => return false,
+      }
     }
   }
+  for cur in cur_iter {
+    if !snap_iter.any(|orig| core::ptr::eq(cur, orig)) {
+      return false;
+    }
+  }
+  true
+}
+
+#[inline]
+fn collect_retained_subtree_rows<'a, C, Row, K>(
+  primary: &RadixTxn<C, Row>,
+  snap: &'a Radix<C, Row>,
+  prefix: &K,
+  out: &mut Vec<&'a Row>,
+) -> bool
+where
+  C: Ord,
+  K: RadixKey<Owned = C> + ?Sized,
+{
+  let start = out.len();
+  let mut cur_iter = primary.descendants_inclusive(prefix);
+  let mut snap_iter = snap.descendants_inclusive(prefix);
+  if core::mem::needs_drop::<C>() {
+    let Some(first_cur) = cur_iter.next() else {
+      return true;
+    };
+    if cur_iter.next().is_none() {
+      if let Some(orig) = snap_iter.find(|orig| core::ptr::eq(first_cur, *orig)) {
+        out.push(orig);
+        return true;
+      }
+      return false;
+    }
+    let mut cur_iter = primary.descendants_inclusive(prefix);
+    loop {
+      match (cur_iter.next(), snap_iter.next()) {
+        (Some(cur), Some(orig)) if core::ptr::eq(cur, orig) => out.push(orig),
+        (None, None) => return true,
+        _ => {
+          out.truncate(start);
+          return false;
+        }
+      }
+    }
+  }
+  for cur in cur_iter {
+    let Some(orig) = snap_iter.find(|orig| core::ptr::eq(cur, *orig)) else {
+      out.truncate(start);
+      return false;
+    };
+    out.push(orig);
+  }
+  true
 }
 
 fn all_ops_retained_in<C, Row>(
@@ -789,6 +881,39 @@ where
   all
 }
 
+fn collect_retained_ops_rows<'a, C, Row>(
+  primary: &RadixTxn<C, Row>,
+  snap: &'a Radix<C, Row>,
+  ops: &CompactRemovalOps<C>,
+  out: &mut Vec<&'a Row>,
+) -> bool
+where
+  C: Ord + Clone,
+{
+  let start = out.len();
+  let mut all = true;
+  ops.for_each_op(|key, exact| {
+    if !all {
+      return;
+    }
+    if exact {
+      if let Some((cur, orig)) = primary.get(key).zip(snap.get(key))
+        && core::ptr::eq(cur, orig)
+      {
+        out.push(orig);
+      } else {
+        all = false;
+      }
+    } else if !collect_retained_subtree_rows(primary, snap, key, out) {
+      all = false;
+    }
+  });
+  if !all {
+    out.truncate(start);
+  }
+  all
+}
+
 fn private_ops_are_single_terminal<C, Row>(
   primary: &RadixTxn<C, Row>,
   snap: &Radix<C, Row>,
@@ -802,9 +927,7 @@ where
     if !ok || exact {
       return;
     }
-    if !subtree_retained_in(primary, snap, key)
-      && !(primary.get(key).is_some() && primary.descendants_inclusive(key).nth(1).is_none())
-    {
+    if !subtree_retained_in(primary, snap, key) && sole_descendant_in(primary, key).is_none() {
       ok = false;
     }
   });
@@ -1395,35 +1518,45 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>();
     let removed_count = if !needs_root_defer && !Idx::NEEDS_PER_ROW_REMOVE {
       primary.delete_prefix(q)
-    } else if subtree_retained_in(primary, cleanup.latest_primary(), q) {
-      if Idx::NEEDS_PER_ROW_REMOVE {
-        let selected: Vec<&Row> = cleanup.latest_primary().descendants_inclusive(q).collect();
-        Idx::__remove_batch(indexes, &selected);
-      }
-      primary.delete_prefix(q)
-    } else if primary.get(q).is_some()
-      && primary.descendants_inclusive(q).nth(1).is_none()
-      && (!core::mem::needs_drop::<Row>()
-        || !core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>())
+    } else if !Idx::NEEDS_PER_ROW_REMOVE
+      && subtree_retained_in(primary, cleanup.latest_primary(), q)
     {
-      let Some(old) = primary.remove(q) else {
+      primary.delete_prefix(q)
+    } else if Idx::NEEDS_PER_ROW_REMOVE && {
+      let mut selected = Vec::new();
+      if collect_retained_subtree_rows(primary, cleanup.latest_primary(), q, &mut selected) {
+        Idx::__remove_batch(indexes, &selected);
+        true
+      } else {
+        false
+      }
+    } {
+      primary.delete_prefix(q)
+    } else if (!core::mem::needs_drop::<Row>()
+      || !core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>())
+      && let Some(only) = sole_descendant_in(primary, q)
+    {
+      let mut full_pk = crate::KeyBufGuard::new();
+      {
+        let extracted = Pk::extract(only);
+        full_pk.extend(extracted.components().map(Pk::Key::to_owned));
+      }
+      let Some(old) = primary.remove(full_pk.as_slice()) else {
         unreachable!()
       };
       if Idx::NEEDS_PER_ROW_REMOVE {
         let old_ref = self.staging.stage_row(old);
-        let mut old_pk = crate::KeyBufGuard::new();
-        {
-          let extracted = Pk::extract(old_ref);
-          old_pk.extend(extracted.components().map(Pk::Key::to_owned));
-        }
-        Idx::remove(indexes, &old_pk, old_ref);
-        old_pk.drop_now();
+        Idx::remove(indexes, &full_pk, old_ref);
+        full_pk.drop_now();
         let removed = self.staging.take_pending_row();
         if core::mem::needs_drop::<Row>() {
           cleanup.deferred_rows.push(removed);
         }
-      } else if core::mem::needs_drop::<Row>() {
-        cleanup.deferred_rows.push(old);
+      } else {
+        if core::mem::needs_drop::<Row>() {
+          cleanup.deferred_rows.push(old);
+        }
+        full_pk.drop_now();
       }
       1
     } else if !Idx::NEEDS_PER_ROW_REMOVE {
@@ -1444,18 +1577,13 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       let placeholder = Radix::new().txn();
       let snap = core::mem::replace(primary, placeholder).commit();
       *primary = snap.txn();
-      if needs_root_defer {
-        cleanup.deferred_roots.push(snap);
-        let snap_ref = cleanup
-          .deferred_roots
-          .last()
-          .expect("just pushed pre-prefix snapshot");
-        let selected: Vec<&Row> = snap_ref.descendants_inclusive(q).collect();
-        Idx::__remove_batch(indexes, &selected);
-      } else {
-        let selected: Vec<&Row> = snap.descendants_inclusive(q).collect();
-        Idx::__remove_batch(indexes, &selected);
-      }
+      cleanup.deferred_roots.push(snap);
+      let snap_ref = cleanup
+        .deferred_roots
+        .last()
+        .expect("just pushed pre-prefix snapshot");
+      let selected: Vec<&Row> = snap_ref.descendants_inclusive(q).collect();
+      Idx::__remove_batch(indexes, &selected);
       primary.delete_prefix(q)
     };
     self.invalidated = false;
@@ -1495,42 +1623,33 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           cleanup,
         } = self.ensure_dirty_mut();
         let count = primary.len();
-        if Idx::__SUPPORTS_BULK_CLEAR {
-          if needs_root_defer {
-            #[cfg(feature = "watch")]
-            let fresh = cleanup.base_primary().txn();
-            #[cfg(not(feature = "watch"))]
-            let fresh = Radix::new().txn();
-            let old_snap = core::mem::replace(primary, fresh).commit();
-            primary.clear();
-            cleanup.deferred_roots.push(old_snap);
-          } else {
-            primary.clear();
-          }
-          Idx::__clear(indexes);
-        } else if needs_root_defer || Idx::NEEDS_PER_ROW_REMOVE {
+        if !needs_root_defer && !Idx::NEEDS_PER_ROW_REMOVE {
+          primary.clear();
+        } else if Idx::__SUPPORTS_BULK_CLEAR {
           #[cfg(feature = "watch")]
           let fresh = cleanup.base_primary().txn();
           #[cfg(not(feature = "watch"))]
           let fresh = Radix::new().txn();
           let old_snap = core::mem::replace(primary, fresh).commit();
           primary.clear();
-          if needs_root_defer {
-            cleanup.deferred_roots.push(old_snap);
-            if Idx::NEEDS_PER_ROW_REMOVE {
-              let old_snap_ref = cleanup
-                .deferred_roots
-                .last()
-                .expect("just pushed pre-remove snapshot");
-              let selected: Vec<&Row> = old_snap_ref.values().collect();
-              Idx::__remove_batch(indexes, &selected);
-            }
-          } else {
-            let selected: Vec<&Row> = old_snap.values().collect();
+          cleanup.deferred_roots.push(old_snap);
+          Idx::__clear(indexes);
+        } else {
+          #[cfg(feature = "watch")]
+          let fresh = cleanup.base_primary().txn();
+          #[cfg(not(feature = "watch"))]
+          let fresh = Radix::new().txn();
+          let old_snap = core::mem::replace(primary, fresh).commit();
+          primary.clear();
+          cleanup.deferred_roots.push(old_snap);
+          if Idx::NEEDS_PER_ROW_REMOVE {
+            let old_snap_ref = cleanup
+              .deferred_roots
+              .last()
+              .expect("just pushed pre-remove snapshot");
+            let selected: Vec<&Row> = old_snap_ref.values().collect();
             Idx::__remove_batch(indexes, &selected);
           }
-        } else {
-          primary.clear();
         }
         self.invalidated = false;
         count
@@ -1552,21 +1671,30 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
               removed += primary.delete_prefix(key);
             }
           });
-        } else if all_ops_retained_in(primary, cleanup.latest_primary(), &ops) {
-          if Idx::NEEDS_PER_ROW_REMOVE {
-            let latest = cleanup.latest_primary();
-            let mut selected = Vec::with_capacity(selected_ordinals.len());
-            ops.for_each_op(|key, exact| {
-              if exact {
-                if let Some(old) = latest.get(key) {
-                  selected.push(old);
+        } else if !Idx::NEEDS_PER_ROW_REMOVE
+          && all_ops_retained_in(primary, cleanup.latest_primary(), &ops)
+        {
+          ops.for_each_op(|key, exact| {
+            if exact {
+              if let Some(old) = primary.remove(key) {
+                if core::mem::needs_drop::<Row>() {
+                  cleanup.deferred_rows.push(old);
                 }
-              } else {
-                selected.extend(latest.descendants_inclusive(key));
+                removed += 1;
               }
-            });
+            } else {
+              removed += primary.delete_prefix(key);
+            }
+          });
+        } else if Idx::NEEDS_PER_ROW_REMOVE && {
+          let mut selected = Vec::with_capacity(selected_ordinals.len());
+          if collect_retained_ops_rows(primary, cleanup.latest_primary(), &ops, &mut selected) {
             Idx::__remove_batch(indexes, &selected);
+            true
+          } else {
+            false
           }
+        } {
           ops.for_each_op(|key, exact| {
             if exact {
               if let Some(old) = primary.remove(key) {
@@ -1584,43 +1712,49 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           && private_ops_are_single_terminal(primary, cleanup.latest_primary(), &ops)
         {
           if Idx::NEEDS_PER_ROW_REMOVE {
-            let deferred_start = cleanup.deferred_rows.len();
-            let mut tmp_rows = Vec::new();
             let mut retained_op_ordinals = Vec::new();
-            let mut op_idx = 0usize;
-            ops.for_each_op(|key, exact| {
-              if !exact && subtree_retained_in(primary, cleanup.latest_primary(), key) {
-                retained_op_ordinals.push(op_idx);
-              } else if let Some(old) = primary.remove(key) {
-                if core::mem::needs_drop::<Row>() {
-                  cleanup.deferred_rows.push(old);
+            {
+              let (latest, deferred_rows) = cleanup.split_latest_and_rows();
+              let deferred_start = deferred_rows.len();
+              let mut tmp_rows = Vec::new();
+              let mut selected = Vec::with_capacity(selected_ordinals.len());
+              let mut full_pk = crate::KeyBufGuard::new();
+              let mut op_idx = 0usize;
+              ops.for_each_op(|key, exact| {
+                if !exact && collect_retained_subtree_rows(primary, latest, key, &mut selected) {
+                  retained_op_ordinals.push(op_idx);
                 } else {
-                  tmp_rows.push(old);
+                  let old = if exact {
+                    primary.remove(key)
+                  } else {
+                    full_pk.clear();
+                    {
+                      let only =
+                        sole_descendant_in(primary, key).expect("sole private descendant present");
+                      let extracted = Pk::extract(only);
+                      full_pk.extend(extracted.components().map(Pk::Key::to_owned));
+                    }
+                    primary.remove(full_pk.as_slice())
+                  };
+                  if let Some(old) = old {
+                    if core::mem::needs_drop::<Row>() {
+                      deferred_rows.push(old);
+                    } else {
+                      tmp_rows.push(old);
+                    }
+                    removed += 1;
+                  }
                 }
-                removed += 1;
-              }
-              op_idx += 1;
-            });
-            let latest = cleanup.latest_primary();
-            let mut selected = Vec::with_capacity(selected_ordinals.len());
-            if !retained_op_ordinals.is_empty() {
-              let mut cur_idx = 0usize;
-              let mut ord_pos = 0usize;
-              ops.for_each_op(|key, _exact| {
-                if ord_pos < retained_op_ordinals.len() && cur_idx == retained_op_ordinals[ord_pos]
-                {
-                  selected.extend(latest.descendants_inclusive(key));
-                  ord_pos += 1;
-                }
-                cur_idx += 1;
+                op_idx += 1;
               });
+              full_pk.drop_now();
+              if core::mem::needs_drop::<Row>() {
+                selected.extend(&deferred_rows[deferred_start..]);
+              } else {
+                selected.extend(&tmp_rows);
+              }
+              Idx::__remove_batch(indexes, &selected);
             }
-            if core::mem::needs_drop::<Row>() {
-              selected.extend(&cleanup.deferred_rows[deferred_start..]);
-            } else {
-              selected.extend(&tmp_rows);
-            }
-            Idx::__remove_batch(indexes, &selected);
             if !retained_op_ordinals.is_empty() {
               let mut cur_idx = 0usize;
               let mut ord_pos = 0usize;
@@ -1634,16 +1768,32 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
               });
             }
           } else {
+            let mut full_pk = crate::KeyBufGuard::new();
             ops.for_each_op(|key, exact| {
               if !exact && subtree_retained_in(primary, cleanup.latest_primary(), key) {
                 removed += primary.delete_prefix(key);
-              } else if let Some(old) = primary.remove(key) {
-                if core::mem::needs_drop::<Row>() {
-                  cleanup.deferred_rows.push(old);
+              } else {
+                let old = if exact {
+                  primary.remove(key)
+                } else {
+                  full_pk.clear();
+                  {
+                    let only =
+                      sole_descendant_in(primary, key).expect("sole private descendant present");
+                    let extracted = Pk::extract(only);
+                    full_pk.extend(extracted.components().map(Pk::Key::to_owned));
+                  }
+                  primary.remove(full_pk.as_slice())
+                };
+                if let Some(old) = old {
+                  if core::mem::needs_drop::<Row>() {
+                    cleanup.deferred_rows.push(old);
+                  }
+                  removed += 1;
                 }
-                removed += 1;
               }
             });
+            full_pk.drop_now();
           }
         } else {
           if needs_root_defer || Idx::NEEDS_PER_ROW_REMOVE {
@@ -1653,23 +1803,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             let placeholder = Radix::new().txn();
             let snap = core::mem::replace(primary, placeholder).commit();
             *primary = snap.txn();
-            if needs_root_defer {
-              cleanup.deferred_roots.push(snap);
-              if Idx::NEEDS_PER_ROW_REMOVE {
-                let snap_ref = cleanup
-                  .deferred_roots
-                  .last()
-                  .expect("just pushed pre-remove snapshot");
-                remove_selected_from_indexes::<Row, Pk, Idx>(
-                  indexes,
-                  snap_ref.values(),
-                  &selected_ordinals,
-                );
-              }
-            } else {
+            cleanup.deferred_roots.push(snap);
+            if Idx::NEEDS_PER_ROW_REMOVE {
+              let snap_ref = cleanup
+                .deferred_roots
+                .last()
+                .expect("just pushed pre-remove snapshot");
               remove_selected_from_indexes::<Row, Pk, Idx>(
                 indexes,
-                snap.values(),
+                snap_ref.values(),
                 &selected_ordinals,
               );
             }
@@ -1714,26 +1856,22 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     } = self.ensure_dirty_mut();
     let needs_root_defer =
       core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>();
-    if Idx::__SUPPORTS_BULK_CLEAR {
-      let removed_count = primary.len();
-      if needs_root_defer {
-        #[cfg(feature = "watch")]
-        let fresh = cleanup.base_primary().txn();
-        #[cfg(not(feature = "watch"))]
-        let fresh = Radix::new().txn();
-        let old_snap = core::mem::replace(primary, fresh).commit();
-        primary.clear();
-        cleanup.deferred_roots.push(old_snap);
-      } else {
-        primary.clear();
-      }
-      Idx::__clear(indexes);
-      self.invalidated = false;
-      return removed_count;
-    }
     if !Idx::NEEDS_PER_ROW_REMOVE && !needs_root_defer {
       let removed_count = primary.len();
       primary.clear();
+      self.invalidated = false;
+      return removed_count;
+    }
+    if Idx::__SUPPORTS_BULK_CLEAR {
+      let removed_count = primary.len();
+      #[cfg(feature = "watch")]
+      let fresh = cleanup.base_primary().txn();
+      #[cfg(not(feature = "watch"))]
+      let fresh = Radix::new().txn();
+      let old_snap = core::mem::replace(primary, fresh).commit();
+      primary.clear();
+      cleanup.deferred_roots.push(old_snap);
+      Idx::__clear(indexes);
       self.invalidated = false;
       return removed_count;
     }
@@ -1744,18 +1882,13 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     let old_snap = core::mem::replace(primary, fresh).commit();
     primary.clear();
     let removed_count = old_snap.len();
-    if needs_root_defer {
-      cleanup.deferred_roots.push(old_snap);
-      if Idx::NEEDS_PER_ROW_REMOVE {
-        let old_snap_ref = cleanup
-          .deferred_roots
-          .last()
-          .expect("just pushed pre-clear snapshot");
-        let selected: Vec<&Row> = old_snap_ref.values().collect();
-        Idx::__remove_batch(indexes, &selected);
-      }
-    } else if Idx::NEEDS_PER_ROW_REMOVE {
-      let selected: Vec<&Row> = old_snap.values().collect();
+    cleanup.deferred_roots.push(old_snap);
+    if Idx::NEEDS_PER_ROW_REMOVE {
+      let old_snap_ref = cleanup
+        .deferred_roots
+        .last()
+        .expect("just pushed pre-clear snapshot");
+      let selected: Vec<&Row> = old_snap_ref.values().collect();
       Idx::__remove_batch(indexes, &selected);
     }
     self.invalidated = false;
@@ -2420,6 +2553,252 @@ mod planner_tests {
           assert_eq!(dirty.indexes.3.roots.deferred_len(), 1);
         }
         _ => panic!("expected dirty indexed table transaction"),
+      }
+    }
+
+    // 4. Overlapping prefix deletions (`remove([i, 0])` then `remove_prefix([i])` and
+    //    `remove_where` shortened prefixes) keep retained roots at 0 for both committed and
+    //    private pairs, including 3-row committed prefixes.
+    {
+      // Committed 2-row prefixes (index-free and indexed).
+      for is_indexed in [false, true] {
+        if is_indexed {
+          let mut tx = indexed.txn();
+          for i in 0..N {
+            assert!(tx.remove([i, 0].as_slice()).is_some());
+            assert_eq!(tx.remove_prefix([i].as_slice()), 1);
+          }
+          match tx.inner.as_ref() {
+            Some(TxnInner::Dirty(dirty)) => {
+              assert!(dirty.primary.is_empty());
+              assert_eq!(dirty.cleanup.deferred_roots.len(), 0);
+            }
+            _ => panic!("expected dirty indexed table transaction"),
+          }
+          let committed = tx.commit();
+          assert!(committed.is_empty());
+          assert!(committed.indexes().0.is_empty());
+          assert!(committed.indexes().1.is_empty());
+          assert!(committed.indexes().2.is_empty());
+          assert!(committed.indexes().3.is_empty());
+        } else {
+          let mut pair_plain = Table::<std::sync::Arc<Row>, RowPk>::new();
+          {
+            let mut tx = pair_plain.txn();
+            for i in 0..N {
+              tx.insert(mk(std::vec![i, 0], i)).unwrap();
+              tx.insert(mk(std::vec![i, 1], i)).unwrap();
+            }
+            pair_plain = tx.commit();
+          }
+          let mut tx = pair_plain.txn();
+          for i in 0..N {
+            assert!(tx.remove([i, 0].as_slice()).is_some());
+            assert_eq!(tx.remove_prefix([i].as_slice()), 1);
+          }
+          match tx.inner.as_ref() {
+            Some(TxnInner::Dirty(dirty)) => {
+              assert!(dirty.primary.is_empty());
+              assert_eq!(dirty.cleanup.deferred_roots.len(), 0);
+            }
+            _ => panic!("expected dirty table transaction"),
+          }
+        }
+      }
+
+      // Committed 3-row prefixes: remove `[i, 0]` then `remove_prefix([i])` removes `[i, 1..=2]`
+      // with 0 new retained roots and leaves secondary indexes empty.
+      let mut three =
+        Table::<std::sync::Arc<Row>, RowPk, SecondaryIndex<std::sync::Arc<Row>, GrpU32>>::new();
+      {
+        let mut tx = three.txn();
+        for i in 0..N {
+          tx.insert(mk(std::vec![i, 0], i)).unwrap();
+          tx.insert(mk(std::vec![i, 1], i)).unwrap();
+          tx.insert(mk(std::vec![i, 2], i)).unwrap();
+        }
+        three = tx.commit();
+      }
+      {
+        let mut tx = three.txn();
+        for i in 0..N {
+          assert!(tx.remove([i, 0].as_slice()).is_some());
+          assert_eq!(tx.remove_prefix([i].as_slice()), 2);
+        }
+        match tx.inner.as_ref() {
+          Some(TxnInner::Dirty(dirty)) => {
+            assert!(dirty.primary.is_empty());
+            assert_eq!(dirty.cleanup.deferred_roots.len(), 0);
+          }
+          _ => panic!("expected dirty 3-row indexed table transaction"),
+        }
+        let done = tx.commit();
+        assert!(done.is_empty());
+        assert!(done.indexes().is_empty());
+      }
+
+      // Private uncommitted `[i, 0]` / `[i, 1]`: `remove([i, 0])` then `remove_prefix([i])`
+      // resolves the sole descendant `[i, 1]` without retaining redundant roots.
+      {
+        let empty_idx = Table::<std::sync::Arc<Row>, RowPk, BucketIdx>::new();
+        let mut tx = empty_idx.txn();
+        for i in 0..N {
+          tx.insert(mk(std::vec![i, 0], i)).unwrap();
+          tx.insert(mk(std::vec![i, 1], i)).unwrap();
+        }
+        for i in 0..N {
+          assert!(tx.remove([i, 0].as_slice()).is_some());
+          assert_eq!(tx.remove_prefix([i].as_slice()), 1);
+        }
+        match tx.inner.as_ref() {
+          Some(TxnInner::Dirty(dirty)) => {
+            assert!(dirty.primary.is_empty());
+            assert_eq!(dirty.cleanup.deferred_roots.len(), 0);
+          }
+          _ => panic!("expected dirty private indexed table transaction"),
+        }
+        let done = tx.commit();
+        assert!(done.is_empty());
+        assert!(done.indexes().0.is_empty());
+      }
+
+      // `remove_where` shortened prefixes after removing `[i, 0]` (both committed and private).
+      for is_private in [false, true] {
+        let mut tbl =
+          Table::<std::sync::Arc<Row>, RowPk, SecondaryIndex<std::sync::Arc<Row>, GrpU32>>::new();
+        let mut tx = if is_private {
+          let mut tx = tbl.txn();
+          for i in 0..N {
+            tx.insert(mk(std::vec![i, 0], i)).unwrap();
+            tx.insert(mk(std::vec![i, 1], i)).unwrap();
+          }
+          tx.insert(mk(std::vec![N + 10, 0], N + 10)).unwrap();
+          tx
+        } else {
+          {
+            let mut tx = tbl.txn();
+            for i in 0..N {
+              tx.insert(mk(std::vec![i, 0], i)).unwrap();
+              tx.insert(mk(std::vec![i, 1], i)).unwrap();
+            }
+            tx.insert(mk(std::vec![N + 10, 0], N + 10)).unwrap();
+            tbl = tx.commit();
+          }
+          tbl.txn()
+        };
+        for i in 0..N {
+          assert!(tx.remove([i, 0].as_slice()).is_some());
+        }
+        assert_eq!(tx.remove_where(|r| r.pk[0] < N), N as usize);
+        match tx.inner.as_ref() {
+          Some(TxnInner::Dirty(dirty)) => {
+            assert_eq!(dirty.primary.len(), 1);
+            assert_eq!(dirty.cleanup.deferred_roots.len(), 0);
+          }
+          _ => panic!("expected dirty remove_where table transaction"),
+        }
+        let done = tx.commit();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done.indexes().len(), 1);
+      }
+    }
+
+    // 5. Clearing private drop-free indexed tries detaches and retains old primary and index
+    //    roots for post-unlock teardown, while preserving the drop-free index-free fast path.
+    #[derive(Clone, Copy, Debug)]
+    struct CopyRow {
+      id: u64,
+      grp: u64,
+    }
+    impl cheap_clone::CheapClone for CopyRow {}
+
+    struct CopyPk;
+    impl PrimaryKey<CopyRow> for CopyPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &CopyRow) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+    struct CopyUniq;
+    impl KeyExtractor<CopyRow> for CopyUniq {
+      const NAME: &'static str = "copy.uniq";
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &CopyRow) -> Option<Self::Ref<'_>> {
+        Some(&row.id)
+      }
+    }
+    struct CopySec;
+    impl KeyExtractor<CopyRow> for CopySec {
+      const NAME: &'static str = "copy.sec";
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &CopyRow) -> Option<Self::Ref<'_>> {
+        Some(&row.grp)
+      }
+    }
+    struct CopyMulti;
+    impl MultiKeyExtractor<CopyRow> for CopyMulti {
+      const NAME: &'static str = "copy.multi";
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      type Iter<'a> = core::iter::Once<&'a u64>;
+      fn extract(row: &CopyRow) -> Self::Iter<'_> {
+        core::iter::once(&row.grp)
+      }
+    }
+    type CopyIdx = (
+      crate::UniqueIndex<CopyRow, CopyUniq>,
+      SecondaryIndex<CopyRow, CopySec>,
+      MultiIndex<CopyRow, CopyMulti>,
+    );
+    for use_remove_where_all in [false, true] {
+      let tbl = Table::<CopyRow, CopyPk, CopyIdx>::new();
+      let mut tx = tbl.txn();
+      for i in 0..u64::from(N) {
+        tx.insert(CopyRow { id: i, grp: i }).unwrap();
+      }
+      let removed = if use_remove_where_all {
+        tx.remove_where(|_| true)
+      } else {
+        tx.clear()
+      };
+      assert_eq!(removed, N as usize);
+      match tx.inner.as_ref() {
+        Some(TxnInner::Dirty(dirty)) => {
+          assert!(dirty.primary.is_empty());
+          assert_eq!(dirty.cleanup.deferred_roots.len(), 1);
+          assert_eq!(dirty.indexes.0.roots.deferred_len(), 1);
+          assert_eq!(dirty.indexes.1.roots.deferred_len(), 1);
+          assert_eq!(dirty.indexes.2.roots.deferred_len(), 1);
+        }
+        _ => panic!("expected dirty copy indexed table transaction"),
+      }
+      let done = tx.commit();
+      assert!(done.is_empty());
+      assert!(done.indexes().0.is_empty());
+      assert!(done.indexes().1.is_empty());
+      assert!(done.indexes().2.is_empty());
+
+      // Drop-free, index-free fast path stays direct without retaining roots.
+      let plain = Table::<CopyRow, CopyPk>::new();
+      let mut ptx = plain.txn();
+      for i in 0..u64::from(N) {
+        ptx.insert(CopyRow { id: i, grp: i }).unwrap();
+      }
+      let premoved = if use_remove_where_all {
+        ptx.remove_where(|_| true)
+      } else {
+        ptx.clear()
+      };
+      assert_eq!(premoved, N as usize);
+      match ptx.inner.as_ref() {
+        Some(TxnInner::Dirty(dirty)) => {
+          assert!(dirty.primary.is_empty());
+          assert_eq!(dirty.cleanup.deferred_roots.len(), 0);
+        }
+        _ => panic!("expected dirty copy plain table transaction"),
       }
     }
   }

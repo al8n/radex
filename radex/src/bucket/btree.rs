@@ -1,12 +1,11 @@
 macro_rules! define_btree {
   ($ptr:ident) => {
-    use core::{iter::FusedIterator, mem};
+    use core::{cmp::Ordering, iter::FusedIterator, mem};
     use std::{vec, vec::Vec};
 
-    use cheap_clone::CheapClone;
-    use iradix::RadixKey;
-
+    #[cfg(test)]
     use crate::{PrimaryKey, key::cmp_radix_pair};
+    use cheap_clone::CheapClone;
 
     /// Minimum degree of the internal COW B-tree.
     ///
@@ -216,17 +215,13 @@ macro_rules! define_btree {
         node.rows.last()
       }
 
-      pub(super) fn get<Pk, K>(&self, pk: &K) -> Option<&Row>
+      pub(super) fn get_by<F>(&self, cmp_row: &mut F) -> Option<&Row>
       where
-        Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        F: FnMut(&Row) -> Ordering,
       {
         let mut node: &BTreeNode<Row> = &self.root;
         loop {
-          match node.rows.binary_search_by(|r| {
-            let r_pk = Pk::extract(r);
-            cmp_radix_pair(&*r_pk, pk)
-          }) {
+          match node.rows.binary_search_by(&mut *cmp_row) {
             Ok(idx) => return Some(&node.rows[idx]),
             Err(idx) => {
               if node.children.is_empty() {
@@ -238,17 +233,16 @@ macro_rules! define_btree {
         }
       }
 
-      pub(super) fn insert_in_place<Pk, K>(
+      pub(super) fn insert_in_place_by<F>(
         &mut self,
-        pk: &K,
+        cmp_row: &mut F,
         scratch: &mut BTreeScratch<Row>,
       ) -> Option<(Row, $ptr<BTreeNode<Row>>)>
       where
-        Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        F: FnMut(&Row) -> Ordering,
         Row: CheapClone,
       {
-        match Self::insert_rec::<Pk, K>(&mut self.root, pk, scratch) {
+        match Self::insert_rec(&mut self.root, cmp_row, scratch) {
           InsertOutcome::Replaced => None,
           InsertOutcome::Inserted => {
             self.len += 1;
@@ -269,20 +263,16 @@ macro_rules! define_btree {
         }
       }
 
-      fn insert_rec<Pk, K>(
+      fn insert_rec<F>(
         node_ptr: &mut $ptr<BTreeNode<Row>>,
-        pk: &K,
+        cmp_row: &mut F,
         scratch: &mut BTreeScratch<Row>,
       ) -> InsertOutcome<Row>
       where
-        Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        F: FnMut(&Row) -> Ordering,
         Row: CheapClone,
       {
-        match node_ptr.rows.binary_search_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_radix_pair(&*r_pk, pk)
-        }) {
+        match node_ptr.rows.binary_search_by(&mut *cmp_row) {
           Ok(idx) => {
             if let Some(node) = $ptr::get_mut(node_ptr) {
               let new_row = scratch.pending_row.take().expect("staged incoming row");
@@ -325,7 +315,7 @@ macro_rules! define_btree {
               };
             }
 
-            match Self::insert_rec::<Pk, K>(&mut node.children[idx], pk, scratch) {
+            match Self::insert_rec(&mut node.children[idx], cmp_row, scratch) {
               InsertOutcome::Replaced => InsertOutcome::Replaced,
               InsertOutcome::Inserted => InsertOutcome::Inserted,
               InsertOutcome::Split { median, right } => {
@@ -350,22 +340,21 @@ macro_rules! define_btree {
         }
       }
 
-      pub(super) fn remove_in_place<Pk, K>(
+      pub(super) fn remove_in_place_by<F>(
         &mut self,
-        pk: &K,
+        cmp_row: &mut F,
         scratch: &mut BTreeScratch<Row>,
       ) -> bool
       where
-        Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        F: FnMut(&Row) -> Ordering,
         Row: CheapClone,
       {
         // Avoid any COW path-copying when removing an absent key.
-        if self.get::<Pk, K>(pk).is_none() {
+        if self.get_by(cmp_row).is_none() {
           return false;
         }
 
-        if Self::remove_rec::<Pk, K>(&mut self.root, pk, scratch) {
+        if Self::remove_rec(&mut self.root, cmp_row, scratch) {
           self.len -= 1;
           if self.len > 0 && self.root.rows.is_empty() && !self.root.children.is_empty() {
             let next_root = if let Some(root) = $ptr::get_mut(&mut self.root) {
@@ -380,20 +369,16 @@ macro_rules! define_btree {
         false
       }
 
-      fn remove_rec<Pk, K>(
+      fn remove_rec<F>(
         node_ptr: &mut $ptr<BTreeNode<Row>>,
-        pk: &K,
+        cmp_row: &mut F,
         scratch: &mut BTreeScratch<Row>,
       ) -> bool
       where
-        Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        F: FnMut(&Row) -> Ordering,
         Row: CheapClone,
       {
-        match node_ptr.rows.binary_search_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_radix_pair(&*r_pk, pk)
-        }) {
+        match node_ptr.rows.binary_search_by(&mut *cmp_row) {
           Ok(idx) => {
             if node_ptr.children.is_empty() {
               if let Some(node) = $ptr::get_mut(node_ptr) {
@@ -463,7 +448,7 @@ macro_rules! define_btree {
               return false;
             }
             let node = make_node_mut(node_ptr, &mut scratch.scratch_rows);
-            let removed = Self::remove_rec::<Pk, K>(&mut node.children[idx], pk, scratch);
+            let removed = Self::remove_rec(&mut node.children[idx], cmp_row, scratch);
             if removed && node.children[idx].rows.len() < BTREE_MIN_KEYS {
               Self::rebalance_child(node, idx, &mut scratch.scratch_rows);
             }

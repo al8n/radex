@@ -12,7 +12,7 @@ macro_rules! define_bucket_core {
     use crate::{
       PrimaryKey,
       bucket::{SMALL_PROMOTE_THRESHOLD, TREE_DEMOTE_THRESHOLD},
-      key::{cmp_radix_pair, eq_radix_pair},
+      key::{cmp_owned_to_key, cmp_radix_pair},
     };
 
     enum BucketInner<Row> {
@@ -86,25 +86,44 @@ macro_rules! define_bucket_core {
         }
       }
 
+      fn get_by<F>(&self, mut cmp_row: F) -> Option<&Row>
+      where
+        F: FnMut(&Row) -> Ordering,
+      {
+        match &self.inner {
+          BucketInner::Single(existing) => {
+            (cmp_row(existing) == Ordering::Equal).then_some(existing)
+          }
+          BucketInner::Small(rows) => rows
+            .binary_search_by(&mut cmp_row)
+            .ok()
+            .map(|idx| &rows[idx]),
+          BucketInner::Tree(tree) => tree.get_by(&mut cmp_row),
+        }
+      }
+
       pub(crate) fn get<Pk, K>(&self, pk: &K) -> Option<&Row>
       where
         Pk: PrimaryKey<Row>,
         K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
       {
-        match &self.inner {
-          BucketInner::Single(existing) => {
-            let existing_pk = Pk::extract(existing);
-            eq_radix_pair(&*existing_pk, pk).then_some(existing)
-          }
-          BucketInner::Small(rows) => rows
-            .binary_search_by(|r| {
-              let r_pk = Pk::extract(r);
-              cmp_radix_pair(&*r_pk, pk)
-            })
-            .ok()
-            .map(|idx| &rows[idx]),
-          BucketInner::Tree(tree) => tree.get::<Pk, K>(pk),
-        }
+        self.get_by(|r| {
+          let r_pk = Pk::extract(r);
+          cmp_radix_pair(&*r_pk, pk)
+        })
+      }
+
+      #[inline]
+      pub(crate) fn contains_pk<Pk>(&self, pk: &[<Pk::Key as RadixKey>::Owned]) -> bool
+      where
+        Pk: PrimaryKey<Row>,
+      {
+        self
+          .get_by(|r| {
+            let r_pk = Pk::extract(r);
+            cmp_owned_to_key(pk, &*r_pk).reverse()
+          })
+          .is_some()
       }
 
       pub(crate) fn insert<Pk, Q>(self, pk: &Q, row: Row) -> Self
@@ -117,7 +136,10 @@ macro_rules! define_bucket_core {
         scratch.set_bucket(self);
         scratch.btree.pending_row = Some(row);
         let pk = pk.as_query_key();
-        let displaced = scratch.insert_pending_in_place::<Pk, _>(pk);
+        let displaced = scratch.insert_pending_by(|r| {
+          let r_pk = Pk::extract(r);
+          cmp_radix_pair(&*r_pk, pk)
+        });
         drop(displaced);
         scratch
           .take_bucket()
@@ -133,7 +155,10 @@ macro_rules! define_bucket_core {
         let mut scratch = BucketScratchCore::new();
         scratch.set_bucket(self);
         let pk = pk.as_query_key();
-        let removed = scratch.remove_in_place::<Pk, _>(pk);
+        let removed = scratch.remove_by(|r| {
+          let r_pk = Pk::extract(r);
+          cmp_radix_pair(&*r_pk, pk)
+        });
         drop(removed);
         scratch.take_bucket()
       }
@@ -208,29 +233,31 @@ macro_rules! define_bucket_core {
         }
       }
 
-      pub(crate) fn insert_in_place<Pk, K>(&mut self, pk: &K, row: &Row) -> Option<Row>
+      pub(crate) fn insert_in_place<Pk>(
+        &mut self,
+        pk: &[<Pk::Key as RadixKey>::Owned],
+        row: &Row,
+      ) -> Option<Row>
       where
         Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
         self.btree.pending_row = Some(row.cheap_clone());
-        self.insert_pending_in_place::<Pk, K>(pk)
+        self.insert_pending_by(|r| {
+          let r_pk = Pk::extract(r);
+          cmp_owned_to_key(pk, &*r_pk).reverse()
+        })
       }
 
-      fn insert_pending_in_place<Pk, K>(&mut self, pk: &K) -> Option<Row>
+      fn insert_pending_by<F>(&mut self, mut cmp_row: F) -> Option<Row>
       where
-        Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        F: FnMut(&Row) -> Ordering,
         Row: CheapClone,
       {
         let bucket = self.bucket.as_mut().expect("staged bucket present");
         match &mut bucket.inner {
           BucketInner::Single(existing) => {
-            let ord = {
-              let existing_pk = Pk::extract(existing);
-              cmp_radix_pair(&*existing_pk, pk)
-            };
+            let ord = cmp_row(existing);
             let new_row = self.btree.pending_row.take().expect("staged incoming row");
             let Some(BucketCore {
               inner: BucketInner::Single(existing),
@@ -258,10 +285,7 @@ macro_rules! define_bucket_core {
             }
           }
           BucketInner::Small(rows) => {
-            let search = rows.binary_search_by(|r| {
-              let r_pk = Pk::extract(r);
-              cmp_radix_pair(&*r_pk, pk)
-            });
+            let search = rows.binary_search_by(&mut cmp_row);
             match search {
               Ok(idx) => {
                 if let Some(vec) = $ptr::get_mut(rows) {
@@ -337,7 +361,7 @@ macro_rules! define_bucket_core {
             }
           }
           BucketInner::Tree(tree) => {
-            if let Some((median, right)) = tree.insert_in_place::<Pk, K>(pk, &mut self.btree) {
+            if let Some((median, right)) = tree.insert_in_place_by(&mut cmp_row, &mut self.btree) {
               let Some(BucketCore {
                 inner: BucketInner::Tree(tree),
               }) = self.bucket.take()
@@ -355,20 +379,29 @@ macro_rules! define_bucket_core {
         }
       }
 
-      pub(crate) fn remove_in_place<Pk, K>(&mut self, pk: &K) -> Option<Row>
+      pub(crate) fn remove_in_place<Pk>(
+        &mut self,
+        pk: &[<Pk::Key as RadixKey>::Owned],
+      ) -> Option<Row>
       where
         Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        Row: CheapClone,
+      {
+        self.remove_by(|r| {
+          let r_pk = Pk::extract(r);
+          cmp_owned_to_key(pk, &*r_pk).reverse()
+        })
+      }
+
+      fn remove_by<F>(&mut self, mut cmp_row: F) -> Option<Row>
+      where
+        F: FnMut(&Row) -> Ordering,
         Row: CheapClone,
       {
         let bucket = self.bucket.as_mut().expect("staged bucket present");
         match &mut bucket.inner {
           BucketInner::Single(existing) => {
-            let matches = {
-              let existing_pk = Pk::extract(existing);
-              eq_radix_pair(&*existing_pk, pk)
-            };
-            if matches {
+            if cmp_row(existing) == Ordering::Equal {
               let Some(BucketCore {
                 inner: BucketInner::Single(existing),
               }) = self.bucket.take()
@@ -381,10 +414,7 @@ macro_rules! define_bucket_core {
             }
           }
           BucketInner::Small(rows) => {
-            let Ok(idx) = rows.binary_search_by(|r| {
-              let r_pk = Pk::extract(r);
-              cmp_radix_pair(&*r_pk, pk)
-            }) else {
+            let Ok(idx) = rows.binary_search_by(&mut cmp_row) else {
               return None;
             };
             if rows.len() <= 2 {
@@ -419,7 +449,7 @@ macro_rules! define_bucket_core {
             None
           }
           BucketInner::Tree(tree) => {
-            if !tree.remove_in_place::<Pk, K>(pk, &mut self.btree) {
+            if !tree.remove_in_place_by(&mut cmp_row, &mut self.btree) {
               return None;
             }
             if tree.len() == 0 {

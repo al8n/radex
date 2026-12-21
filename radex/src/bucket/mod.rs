@@ -134,7 +134,7 @@ impl<Row> Bucket<Row> {
   where
     Pk: PrimaryKey<Row>,
   {
-    self.core.get::<Pk, _>(pk).is_some()
+    self.core.contains_pk::<Pk>(pk)
   }
 }
 
@@ -166,23 +166,25 @@ impl<Row> BucketScratch<Row> {
   }
 
   #[inline]
-  pub(crate) fn insert_in_place<Pk, K>(&mut self, pk: &K, row: &Row) -> Option<Row>
+  pub(crate) fn insert_in_place<Pk>(
+    &mut self,
+    pk: &[<Pk::Key as RadixKey>::Owned],
+    row: &Row,
+  ) -> Option<Row>
   where
     Pk: PrimaryKey<Row>,
-    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
     Row: CheapClone,
   {
-    self.core.insert_in_place::<Pk, K>(pk, row)
+    self.core.insert_in_place::<Pk>(pk, row)
   }
 
   #[inline]
-  pub(crate) fn remove_in_place<Pk, K>(&mut self, pk: &K) -> Option<Row>
+  pub(crate) fn remove_in_place<Pk>(&mut self, pk: &[<Pk::Key as RadixKey>::Owned]) -> Option<Row>
   where
     Pk: PrimaryKey<Row>,
-    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
     Row: CheapClone,
   {
-    self.core.remove_in_place::<Pk, K>(pk)
+    self.core.remove_in_place::<Pk>(pk)
   }
 
   #[cfg(feature = "std")]

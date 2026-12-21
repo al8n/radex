@@ -447,7 +447,24 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   fn __clear(txn: &mut Self::Txn) {
     {
       let (trie, roots, _deferred_rows) = txn.begin_mutation_mut();
-      clear_unsync_index_trie::<_, _, Row>(trie, roots);
+      clear_unsync_index_trie(trie, roots);
+    }
+    txn.invalidated = false;
+  }
+
+  #[doc(hidden)]
+  fn __remove_batch(txn: &mut Self::Txn, rows: &[&Row])
+  where
+    Row: CheapClone,
+  {
+    {
+      let (trie, roots, deferred_rows) = txn.begin_mutation_mut();
+      for old in rows {
+        if let Some(ok) = extract_owned_key::<Row, E>(old) {
+          unique_txn_remove(trie, roots, deferred_rows, ok.as_slice());
+          ok.drop_now();
+        }
+      }
     }
     txn.invalidated = false;
   }
@@ -480,19 +497,15 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
 }
 
 #[inline]
-fn clear_unsync_index_trie<C, V, Row>(
+fn clear_unsync_index_trie<C, V>(
   trie: &mut Radix<C, V>,
   roots: &mut RetainedIndexRoots<Radix<C, V>>,
 ) {
   if trie.is_empty() {
     return;
   }
-  if core::mem::needs_drop::<Row>() || core::mem::needs_drop::<C>() {
-    let old_snap = core::mem::replace(trie, Radix::new());
-    roots.push_deferred(old_snap);
-  } else {
-    trie.clear();
-  }
+  let old_snap = core::mem::replace(trie, Radix::new());
+  roots.push_deferred(old_snap);
 }
 
 #[inline]
@@ -554,7 +567,7 @@ fn bucket_txn_insert<Row, Pk, K>(
     if clone_without_remove {
       let cloned = cur.clone();
       scratch.set_bucket(cloned);
-      if let Some(old) = scratch.insert_in_place::<Pk, _>(pk, row) {
+      if let Some(old) = scratch.insert_in_place::<Pk>(pk, row) {
         deferred_rows.push(old);
       }
       scratch
@@ -563,7 +576,7 @@ fn bucket_txn_insert<Row, Pk, K>(
     } else {
       let bucket = trie.remove(key).expect("existing bucket present");
       scratch.set_bucket(bucket);
-      if let Some(old) = scratch.insert_in_place::<Pk, _>(pk, row) {
+      if let Some(old) = scratch.insert_in_place::<Pk>(pk, row) {
         deferred_rows.push(old);
       }
       scratch
@@ -621,7 +634,7 @@ fn bucket_txn_remove<Row, Pk, K>(
   } else if retained || core::mem::needs_drop::<K::Owned>() {
     let cloned = cur.clone();
     scratch.set_bucket(cloned);
-    if let Some(old) = scratch.remove_in_place::<Pk, _>(pk) {
+    if let Some(old) = scratch.remove_in_place::<Pk>(pk) {
       deferred_rows.push(old);
     }
     if let Some(remaining) = scratch.take_bucket()
@@ -633,7 +646,7 @@ fn bucket_txn_remove<Row, Pk, K>(
   }
   if let Some(bucket) = trie.remove(key) {
     scratch.set_bucket(bucket);
-    if let Some(old) = scratch.remove_in_place::<Pk, _>(pk) {
+    if let Some(old) = scratch.remove_in_place::<Pk>(pk) {
       deferred_rows.push(old);
     }
     if let Some(remaining) = scratch.take_bucket()
@@ -1135,7 +1148,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   fn __clear(txn: &mut Self::Txn) {
     {
       let (trie, roots, _deferred_rows, _scratch) = txn.begin_mutation_mut();
-      clear_unsync_index_trie::<_, _, Row>(trie, roots);
+      clear_unsync_index_trie(trie, roots);
     }
     txn.invalidated = false;
   }
@@ -1145,34 +1158,44 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    if rows.len() <= 1 {
-      let mut pk_buf = crate::KeyBufGuard::new();
-      for old in rows {
-        pk_buf.clear();
-        {
-          let extracted = Pk::extract(old);
-          pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
-        }
-        <Self as TableIndex<Row, Pk>>::remove(txn, &pk_buf, old);
-      }
-      pk_buf.drop_now();
-      return;
-    }
     {
       let mut parts = txn.begin_mutation_mut();
-      let mut batch = OwnedKeyBatch::new();
-      for (row_idx, old) in rows.iter().enumerate() {
-        if let Some(k) = E::extract(old) {
-          batch.push(&*k, row_idx);
+      if rows.len() <= 1 {
+        let mut pk_buf = crate::KeyBufGuard::new();
+        for old in rows {
+          pk_buf.clear();
+          {
+            let extracted = Pk::extract(old);
+            pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+          }
+          if let Some(ok) = extract_owned_key::<Row, E>(old) {
+            bucket_txn_remove::<Row, Pk, _>(
+              parts.0,
+              parts.1,
+              parts.2,
+              parts.3,
+              ok.as_slice(),
+              &pk_buf,
+            );
+            ok.drop_now();
+          }
         }
+        pk_buf.drop_now();
+      } else {
+        let mut batch = OwnedKeyBatch::new();
+        for (row_idx, old) in rows.iter().enumerate() {
+          if let Some(k) = E::extract(old) {
+            batch.push(&*k, row_idx);
+          }
+        }
+        batch.sort_and_dedup();
+        let mut pk_buf = crate::KeyBufGuard::new();
+        batch.for_each_key_group(|key, row_indices| {
+          bucket_txn_remove_group::<Row, Pk, _>(&mut parts, key, rows, row_indices, &mut pk_buf);
+        });
+        pk_buf.drop_now();
+        batch.drop_now();
       }
-      batch.sort_and_dedup();
-      let mut pk_buf = crate::KeyBufGuard::new();
-      batch.for_each_key_group(|key, row_indices| {
-        bucket_txn_remove_group::<Row, Pk, _>(&mut parts, key, rows, row_indices, &mut pk_buf);
-      });
-      pk_buf.drop_now();
-      batch.drop_now();
     }
     txn.invalidated = false;
   }
@@ -1607,7 +1630,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   fn __clear(txn: &mut Self::Txn) {
     {
       let (trie, roots, _deferred_rows, _scratch) = txn.begin_mutation_mut();
-      clear_unsync_index_trie::<_, _, Row>(trie, roots);
+      clear_unsync_index_trie(trie, roots);
     }
     txn.invalidated = false;
   }
@@ -1617,34 +1640,38 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    if rows.len() <= 1 {
-      let mut pk_buf = crate::KeyBufGuard::new();
-      for old in rows {
-        pk_buf.clear();
-        {
-          let extracted = Pk::extract(old);
-          pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
-        }
-        <Self as TableIndex<Row, Pk>>::remove(txn, &pk_buf, old);
-      }
-      pk_buf.drop_now();
-      return;
-    }
     {
       let mut parts = txn.begin_mutation_mut();
-      let mut batch = OwnedKeyBatch::new();
-      for (row_idx, old) in rows.iter().enumerate() {
-        for k in E::extract(old) {
-          batch.push(&*k, row_idx);
+      if rows.len() <= 1 {
+        let mut pk_buf = crate::KeyBufGuard::new();
+        for old in rows {
+          pk_buf.clear();
+          {
+            let extracted = Pk::extract(old);
+            pk_buf.extend(extracted.components().map(Pk::Key::to_owned));
+          }
+          let keys = collect_multi_keys::<Row, E>(old);
+          for ok in keys.iter() {
+            bucket_txn_remove::<Row, Pk, _>(parts.0, parts.1, parts.2, parts.3, ok, &pk_buf);
+          }
+          keys.drop_now();
         }
+        pk_buf.drop_now();
+      } else {
+        let mut batch = OwnedKeyBatch::new();
+        for (row_idx, old) in rows.iter().enumerate() {
+          for k in E::extract(old) {
+            batch.push(&*k, row_idx);
+          }
+        }
+        batch.sort_and_dedup();
+        let mut pk_buf = crate::KeyBufGuard::new();
+        batch.for_each_key_group(|key, row_indices| {
+          bucket_txn_remove_group::<Row, Pk, _>(&mut parts, key, rows, row_indices, &mut pk_buf);
+        });
+        pk_buf.drop_now();
+        batch.drop_now();
       }
-      batch.sort_and_dedup();
-      let mut pk_buf = crate::KeyBufGuard::new();
-      batch.for_each_key_group(|key, row_indices| {
-        bucket_txn_remove_group::<Row, Pk, _>(&mut parts, key, rows, row_indices, &mut pk_buf);
-      });
-      pk_buf.drop_now();
-      batch.drop_now();
     }
     txn.invalidated = false;
   }

@@ -53,6 +53,52 @@ where
   }
 }
 
+/// Guards a single temporary owned key component during cross-key comparison so a panicking
+/// comparison followed by a panicking component destructor cannot abort unwind.
+struct KeyCompGuard<C>(Option<C>);
+
+impl<C> KeyCompGuard<C> {
+  #[inline]
+  const fn new(val: C) -> Self {
+    Self(Some(val))
+  }
+
+  #[inline]
+  fn drop_now(mut self) {
+    drop(self.0.take());
+  }
+}
+
+impl<C> Deref for KeyCompGuard<C> {
+  type Target = C;
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.0.as_ref().expect("active key component")
+  }
+}
+
+#[cfg(feature = "std")]
+impl<C> Drop for KeyCompGuard<C> {
+  #[inline]
+  fn drop(&mut self) {
+    if !core::mem::needs_drop::<C>() {
+      return;
+    }
+    if let Some(val) = self.0.take() {
+      if std::thread::panicking() {
+        let mut suppressed = None;
+        crate::catch_first_panic(&mut suppressed, || drop(val));
+        if let Some(payload) = suppressed {
+          crate::drop_panic_payload(payload);
+        }
+      } else {
+        drop(val);
+      }
+    }
+  }
+}
+
 /// Compares two [`RadixKey`] values sharing the same owned component type lexicographically by
 /// their walked components using `RadixKey`'s own ordering contract, without requiring either type
 /// to implement `Ord`.
@@ -66,7 +112,9 @@ where
   loop {
     match (ia.next(), ib.next()) {
       (Some(ca), Some(cb)) => {
-        let ord = B::compare(&A::to_owned(ca), cb);
+        let owned = KeyCompGuard::new(A::to_owned(ca));
+        let ord = B::compare(&owned, cb);
+        owned.drop_now();
         if ord != Ordering::Equal {
           return ord;
         }
@@ -76,17 +124,6 @@ where
       (Some(_), None) => return Ordering::Greater,
     }
   }
-}
-
-/// Returns `true` if two [`RadixKey`] values sharing the same owned component type yield identical
-/// component sequences.
-#[inline]
-pub(crate) fn eq_radix_pair<A, B>(a: &A, b: &B) -> bool
-where
-  A: RadixKey + ?Sized,
-  B: RadixKey<Owned = A::Owned> + ?Sized,
-{
-  cmp_radix_pair(a, b) == Ordering::Equal
 }
 
 /// Compares a materialized owned component slice against a walked [`RadixKey`] without allocating.
