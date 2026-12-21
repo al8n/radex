@@ -131,6 +131,19 @@ impl<Row> Bucket<Row> {
       .remove::<Pk, _>(pk.as_query_key())
       .map(|core| Self { core })
   }
+
+  #[inline]
+  pub(crate) fn contains_pk<Pk>(&self, pk: &[<Pk::Key as RadixKey>::Owned]) -> bool
+  where
+    Pk: PrimaryKey<Row>,
+  {
+    self.core.get::<Pk, _>(pk).is_some()
+  }
+
+  #[inline]
+  pub(crate) fn into_single(self) -> Option<Row> {
+    self.core.into_single()
+  }
 }
 
 pub(crate) struct BucketScratch<Row> {

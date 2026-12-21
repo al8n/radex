@@ -9,8 +9,9 @@ use crate::index::drop_index_txn_parts;
 use crate::{
   Error, KeyExtractor, MultiKeyExtractor, PrimaryKey, QueryKey, TableIndex,
   index::{
-    ActiveIndexParts, DeferredRows, IndexTxnState, MultiKeyOp, collect_multi_keys, diff_multi_keys,
-    extract_owned_key, index_txn_committed, index_txn_invalidated,
+    ActiveIndexParts, DeferredRows, IndexTxnState, MultiKeyOp, RetainedIndexRoots,
+    collect_multi_keys, diff_multi_keys, extract_owned_key, index_txn_committed,
+    index_txn_invalidated,
   },
   key::cmp_owned_to_key,
 };
@@ -19,6 +20,7 @@ type UnsyncIndexState<C, V> = Option<IndexTxnState<Radix<C, V>, Radix<C, V>>>;
 
 type UnsyncBucketIndexParts<'a, C, Row> = (
   &'a mut Radix<C, Bucket<Row>>,
+  &'a mut RetainedIndexRoots<Radix<C, Bucket<Row>>>,
   &'a mut DeferredRows<Row>,
   &'a mut BucketScratch<Row>,
 );
@@ -29,11 +31,13 @@ type UnsyncBucketIndexParts<'a, C, Row> = (
 fn drop_bucket_index_txn_parts<T, S, Row>(
   state: Option<IndexTxnState<T, S>>,
   mut scratch: BucketScratch<Row>,
+  mut roots: RetainedIndexRoots<S>,
   mut deferred_rows: DeferredRows<Row>,
 ) {
   let mut first_panic = None;
   crate::catch_first_panic_leaf(&mut first_panic, || drop(state));
   scratch.drop_isolated(&mut first_panic);
+  roots.drop_isolated(&mut first_panic);
   deferred_rows.drop_isolated(&mut first_panic);
   if let Some(payload) = first_panic {
     crate::finish_drop_panic(payload);
@@ -207,6 +211,7 @@ impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
 /// Active write transaction handle for an [`unsync::UniqueIndex`](UniqueIndex).
 pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
   state: UnsyncIndexState<<E::Key as RadixKey>::Owned, Row>,
+  roots: RetainedIndexRoots<Radix<<E::Key as RadixKey>::Owned, Row>>,
   deferred_rows: DeferredRows<Row>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
@@ -216,8 +221,12 @@ pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
 impl<Row, E: KeyExtractor<Row>> Drop for UniqueIndexTxn<Row, E> {
   #[inline]
   fn drop(&mut self) {
-    if self.state.is_some() || !self.deferred_rows.is_empty() {
-      drop_index_txn_parts(self.state.take(), core::mem::take(&mut self.deferred_rows));
+    if self.state.is_some() || !self.roots.is_empty() || !self.deferred_rows.is_empty() {
+      drop_index_txn_parts(
+        self.state.take(),
+        core::mem::take(&mut self.roots),
+        core::mem::take(&mut self.deferred_rows),
+      );
     }
   }
 }
@@ -238,7 +247,12 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
   #[inline]
   fn begin_mutation_mut(
     &mut self,
-  ) -> ActiveIndexParts<'_, Radix<<E::Key as RadixKey>::Owned, Row>, Row> {
+  ) -> ActiveIndexParts<
+    '_,
+    Radix<<E::Key as RadixKey>::Owned, Row>,
+    Radix<<E::Key as RadixKey>::Owned, Row>,
+    Row,
+  > {
     if self.invalidated {
       index_txn_invalidated();
     }
@@ -247,7 +261,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
     }
     self.invalidated = true;
     match self.state.as_mut() {
-      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows),
+      Some(IndexTxnState::Active(trie)) => (trie, &mut self.roots, &mut self.deferred_rows),
       _ => unreachable!(),
     }
   }
@@ -259,8 +273,15 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
 
   #[inline]
   fn begin(&self) -> Self::Txn {
+    let roots =
+      if core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<E::Key as RadixKey>::Owned>() {
+        RetainedIndexRoots::with_base(self.trie_ref().clone())
+      } else {
+        RetainedIndexRoots::empty()
+      };
     UniqueIndexTxn {
       state: Some(IndexTxnState::Active(self.trie_ref().clone())),
+      roots,
       deferred_rows: DeferredRows::new(),
       invalidated: false,
       _marker: PhantomData,
@@ -356,11 +377,13 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows) = txn.begin_mutation_mut();
-    if let Some(key) = extract_owned_key::<Row, E>(row)
-      && let Some(replaced) = trie.insert(key.as_slice(), row.cheap_clone())
     {
-      deferred_rows.push(replaced);
+      let (trie, _roots, deferred_rows) = txn.begin_mutation_mut();
+      if let Some(key) = extract_owned_key::<Row, E>(row)
+        && let Some(replaced) = trie.insert(key.as_slice(), row.cheap_clone())
+      {
+        deferred_rows.push(replaced);
+      }
     }
     txn.invalidated = false;
   }
@@ -370,19 +393,21 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows) = txn.begin_mutation_mut();
-    let old_key = extract_owned_key::<Row, E>(old);
-    let new_key = extract_owned_key::<Row, E>(new);
-    if let Some(ok) = old_key.as_deref() {
-      let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
-      if !unchanged && let Some(removed) = trie.remove(ok) {
-        deferred_rows.push(removed);
-      }
-    }
-    if let Some(nk) = new_key.as_deref()
-      && let Some(replaced) = trie.insert(nk, new.cheap_clone())
     {
-      deferred_rows.push(replaced);
+      let (trie, roots, deferred_rows) = txn.begin_mutation_mut();
+      let old_key = extract_owned_key::<Row, E>(old);
+      let new_key = extract_owned_key::<Row, E>(new);
+      if let Some(ok) = old_key.as_deref() {
+        let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
+        if !unchanged {
+          unique_txn_remove(trie, roots, deferred_rows, ok);
+        }
+      }
+      if let Some(nk) = new_key.as_deref()
+        && let Some(replaced) = trie.insert(nk, new.cheap_clone())
+      {
+        deferred_rows.push(replaced);
+      }
     }
     txn.invalidated = false;
   }
@@ -392,11 +417,11 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows) = txn.begin_mutation_mut();
-    if let Some(ok) = extract_owned_key::<Row, E>(old)
-      && let Some(removed) = trie.remove(ok.as_slice())
     {
-      deferred_rows.push(removed);
+      let (trie, roots, deferred_rows) = txn.begin_mutation_mut();
+      if let Some(ok) = extract_owned_key::<Row, E>(old) {
+        unique_txn_remove(trie, roots, deferred_rows, ok.as_slice());
+      }
     }
     txn.invalidated = false;
   }
@@ -427,8 +452,40 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
 }
 
 #[inline]
+fn unique_txn_remove<K, Row>(
+  trie: &mut Radix<K::Owned, Row>,
+  roots: &mut RetainedIndexRoots<Radix<K::Owned, Row>>,
+  deferred_rows: &mut DeferredRows<Row>,
+  key: &K,
+) where
+  K: RadixKey + ?Sized,
+  Row: CheapClone,
+{
+  if core::mem::needs_drop::<Row>() || core::mem::needs_drop::<K::Owned>() {
+    let Some(cur) = trie.get(key) else {
+      return;
+    };
+    if trie.descendants_inclusive(key).nth(1).is_none() {
+      let unchanged = roots
+        .base()
+        .and_then(|base| base.get(key))
+        .is_some_and(|orig| core::ptr::eq(orig, cur));
+      if !unchanged {
+        roots.push_deferred(trie.clone());
+      }
+      let _ = trie.delete_prefix(key);
+      return;
+    }
+  }
+  if let Some(removed) = trie.remove(key) {
+    deferred_rows.push(removed);
+  }
+}
+
+#[inline]
 fn bucket_txn_insert<Row, Pk, K>(
   trie: &mut Radix<K::Owned, Bucket<Row>>,
+  roots: &RetainedIndexRoots<Radix<K::Owned, Bucket<Row>>>,
   deferred_rows: &mut DeferredRows<Row>,
   scratch: &mut BucketScratch<Row>,
   key: &K,
@@ -439,8 +496,23 @@ fn bucket_txn_insert<Row, Pk, K>(
   K: RadixKey + ?Sized,
   Row: CheapClone,
 {
-  let next = match trie.remove(key) {
-    Some(bucket) => {
+  let next = if let Some(cur) = trie.get(key) {
+    let clone_without_remove = cur.len() == 1
+      || roots
+        .base()
+        .and_then(|base| base.get(key))
+        .is_some_and(|orig| core::ptr::eq(orig, cur));
+    if clone_without_remove {
+      let cloned = cur.clone();
+      scratch.set_bucket(cloned);
+      if let Some(old) = scratch.insert_in_place::<Pk, _>(pk, row) {
+        deferred_rows.push(old);
+      }
+      scratch
+        .take_bucket()
+        .expect("insert_in_place leaves bucket staged")
+    } else {
+      let bucket = trie.remove(key).expect("existing bucket present");
       scratch.set_bucket(bucket);
       if let Some(old) = scratch.insert_in_place::<Pk, _>(pk, row) {
         deferred_rows.push(old);
@@ -449,14 +521,20 @@ fn bucket_txn_insert<Row, Pk, K>(
         .take_bucket()
         .expect("insert_in_place leaves bucket staged")
     }
-    None => Bucket::single(row.cheap_clone()),
+  } else {
+    Bucket::single(row.cheap_clone())
   };
-  let _ = trie.insert(key, next);
+  if let Some(replaced) = trie.insert(key, next)
+    && let Some(single_row) = replaced.into_single()
+  {
+    deferred_rows.push(single_row);
+  }
 }
 
 #[inline]
 fn bucket_txn_remove<Row, Pk, K>(
   trie: &mut Radix<K::Owned, Bucket<Row>>,
+  roots: &mut RetainedIndexRoots<Radix<K::Owned, Bucket<Row>>>,
   deferred_rows: &mut DeferredRows<Row>,
   scratch: &mut BucketScratch<Row>,
   key: &K,
@@ -466,6 +544,37 @@ fn bucket_txn_remove<Row, Pk, K>(
   K: RadixKey + ?Sized,
   Row: CheapClone,
 {
+  let Some(cur) = trie.get(key) else {
+    return;
+  };
+  let is_singleton = cur.len() == 1;
+  if is_singleton && !cur.contains_pk::<Pk>(pk) {
+    return;
+  }
+  let unchanged = roots
+    .base()
+    .and_then(|base| base.get(key))
+    .is_some_and(|orig| core::ptr::eq(orig, cur));
+  if is_singleton {
+    if trie.descendants_inclusive(key).nth(1).is_none() {
+      let needs_root_defer = core::mem::needs_drop::<Row>() || core::mem::needs_drop::<K::Owned>();
+      if needs_root_defer && !unchanged {
+        roots.push_deferred(trie.clone());
+      }
+      let _ = trie.delete_prefix(key);
+      return;
+    }
+  } else if unchanged {
+    let cloned = cur.clone();
+    scratch.set_bucket(cloned);
+    if let Some(old) = scratch.remove_in_place::<Pk, _>(pk) {
+      deferred_rows.push(old);
+    }
+    if let Some(remaining) = scratch.take_bucket() {
+      let _ = trie.insert(key, remaining);
+    }
+    return;
+  }
   if let Some(bucket) = trie.remove(key) {
     scratch.set_bucket(bucket);
     if let Some(old) = scratch.remove_in_place::<Pk, _>(pk) {
@@ -693,6 +802,7 @@ impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
 pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
   state: UnsyncIndexState<<E::Key as RadixKey>::Owned, Bucket<Row>>,
   scratch: BucketScratch<Row>,
+  roots: RetainedIndexRoots<Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>>,
   deferred_rows: DeferredRows<Row>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
@@ -702,10 +812,15 @@ pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
 impl<Row, E: KeyExtractor<Row>> Drop for SecondaryIndexTxn<Row, E> {
   #[inline]
   fn drop(&mut self) {
-    if self.state.is_some() || !self.scratch.is_empty() || !self.deferred_rows.is_empty() {
+    if self.state.is_some()
+      || !self.scratch.is_empty()
+      || !self.roots.is_empty()
+      || !self.deferred_rows.is_empty()
+    {
       drop_bucket_index_txn_parts(
         self.state.take(),
         core::mem::replace(&mut self.scratch, BucketScratch::new()),
+        core::mem::take(&mut self.roots),
         core::mem::take(&mut self.deferred_rows),
       );
     }
@@ -735,7 +850,12 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndexTxn<Row, E> {
     }
     self.invalidated = true;
     match self.state.as_mut() {
-      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows, &mut self.scratch),
+      Some(IndexTxnState::Active(trie)) => (
+        trie,
+        &mut self.roots,
+        &mut self.deferred_rows,
+        &mut self.scratch,
+      ),
       _ => unreachable!(),
     }
   }
@@ -749,9 +869,16 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
 
   #[inline]
   fn begin(&self) -> Self::Txn {
+    let roots =
+      if core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<E::Key as RadixKey>::Owned>() {
+        RetainedIndexRoots::with_base(self.trie_ref().clone())
+      } else {
+        RetainedIndexRoots::empty()
+      };
     SecondaryIndexTxn {
       state: Some(IndexTxnState::Active(self.trie_ref().clone())),
       scratch: BucketScratch::new(),
+      roots,
       deferred_rows: DeferredRows::new(),
       invalidated: false,
       _marker: PhantomData,
@@ -814,9 +941,19 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows, scratch) = txn.begin_mutation_mut();
-    if let Some(key) = extract_owned_key::<Row, E>(row) {
-      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, key.as_slice(), pk, row);
+    {
+      let (trie, roots, deferred_rows, scratch) = txn.begin_mutation_mut();
+      if let Some(key) = extract_owned_key::<Row, E>(row) {
+        bucket_txn_insert::<Row, Pk, _>(
+          trie,
+          roots,
+          deferred_rows,
+          scratch,
+          key.as_slice(),
+          pk,
+          row,
+        );
+      }
     }
     txn.invalidated = false;
   }
@@ -825,21 +962,23 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows, scratch) = txn.begin_mutation_mut();
-    let old_key = extract_owned_key::<Row, E>(old);
-    let new_key = extract_owned_key::<Row, E>(new);
-    if let Some(ok) = old_key.as_deref() {
-      let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
-      if unchanged {
-        bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, ok, pk, new);
-      } else {
-        bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, scratch, ok, pk);
-        if let Some(nk) = new_key.as_deref() {
-          bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, nk, pk, new);
+    {
+      let (trie, roots, deferred_rows, scratch) = txn.begin_mutation_mut();
+      let old_key = extract_owned_key::<Row, E>(old);
+      let new_key = extract_owned_key::<Row, E>(new);
+      if let Some(ok) = old_key.as_deref() {
+        let unchanged = new_key.as_deref().is_some_and(|nk| ok == nk);
+        if unchanged {
+          bucket_txn_insert::<Row, Pk, _>(trie, roots, deferred_rows, scratch, ok, pk, new);
+        } else {
+          bucket_txn_remove::<Row, Pk, _>(trie, roots, deferred_rows, scratch, ok, pk);
+          if let Some(nk) = new_key.as_deref() {
+            bucket_txn_insert::<Row, Pk, _>(trie, roots, deferred_rows, scratch, nk, pk, new);
+          }
         }
+      } else if let Some(nk) = new_key.as_deref() {
+        bucket_txn_insert::<Row, Pk, _>(trie, roots, deferred_rows, scratch, nk, pk, new);
       }
-    } else if let Some(nk) = new_key.as_deref() {
-      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, nk, pk, new);
     }
     txn.invalidated = false;
   }
@@ -848,9 +987,11 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows, scratch) = txn.begin_mutation_mut();
-    if let Some(ok) = extract_owned_key::<Row, E>(old) {
-      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, scratch, ok.as_slice(), pk);
+    {
+      let (trie, roots, deferred_rows, scratch) = txn.begin_mutation_mut();
+      if let Some(ok) = extract_owned_key::<Row, E>(old) {
+        bucket_txn_remove::<Row, Pk, _>(trie, roots, deferred_rows, scratch, ok.as_slice(), pk);
+      }
     }
     txn.invalidated = false;
   }
@@ -1093,6 +1234,7 @@ impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
 pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
   state: UnsyncIndexState<<E::Key as RadixKey>::Owned, Bucket<Row>>,
   scratch: BucketScratch<Row>,
+  roots: RetainedIndexRoots<Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>>,
   pub(crate) deferred_rows: DeferredRows<Row>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
@@ -1102,10 +1244,15 @@ pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
 impl<Row, E: MultiKeyExtractor<Row>> Drop for MultiIndexTxn<Row, E> {
   #[inline]
   fn drop(&mut self) {
-    if self.state.is_some() || !self.scratch.is_empty() || !self.deferred_rows.is_empty() {
+    if self.state.is_some()
+      || !self.scratch.is_empty()
+      || !self.roots.is_empty()
+      || !self.deferred_rows.is_empty()
+    {
       drop_bucket_index_txn_parts(
         self.state.take(),
         core::mem::replace(&mut self.scratch, BucketScratch::new()),
+        core::mem::take(&mut self.roots),
         core::mem::take(&mut self.deferred_rows),
       );
     }
@@ -1135,7 +1282,12 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndexTxn<Row, E> {
     }
     self.invalidated = true;
     match self.state.as_mut() {
-      Some(IndexTxnState::Active(trie)) => (trie, &mut self.deferred_rows, &mut self.scratch),
+      Some(IndexTxnState::Active(trie)) => (
+        trie,
+        &mut self.roots,
+        &mut self.deferred_rows,
+        &mut self.scratch,
+      ),
       _ => unreachable!(),
     }
   }
@@ -1149,9 +1301,16 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
 
   #[inline]
   fn begin(&self) -> Self::Txn {
+    let roots =
+      if core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<E::Key as RadixKey>::Owned>() {
+        RetainedIndexRoots::with_base(self.trie_ref().clone())
+      } else {
+        RetainedIndexRoots::empty()
+      };
     MultiIndexTxn {
       state: Some(IndexTxnState::Active(self.trie_ref().clone())),
       scratch: BucketScratch::new(),
+      roots,
       deferred_rows: DeferredRows::new(),
       invalidated: false,
       _marker: PhantomData,
@@ -1214,10 +1373,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows, scratch) = txn.begin_mutation_mut();
-    let keys = collect_multi_keys::<Row, E>(row);
-    for key in keys.iter() {
-      bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, key, pk, row);
+    {
+      let (trie, roots, deferred_rows, scratch) = txn.begin_mutation_mut();
+      let keys = collect_multi_keys::<Row, E>(row);
+      for key in keys.iter() {
+        bucket_txn_insert::<Row, Pk, _>(trie, roots, deferred_rows, scratch, key, pk, row);
+      }
     }
     txn.invalidated = false;
   }
@@ -1226,15 +1387,17 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows, scratch) = txn.begin_mutation_mut();
-    diff_multi_keys::<Row, E>(old, new, |op| match op {
-      MultiKeyOp::Remove(ok) => {
-        bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, scratch, ok, pk)
-      }
-      MultiKeyOp::Insert(nk) => {
-        bucket_txn_insert::<Row, Pk, _>(trie, deferred_rows, scratch, nk, pk, new)
-      }
-    });
+    {
+      let (trie, roots, deferred_rows, scratch) = txn.begin_mutation_mut();
+      diff_multi_keys::<Row, E>(old, new, |op| match op {
+        MultiKeyOp::Remove(ok) => {
+          bucket_txn_remove::<Row, Pk, _>(trie, roots, deferred_rows, scratch, ok, pk)
+        }
+        MultiKeyOp::Insert(nk) => {
+          bucket_txn_insert::<Row, Pk, _>(trie, roots, deferred_rows, scratch, nk, pk, new)
+        }
+      });
+    }
     txn.invalidated = false;
   }
 
@@ -1242,10 +1405,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   where
     Row: CheapClone,
   {
-    let (trie, deferred_rows, scratch) = txn.begin_mutation_mut();
-    let keys = collect_multi_keys::<Row, E>(old);
-    for ok in keys.iter() {
-      bucket_txn_remove::<Row, Pk, _>(trie, deferred_rows, scratch, ok, pk);
+    {
+      let (trie, roots, deferred_rows, scratch) = txn.begin_mutation_mut();
+      let keys = collect_multi_keys::<Row, E>(old);
+      for ok in keys.iter() {
+        bucket_txn_remove::<Row, Pk, _>(trie, roots, deferred_rows, scratch, ok, pk);
+      }
     }
     txn.invalidated = false;
   }

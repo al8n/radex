@@ -286,6 +286,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> DeferredCleanup<Row, Pk, Idx> {
     }
   }
 
+  #[inline]
+  fn base_primary(&self) -> &Radix<<Pk::Key as RadixKey>::Owned, Row> {
+    self
+      ._base_table
+      .as_ref()
+      .expect("base table snapshot present")
+      .primary_ref()
+  }
+
   #[cfg(feature = "std")]
   #[inline]
   fn is_empty(&self) -> bool {
@@ -701,15 +710,16 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     let row = self.staging.take_pending_row();
     let displaced = primary.insert(pk_owned.as_slice(), row);
-    self.invalidated = false;
     if core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>()
       && let Some(old_row) = displaced
     {
       self.staging.stage_row(old_row);
       drop(pk_owned);
+      self.invalidated = false;
       return Ok(Some(self.staging.take_pending_row()));
     }
     drop(pk_owned);
+    self.invalidated = false;
     Ok(displaced)
   }
 
@@ -734,11 +744,50 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
     let _ = self.ensure_dirty_mut();
     let Some(TxnInner::Dirty(DirtyState {
-      primary, indexes, ..
+      primary,
+      indexes,
+      cleanup,
     })) = self.inner.as_mut()
     else {
       unreachable!()
     };
+    let needs_root_defer =
+      core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>();
+    let staged_via_prefix = if needs_root_defer
+      && let Some(cur) = primary.get(pk)
+      && primary.descendants_inclusive(pk).nth(1).is_none()
+    {
+      let unchanged = cleanup
+        .base_primary()
+        .get(pk)
+        .is_some_and(|orig| core::ptr::eq(orig, cur));
+      let old_row = cur.cheap_clone();
+      self.staging.stage_row(old_row);
+      if !unchanged {
+        cleanup.deferred_roots.push(primary.clone());
+      }
+      let _ = primary.delete_prefix(pk);
+      true
+    } else {
+      false
+    };
+    if staged_via_prefix {
+      if Idx::NEEDS_PER_ROW_REMOVE {
+        let old_ref = self
+          .staging
+          .pending_row
+          .as_ref()
+          .expect("staged removed row");
+        let old_pk: Vec<<Pk::Key as RadixKey>::Owned> = {
+          let extracted = Pk::extract(old_ref);
+          extracted.components().map(Pk::Key::to_owned).collect()
+        };
+        Idx::remove(indexes, &old_pk, old_ref);
+        drop(old_pk);
+      }
+      self.invalidated = false;
+      return Some(self.staging.take_pending_row());
+    }
     let old = primary.remove(pk);
     if Idx::NEEDS_PER_ROW_REMOVE
       && let Some(old_row) = old
@@ -749,8 +798,8 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         extracted.components().map(Pk::Key::to_owned).collect()
       };
       Idx::remove(indexes, &old_pk, old_ref);
-      self.invalidated = false;
       drop(old_pk);
+      self.invalidated = false;
       return Some(self.staging.take_pending_row());
     }
     self.invalidated = false;
@@ -942,6 +991,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
             removed += primary.delete_prefix(key);
           }
         });
+        drop(ops);
         self.invalidated = false;
         removed
       }

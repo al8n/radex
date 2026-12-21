@@ -40,6 +40,14 @@ macro_rules! define_bucket_core {
       }
 
       #[inline]
+      pub(crate) fn into_single(self) -> Option<Row> {
+        match self.inner {
+          BucketInner::Single(row) => Some(row),
+          BucketInner::Small(_) | BucketInner::Tree(_) => None,
+        }
+      }
+
+      #[inline]
       pub(crate) fn len(&self) -> usize {
         match &self.inner {
           BucketInner::Single(_) => 1,
@@ -116,7 +124,8 @@ macro_rules! define_bucket_core {
         let mut scratch = BucketScratchCore::new();
         scratch.set_bucket(self);
         scratch.btree.pending_row = Some(row);
-        let _ = scratch.insert_pending_in_place::<Pk, K>(pk);
+        let displaced = scratch.insert_pending_in_place::<Pk, K>(pk);
+        drop(displaced);
         scratch
           .take_bucket()
           .expect("insert always leaves a bucket")
@@ -130,7 +139,8 @@ macro_rules! define_bucket_core {
       {
         let mut scratch = BucketScratchCore::new();
         scratch.set_bucket(self);
-        let _ = scratch.remove_in_place::<Pk, K>(pk);
+        let removed = scratch.remove_in_place::<Pk, K>(pk);
+        drop(removed);
         scratch.take_bucket()
       }
     }
@@ -140,6 +150,21 @@ macro_rules! define_bucket_core {
     pub(crate) struct BucketScratchCore<Row> {
       bucket: Option<BucketCore<Row>>,
       btree: BTreeScratch<Row>,
+    }
+
+    #[cfg(feature = "std")]
+    impl<Row> Drop for BucketScratchCore<Row> {
+      #[inline]
+      fn drop(&mut self) {
+        if self.is_empty() || !core::mem::needs_drop::<Row>() {
+          return;
+        }
+        let mut first_panic = None;
+        self.drop_isolated(&mut first_panic);
+        if let Some(payload) = first_panic {
+          crate::finish_drop_panic(payload);
+        }
+      }
     }
 
     impl<Row> BucketScratchCore<Row> {

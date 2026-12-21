@@ -5465,14 +5465,11 @@ fn indexed_remove_where_defers_selected_leaf_on_ancestor_clone_panic_and_keeps_i
         clone_panic.store(false, Ordering::SeqCst);
         tx.abort();
       }));
-      // Deferred index copy of `ab` drops only after writer unlock and propagates cleanly.
-      assert_eq!(
-        abort_res
-          .err()
-          .and_then(|p| p.downcast_ref::<&str>().copied()),
-        Some("leaf-drop-boom")
-      );
+      // `UniqueIndex::remove` uses `delete_prefix` backed by its retained base snapshot, so zero
+      // clones or drops of `ab` occur across the panicked `remove_where` and subsequent `abort()`.
+      assert!(abort_res.is_ok(), "unexpected abort panic: {abort_res:?}");
       assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+      assert_eq!(total_drops.load(Ordering::SeqCst), 0);
       assert_eq!(db.read().rows.len(), 3);
       assert!(db.read().rows.indexes().get(&1u64).is_some());
       assert!(db.read().rows.indexes().get(&2u64).is_some());
@@ -5574,13 +5571,9 @@ fn indexed_remove_where_defers_selected_leaf_on_ancestor_clone_panic_and_keeps_i
         clone_panic.store(false, Ordering::SeqCst);
         tx.abort();
       }));
-      assert_eq!(
-        abort_res
-          .err()
-          .and_then(|p| p.downcast_ref::<&str>().copied()),
-        Some("leaf-drop-boom")
-      );
+      assert!(abort_res.is_ok(), "unexpected abort panic: {abort_res:?}");
       assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+      assert_eq!(total_drops.load(Ordering::SeqCst), 0);
       assert_eq!(db.snapshot().rows.len(), 3);
       panic_on_drop.store(false, Ordering::SeqCst);
     }
@@ -5735,4 +5728,1013 @@ fn indexed_remove_where_defers_selected_leaf_on_ancestor_clone_panic_and_keeps_i
     .recv_timeout(deadlock_timeout())
     .expect("indexed remove_where deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn index_prefix_ancestor_clone_panic_during_removal_never_drops_leaf_under_lock() {
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::sync::Weak;
+
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let handle = std::thread::spawn(move || {
+    struct IdxPrefixRow {
+      id: u64,
+      pk_str: &'static str,
+      idx_key: &'static str,
+      clone_panic: Arc<AtomicBool>,
+      mutating_under_lock: Arc<AtomicBool>,
+      dropped_under_lock: Arc<AtomicUsize>,
+      total_drops: Arc<AtomicUsize>,
+      db: Option<Weak<radex::sync::Radex<IdxPrefixSyncSchema>>>,
+      panic_on_drop: Arc<AtomicBool>,
+    }
+
+    impl core::fmt::Debug for IdxPrefixRow {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IdxPrefixRow")
+          .field("id", &self.id)
+          .field("idx_key", &self.idx_key)
+          .finish()
+      }
+    }
+
+    impl Clone for IdxPrefixRow {
+      fn clone(&self) -> Self {
+        if self.idx_key == "a" && self.clone_panic.load(Ordering::SeqCst) {
+          panic!("idx-ancestor-clone-boom");
+        }
+        Self {
+          id: self.id,
+          pk_str: self.pk_str,
+          idx_key: self.idx_key,
+          clone_panic: Arc::clone(&self.clone_panic),
+          mutating_under_lock: Arc::clone(&self.mutating_under_lock),
+          dropped_under_lock: Arc::clone(&self.dropped_under_lock),
+          total_drops: Arc::clone(&self.total_drops),
+          db: self.db.clone(),
+          panic_on_drop: Arc::clone(&self.panic_on_drop),
+        }
+      }
+    }
+    impl CheapClone for IdxPrefixRow {}
+
+    impl Drop for IdxPrefixRow {
+      fn drop(&mut self) {
+        if self.mutating_under_lock.load(Ordering::SeqCst) {
+          self.dropped_under_lock.fetch_add(1, Ordering::SeqCst);
+        }
+        self.total_drops.fetch_add(1, Ordering::SeqCst);
+        if self.idx_key == "ab" {
+          if let Some(db) = self.db.as_ref().and_then(Weak::upgrade) {
+            let tx = db.write();
+            tx.abort();
+          }
+          if self.panic_on_drop.load(Ordering::SeqCst) {
+            panic!("idx-leaf-drop-boom");
+          }
+        }
+      }
+    }
+
+    struct IdxPrefixPk;
+    impl PrimaryKey<IdxPrefixRow> for IdxPrefixPk {
+      type Key = u64;
+      type Ref<'a> = &'a u64;
+      fn extract(row: &IdxPrefixRow) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct IdxPrefixStrPk;
+    impl PrimaryKey<IdxPrefixRow> for IdxPrefixStrPk {
+      type Key = str;
+      type Ref<'a> = &'a str;
+      fn extract(row: &IdxPrefixRow) -> Self::Ref<'_> {
+        row.pk_str
+      }
+    }
+
+    struct IdxPrefixKey;
+    impl KeyExtractor<IdxPrefixRow> for IdxPrefixKey {
+      const NAME: &'static str = "idx_prefix.key";
+      type Key = str;
+      type Ref<'a> = &'a str;
+      fn extract(row: &IdxPrefixRow) -> Option<Self::Ref<'_>> {
+        Some(row.idx_key)
+      }
+    }
+
+    struct IdxPrefixMultiKey;
+    impl MultiKeyExtractor<IdxPrefixRow> for IdxPrefixMultiKey {
+      const NAME: &'static str = "idx_prefix.multi";
+      type Key = str;
+      type Ref<'a> = &'a str;
+      type Iter<'a> = core::iter::Once<&'a str>;
+      fn extract(row: &IdxPrefixRow) -> Self::Iter<'_> {
+        core::iter::once(row.idx_key)
+      }
+    }
+
+    type SyncIdxTriple = (
+      radex::UniqueIndex<IdxPrefixRow, IdxPrefixKey>,
+      SecondaryIndex<IdxPrefixRow, IdxPrefixKey>,
+      MultiIndex<IdxPrefixRow, IdxPrefixMultiKey>,
+    );
+
+    struct IdxPrefixSyncSchema {
+      uniq_only: Table<IdxPrefixRow, IdxPrefixPk, radex::UniqueIndex<IdxPrefixRow, IdxPrefixKey>>,
+      sec_only: Table<IdxPrefixRow, IdxPrefixPk, SecondaryIndex<IdxPrefixRow, IdxPrefixKey>>,
+      multi_only: Table<IdxPrefixRow, IdxPrefixPk, MultiIndex<IdxPrefixRow, IdxPrefixMultiKey>>,
+      primary_str: Table<IdxPrefixRow, IdxPrefixStrPk, SyncIdxTriple>,
+    }
+
+    impl Default for IdxPrefixSyncSchema {
+      fn default() -> Self {
+        Self {
+          uniq_only: Table::new(),
+          sec_only: Table::new(),
+          multi_only: Table::new(),
+          primary_str: Table::new(),
+        }
+      }
+    }
+
+    struct IdxPrefixSyncTxn {
+      uniq_only:
+        radex::TableTxn<IdxPrefixRow, IdxPrefixPk, radex::UniqueIndex<IdxPrefixRow, IdxPrefixKey>>,
+      sec_only:
+        radex::TableTxn<IdxPrefixRow, IdxPrefixPk, SecondaryIndex<IdxPrefixRow, IdxPrefixKey>>,
+      multi_only:
+        radex::TableTxn<IdxPrefixRow, IdxPrefixPk, MultiIndex<IdxPrefixRow, IdxPrefixMultiKey>>,
+      primary_str: radex::TableTxn<IdxPrefixRow, IdxPrefixStrPk, SyncIdxTriple>,
+    }
+
+    impl Schema for IdxPrefixSyncSchema {
+      type Txn = IdxPrefixSyncTxn;
+      fn begin(&self) -> Self::Txn {
+        IdxPrefixSyncTxn {
+          uniq_only: self.uniq_only.begin_table(),
+          sec_only: self.sec_only.begin_table(),
+          multi_only: self.multi_only.begin_table(),
+          primary_str: self.primary_str.begin_table(),
+        }
+      }
+      fn commit(txn: &mut Self::Txn) -> Self {
+        Self {
+          uniq_only: Table::commit_table(&mut txn.uniq_only),
+          sec_only: Table::commit_table(&mut txn.sec_only),
+          multi_only: Table::commit_table(&mut txn.multi_only),
+          primary_str: Table::commit_table(&mut txn.primary_str),
+        }
+      }
+      #[cfg(feature = "watch")]
+      fn notify_changes_since(&self, old: &Self) {
+        self.uniq_only.notify_table_changes_since(&old.uniq_only);
+        self.sec_only.notify_table_changes_since(&old.sec_only);
+        self.multi_only.notify_table_changes_since(&old.multi_only);
+        self
+          .primary_str
+          .notify_table_changes_since(&old.primary_str);
+      }
+    }
+
+    // 1. Sync: UniqueIndex, SecondaryIndex, MultiIndex (via remove_where) + primary TableTxn::remove.
+    {
+      let db = Arc::new(radex::sync::Radex::<IdxPrefixSyncSchema>::default());
+      let clone_panic = Arc::new(AtomicBool::new(false));
+      let mutating_under_lock = Arc::new(AtomicBool::new(false));
+      let dropped_under_lock = Arc::new(AtomicUsize::new(0));
+      let total_drops = Arc::new(AtomicUsize::new(0));
+      let panic_on_drop = Arc::new(AtomicBool::new(false));
+      let mk = |id: u64, key: &'static str| IdxPrefixRow {
+        id,
+        pk_str: key,
+        idx_key: key,
+        clone_panic: Arc::clone(&clone_panic),
+        mutating_under_lock: Arc::clone(&mutating_under_lock),
+        dropped_under_lock: Arc::clone(&dropped_under_lock),
+        total_drops: Arc::clone(&total_drops),
+        db: Some(Arc::downgrade(&db)),
+        panic_on_drop: Arc::clone(&panic_on_drop),
+      };
+
+      {
+        let mut tx = db.write();
+        assert!(tx.uniq_only.insert(mk(1, "a")).unwrap().is_none());
+        assert!(tx.uniq_only.insert(mk(2, "ab")).unwrap().is_none());
+        assert!(tx.sec_only.insert(mk(1, "a")).unwrap().is_none());
+        assert!(tx.sec_only.insert(mk(2, "ab")).unwrap().is_none());
+        assert!(tx.multi_only.insert(mk(1, "a")).unwrap().is_none());
+        assert!(tx.multi_only.insert(mk(2, "ab")).unwrap().is_none());
+        assert!(tx.primary_str.insert(mk(1, "a")).unwrap().is_none());
+        assert!(tx.primary_str.insert(mk(2, "ab")).unwrap().is_none());
+        let _ = tx.commit();
+      }
+      assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+
+      // UniqueIndex, SecondaryIndex, MultiIndex: removing secondary key "ab" when "a" panics on clone.
+      for case in 0..3 {
+        let mut tx = db.write();
+        mutating_under_lock.store(true, Ordering::SeqCst);
+        clone_panic.store(true, Ordering::SeqCst);
+        panic_on_drop.store(true, Ordering::SeqCst);
+        let rm_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match case {
+          0 => {
+            let _ = tx.uniq_only.remove_where(|r| r.id == 2);
+          }
+          1 => {
+            let _ = tx.sec_only.remove_where(|r| r.id == 2);
+          }
+          _ => {
+            let _ = tx.multi_only.remove_where(|r| r.id == 2);
+          }
+        }));
+        assert_eq!(
+          rm_res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some("idx-ancestor-clone-boom")
+        );
+        assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+        assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+        mutating_under_lock.store(false, Ordering::SeqCst);
+        clone_panic.store(false, Ordering::SeqCst);
+        tx.abort();
+        panic_on_drop.store(false, Ordering::SeqCst);
+      }
+
+      // TableTxn::remove("ab") when primary ancestor "a" panics on clone: staged clone of "ab"
+      // drops only after writer unlock and propagates cleanly without deadlocking.
+      let remove_abort_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut tx = db.write();
+        mutating_under_lock.store(true, Ordering::SeqCst);
+        clone_panic.store(true, Ordering::SeqCst);
+        panic_on_drop.store(true, Ordering::SeqCst);
+        let rm_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = tx.primary_str.remove("ab");
+        }));
+        assert_eq!(
+          rm_res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some("idx-ancestor-clone-boom")
+        );
+        assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+        assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+        mutating_under_lock.store(false, Ordering::SeqCst);
+        clone_panic.store(false, Ordering::SeqCst);
+        tx.abort();
+      }));
+      assert_eq!(
+        remove_abort_res
+          .err()
+          .and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("idx-leaf-drop-boom")
+      );
+      assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+
+      panic_on_drop.store(false, Ordering::SeqCst);
+      {
+        let mut tx = db.write();
+        assert_eq!(tx.uniq_only.clear(), 2);
+        assert_eq!(tx.sec_only.clear(), 2);
+        assert_eq!(tx.multi_only.clear(), 2);
+        assert_eq!(tx.primary_str.clear(), 2);
+        let _ = tx.commit();
+      }
+    }
+
+    // 2. Unsync: same UniqueIndex, SecondaryIndex, MultiIndex + TableTxn::remove verification.
+    {
+      type UnsyncIdxTriple = (
+        unsync::UniqueIndex<IdxPrefixRow, IdxPrefixKey>,
+        unsync::SecondaryIndex<IdxPrefixRow, IdxPrefixKey>,
+        unsync::MultiIndex<IdxPrefixRow, IdxPrefixMultiKey>,
+      );
+
+      #[derive(Clone)]
+      struct IdxPrefixUnsyncSchema {
+        uniq_only:
+          unsync::Table<IdxPrefixRow, IdxPrefixPk, unsync::UniqueIndex<IdxPrefixRow, IdxPrefixKey>>,
+        sec_only: unsync::Table<
+          IdxPrefixRow,
+          IdxPrefixPk,
+          unsync::SecondaryIndex<IdxPrefixRow, IdxPrefixKey>,
+        >,
+        multi_only: unsync::Table<
+          IdxPrefixRow,
+          IdxPrefixPk,
+          unsync::MultiIndex<IdxPrefixRow, IdxPrefixMultiKey>,
+        >,
+        primary_str: unsync::Table<IdxPrefixRow, IdxPrefixStrPk, UnsyncIdxTriple>,
+      }
+
+      impl Default for IdxPrefixUnsyncSchema {
+        fn default() -> Self {
+          Self {
+            uniq_only: unsync::Table::new(),
+            sec_only: unsync::Table::new(),
+            multi_only: unsync::Table::new(),
+            primary_str: unsync::Table::new(),
+          }
+        }
+      }
+
+      struct IdxPrefixUnsyncTxn {
+        uniq_only: unsync::TableTxn<
+          IdxPrefixRow,
+          IdxPrefixPk,
+          unsync::UniqueIndex<IdxPrefixRow, IdxPrefixKey>,
+        >,
+        sec_only: unsync::TableTxn<
+          IdxPrefixRow,
+          IdxPrefixPk,
+          unsync::SecondaryIndex<IdxPrefixRow, IdxPrefixKey>,
+        >,
+        multi_only: unsync::TableTxn<
+          IdxPrefixRow,
+          IdxPrefixPk,
+          unsync::MultiIndex<IdxPrefixRow, IdxPrefixMultiKey>,
+        >,
+        primary_str: unsync::TableTxn<IdxPrefixRow, IdxPrefixStrPk, UnsyncIdxTriple>,
+      }
+
+      impl Schema for IdxPrefixUnsyncSchema {
+        type Txn = IdxPrefixUnsyncTxn;
+        fn begin(&self) -> Self::Txn {
+          IdxPrefixUnsyncTxn {
+            uniq_only: self.uniq_only.begin_table(),
+            sec_only: self.sec_only.begin_table(),
+            multi_only: self.multi_only.begin_table(),
+            primary_str: self.primary_str.begin_table(),
+          }
+        }
+        fn commit(txn: &mut Self::Txn) -> Self {
+          Self {
+            uniq_only: unsync::Table::commit_table(&mut txn.uniq_only),
+            sec_only: unsync::Table::commit_table(&mut txn.sec_only),
+            multi_only: unsync::Table::commit_table(&mut txn.multi_only),
+            primary_str: unsync::Table::commit_table(&mut txn.primary_str),
+          }
+        }
+        #[cfg(feature = "watch")]
+        fn notify_changes_since(&self, old: &Self) {
+          self.uniq_only.notify_table_changes_since(&old.uniq_only);
+          self.sec_only.notify_table_changes_since(&old.sec_only);
+          self.multi_only.notify_table_changes_since(&old.multi_only);
+          self
+            .primary_str
+            .notify_table_changes_since(&old.primary_str);
+        }
+      }
+
+      let db = unsync::Radex::<IdxPrefixUnsyncSchema>::default();
+      let clone_panic = Arc::new(AtomicBool::new(false));
+      let mutating_under_lock = Arc::new(AtomicBool::new(false));
+      let dropped_under_lock = Arc::new(AtomicUsize::new(0));
+      let total_drops = Arc::new(AtomicUsize::new(0));
+      let panic_on_drop = Arc::new(AtomicBool::new(false));
+      let mk = |id: u64, key: &'static str| IdxPrefixRow {
+        id,
+        pk_str: key,
+        idx_key: key,
+        clone_panic: Arc::clone(&clone_panic),
+        mutating_under_lock: Arc::clone(&mutating_under_lock),
+        dropped_under_lock: Arc::clone(&dropped_under_lock),
+        total_drops: Arc::clone(&total_drops),
+        db: None,
+        panic_on_drop: Arc::clone(&panic_on_drop),
+      };
+
+      {
+        let mut tx = db.write();
+        assert!(tx.uniq_only.insert(mk(1, "a")).unwrap().is_none());
+        assert!(tx.uniq_only.insert(mk(2, "ab")).unwrap().is_none());
+        assert!(tx.sec_only.insert(mk(1, "a")).unwrap().is_none());
+        assert!(tx.sec_only.insert(mk(2, "ab")).unwrap().is_none());
+        assert!(tx.multi_only.insert(mk(1, "a")).unwrap().is_none());
+        assert!(tx.multi_only.insert(mk(2, "ab")).unwrap().is_none());
+        assert!(tx.primary_str.insert(mk(1, "a")).unwrap().is_none());
+        assert!(tx.primary_str.insert(mk(2, "ab")).unwrap().is_none());
+        let _ = tx.commit();
+      }
+
+      for case in 0..3 {
+        let mut tx = db.write();
+        mutating_under_lock.store(true, Ordering::SeqCst);
+        clone_panic.store(true, Ordering::SeqCst);
+        panic_on_drop.store(true, Ordering::SeqCst);
+        let rm_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match case {
+          0 => {
+            let _ = tx.uniq_only.remove_where(|r| r.id == 2);
+          }
+          1 => {
+            let _ = tx.sec_only.remove_where(|r| r.id == 2);
+          }
+          _ => {
+            let _ = tx.multi_only.remove_where(|r| r.id == 2);
+          }
+        }));
+        assert_eq!(
+          rm_res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some("idx-ancestor-clone-boom")
+        );
+        assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+        assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+        mutating_under_lock.store(false, Ordering::SeqCst);
+        clone_panic.store(false, Ordering::SeqCst);
+        tx.abort();
+        panic_on_drop.store(false, Ordering::SeqCst);
+      }
+
+      let remove_abort_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut tx = db.write();
+        mutating_under_lock.store(true, Ordering::SeqCst);
+        clone_panic.store(true, Ordering::SeqCst);
+        panic_on_drop.store(true, Ordering::SeqCst);
+        let rm_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = tx.primary_str.remove("ab");
+        }));
+        assert_eq!(
+          rm_res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some("idx-ancestor-clone-boom")
+        );
+        assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+        assert_eq!(total_drops.load(Ordering::SeqCst), 0);
+        mutating_under_lock.store(false, Ordering::SeqCst);
+        clone_panic.store(false, Ordering::SeqCst);
+        tx.abort();
+      }));
+      assert_eq!(
+        remove_abort_res
+          .err()
+          .and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("idx-leaf-drop-boom")
+      );
+      assert_eq!(dropped_under_lock.load(Ordering::SeqCst), 0);
+      panic_on_drop.store(false, Ordering::SeqCst);
+    }
+
+    let _ = done_tx.send(());
+  });
+
+  done_rx
+    .recv_timeout(deadlock_timeout())
+    .expect("index prefix removal deadlocked under writer mutex");
+  handle.join().expect("worker thread panicked");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn standalone_bucket_insert_and_remove_isolate_scratch_teardown_on_extract_or_drop_panic() {
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  struct BombBucketRow {
+    id: u64,
+    panic_extract: Arc<AtomicBool>,
+    panic_drop: bool,
+    drop_count: Arc<AtomicUsize>,
+  }
+
+  impl Clone for BombBucketRow {
+    fn clone(&self) -> Self {
+      Self {
+        id: self.id,
+        panic_extract: Arc::clone(&self.panic_extract),
+        panic_drop: self.panic_drop,
+        drop_count: Arc::clone(&self.drop_count),
+      }
+    }
+  }
+  impl CheapClone for BombBucketRow {}
+
+  impl Drop for BombBucketRow {
+    fn drop(&mut self) {
+      self.drop_count.fetch_add(1, Ordering::SeqCst);
+      if self.panic_drop {
+        panic!("bucket-row-drop-boom");
+      }
+    }
+  }
+
+  struct BombBucketPk;
+  impl PrimaryKey<BombBucketRow> for BombBucketPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &BombBucketRow) -> Self::Ref<'_> {
+      if row.panic_extract.load(Ordering::SeqCst) {
+        panic!("bucket-pk-extract-boom");
+      }
+      &row.id
+    }
+  }
+
+  macro_rules! verify_bucket_scratch_isolation {
+    ($bucket_ty:ty) => {{
+      let panic_extract = Arc::new(AtomicBool::new(true));
+      let drops = Arc::new(AtomicUsize::new(0));
+      let existing = BombBucketRow {
+        id: 1,
+        panic_extract: Arc::clone(&panic_extract),
+        panic_drop: true,
+        drop_count: Arc::clone(&drops),
+      };
+      let incoming = BombBucketRow {
+        id: 2,
+        panic_extract: Arc::clone(&panic_extract),
+        panic_drop: true,
+        drop_count: Arc::clone(&drops),
+      };
+      let bucket = <$bucket_ty>::single(existing);
+      let res_ins = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = bucket.insert::<BombBucketPk, _>(&2u64, incoming);
+      }));
+      assert_eq!(
+        res_ins
+          .err()
+          .and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("bucket-pk-extract-boom")
+      );
+      assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+      let drops_rm = Arc::new(AtomicUsize::new(0));
+      let existing_rm = BombBucketRow {
+        id: 1,
+        panic_extract: Arc::clone(&panic_extract),
+        panic_drop: true,
+        drop_count: Arc::clone(&drops_rm),
+      };
+      let bucket_rm = <$bucket_ty>::single(existing_rm);
+      let res_rm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = bucket_rm.remove::<BombBucketPk, _>(&1u64);
+      }));
+      assert_eq!(
+        res_rm.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("bucket-pk-extract-boom")
+      );
+      assert_eq!(drops_rm.load(Ordering::SeqCst), 1);
+
+      // Replacing a Single row when both displaced and replacement rows panic on drop.
+      panic_extract.store(false, Ordering::SeqCst);
+      let drops_rep = Arc::new(AtomicUsize::new(0));
+      let old_row = BombBucketRow {
+        id: 1,
+        panic_extract: Arc::clone(&panic_extract),
+        panic_drop: true,
+        drop_count: Arc::clone(&drops_rep),
+      };
+      let new_row = BombBucketRow {
+        id: 1,
+        panic_extract: Arc::clone(&panic_extract),
+        panic_drop: true,
+        drop_count: Arc::clone(&drops_rep),
+      };
+      let bucket_rep = <$bucket_ty>::single(old_row);
+      let res_rep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = bucket_rep.insert::<BombBucketPk, _>(&1u64, new_row);
+      }));
+      assert_eq!(
+        res_rep
+          .err()
+          .and_then(|p| p.downcast_ref::<&str>().copied()),
+        Some("bucket-row-drop-boom")
+      );
+      assert_eq!(drops_rep.load(Ordering::SeqCst), 2);
+    }};
+  }
+
+  verify_bucket_scratch_isolation!(radex::Bucket<BombBucketRow>);
+  verify_bucket_scratch_isolation!(unsync::Bucket<BombBucketRow>);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn owned_key_drop_panic_after_mutation_keeps_index_and_table_txns_invalidated() {
+  use core::{
+    cmp::Ordering as CmpOrd,
+    sync::atomic::{AtomicBool, Ordering},
+  };
+  use radex::{TableIndex, UniqueIndex};
+
+  const EXPECTED_IDX_INVALIDATED: &str =
+    "index transaction was invalidated by a panic during a previous mutation";
+  const EXPECTED_TBL_INVALIDATED: &str =
+    "table transaction was invalidated by a panic during a previous mutation";
+
+  struct OwnedDropComp {
+    val: u8,
+    is_owned_copy: bool,
+    panic_on_drop: Arc<AtomicBool>,
+  }
+
+  impl Clone for OwnedDropComp {
+    fn clone(&self) -> Self {
+      Self {
+        val: self.val,
+        is_owned_copy: true,
+        panic_on_drop: Arc::clone(&self.panic_on_drop),
+      }
+    }
+  }
+
+  impl PartialEq for OwnedDropComp {
+    fn eq(&self, other: &Self) -> bool {
+      self.val == other.val
+    }
+  }
+  impl Eq for OwnedDropComp {}
+  impl PartialOrd for OwnedDropComp {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+      Some(self.cmp(other))
+    }
+  }
+  impl Ord for OwnedDropComp {
+    fn cmp(&self, other: &Self) -> CmpOrd {
+      self.val.cmp(&other.val)
+    }
+  }
+
+  impl Drop for OwnedDropComp {
+    fn drop(&mut self) {
+      if self.is_owned_copy && self.panic_on_drop.swap(false, Ordering::SeqCst) {
+        panic!("owned-key-drop-boom");
+      }
+    }
+  }
+
+  #[derive(Clone)]
+  struct KeyDropRow {
+    id: [OwnedDropComp; 1],
+    key: [OwnedDropComp; 1],
+    tags: [[OwnedDropComp; 1]; 2],
+  }
+  impl core::fmt::Debug for KeyDropRow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.debug_struct("KeyDropRow")
+        .field("id", &self.id[0].val)
+        .field("key", &self.key[0].val)
+        .finish()
+    }
+  }
+  impl CheapClone for KeyDropRow {}
+
+  struct KeyDropPk;
+  impl PrimaryKey<KeyDropRow> for KeyDropPk {
+    type Key = [OwnedDropComp];
+    type Ref<'a> = &'a [OwnedDropComp];
+    fn extract(row: &KeyDropRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct KeyDropKey;
+  impl KeyExtractor<KeyDropRow> for KeyDropKey {
+    const NAME: &'static str = "key_drop.key";
+    type Key = [OwnedDropComp];
+    type Ref<'a> = &'a [OwnedDropComp];
+    fn extract(row: &KeyDropRow) -> Option<Self::Ref<'_>> {
+      Some(&row.key)
+    }
+  }
+
+  struct KeyDropTags;
+  impl MultiKeyExtractor<KeyDropRow> for KeyDropTags {
+    const NAME: &'static str = "key_drop.tags";
+    type Key = [OwnedDropComp];
+    type Ref<'a> = &'a [OwnedDropComp];
+    type Iter<'a> = core::iter::Map<
+      core::slice::Iter<'a, [OwnedDropComp; 1]>,
+      fn(&'a [OwnedDropComp; 1]) -> &'a [OwnedDropComp],
+    >;
+    fn extract(row: &KeyDropRow) -> Self::Iter<'_> {
+      row
+        .tags
+        .iter()
+        .map((|a: &[OwnedDropComp; 1]| a.as_slice()) as fn(&[OwnedDropComp; 1]) -> &[OwnedDropComp])
+    }
+  }
+
+  let mk_comp = |val: u8, arm: &Arc<AtomicBool>| OwnedDropComp {
+    val,
+    is_owned_copy: false,
+    panic_on_drop: Arc::clone(arm),
+  };
+  let mk_row = |id: u8, key: u8, t0: u8, t1: u8, arm: &Arc<AtomicBool>| KeyDropRow {
+    id: [mk_comp(id, arm)],
+    key: [mk_comp(key, arm)],
+    tags: [[mk_comp(t0, arm)], [mk_comp(t1, arm)]],
+  };
+
+  let assert_panic_msg = |res: std::thread::Result<()>, expected: &str| {
+    let msg = res
+      .err()
+      .and_then(|p| p.downcast_ref::<&str>().copied())
+      .expect("expected &str panic payload");
+    assert_eq!(msg, expected);
+  };
+
+  let inert = Arc::new(AtomicBool::new(false));
+  let probe = mk_row(99, 99, 99, 100, &inert);
+  let pk1 = [mk_comp(1, &inert)];
+  let pk2 = [mk_comp(2, &inert)];
+
+  macro_rules! check_idx_invalidated {
+    ($idx_ty:ty, $txn:expr) => {{
+      assert_panic_msg(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = $txn.trie();
+        })),
+        EXPECTED_IDX_INVALIDATED,
+      );
+      assert_panic_msg(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ =
+            <$idx_ty as TableIndex<KeyDropRow, KeyDropPk>>::validate_insert(&$txn, &pk2, &probe);
+        })),
+        EXPECTED_IDX_INVALIDATED,
+      );
+      assert_panic_msg(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = <$idx_ty as TableIndex<KeyDropRow, KeyDropPk>>::commit(&mut $txn);
+        })),
+        EXPECTED_IDX_INVALIDATED,
+      );
+      drop($txn);
+    }};
+  }
+
+  // 1. All 6 built-in index txns remain invalidated when owned key buffers panic on drop.
+  {
+    // Sync & Unsync MultiIndex apply_insert + remove.
+    let arm = Arc::new(AtomicBool::new(true));
+    let idx = MultiIndex::<KeyDropRow, KeyDropTags>::new();
+    let mut txn =
+      <MultiIndex<KeyDropRow, KeyDropTags> as TableIndex<KeyDropRow, KeyDropPk>>::begin(&idx);
+    let r1 = mk_row(1, 10, 20, 21, &arm);
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        <MultiIndex<KeyDropRow, KeyDropTags> as TableIndex<KeyDropRow, KeyDropPk>>::apply_insert(
+          &mut txn, &pk1, &r1,
+        );
+      })),
+      "owned-key-drop-boom",
+    );
+    check_idx_invalidated!(MultiIndex<KeyDropRow, KeyDropTags>, txn);
+
+    let arm = Arc::new(AtomicBool::new(true));
+    let idx = unsync::MultiIndex::<KeyDropRow, KeyDropTags>::new();
+    let mut txn = <unsync::MultiIndex<KeyDropRow, KeyDropTags> as TableIndex<
+      KeyDropRow,
+      KeyDropPk,
+    >>::begin(&idx);
+    let r1 = mk_row(1, 10, 20, 21, &arm);
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        <unsync::MultiIndex<KeyDropRow, KeyDropTags> as TableIndex<KeyDropRow, KeyDropPk>>::apply_insert(
+          &mut txn, &pk1, &r1,
+        );
+      })),
+      "owned-key-drop-boom",
+    );
+    check_idx_invalidated!(unsync::MultiIndex<KeyDropRow, KeyDropTags>, txn);
+
+    // Sync & Unsync UniqueIndex apply_update.
+    let arm = Arc::new(AtomicBool::new(false));
+    let idx = UniqueIndex::<KeyDropRow, KeyDropKey>::new();
+    let mut txn =
+      <UniqueIndex<KeyDropRow, KeyDropKey> as TableIndex<KeyDropRow, KeyDropPk>>::begin(&idx);
+    let r1 = mk_row(1, 10, 20, 21, &arm);
+    let r1_new = mk_row(1, 11, 20, 21, &arm);
+    <UniqueIndex<KeyDropRow, KeyDropKey> as TableIndex<KeyDropRow, KeyDropPk>>::apply_insert(
+      &mut txn, &pk1, &r1,
+    );
+    arm.store(true, Ordering::SeqCst);
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        <UniqueIndex<KeyDropRow, KeyDropKey> as TableIndex<KeyDropRow, KeyDropPk>>::apply_update(
+          &mut txn, &pk1, &r1, &r1_new,
+        );
+      })),
+      "owned-key-drop-boom",
+    );
+    check_idx_invalidated!(UniqueIndex<KeyDropRow, KeyDropKey>, txn);
+
+    let arm = Arc::new(AtomicBool::new(false));
+    let idx = unsync::UniqueIndex::<KeyDropRow, KeyDropKey>::new();
+    let mut txn = <unsync::UniqueIndex<KeyDropRow, KeyDropKey> as TableIndex<
+      KeyDropRow,
+      KeyDropPk,
+    >>::begin(&idx);
+    let r1 = mk_row(1, 10, 20, 21, &arm);
+    let r1_new = mk_row(1, 11, 20, 21, &arm);
+    <unsync::UniqueIndex<KeyDropRow, KeyDropKey> as TableIndex<KeyDropRow, KeyDropPk>>::apply_insert(
+      &mut txn, &pk1, &r1,
+    );
+    arm.store(true, Ordering::SeqCst);
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        <unsync::UniqueIndex<KeyDropRow, KeyDropKey> as TableIndex<KeyDropRow, KeyDropPk>>::apply_update(
+          &mut txn, &pk1, &r1, &r1_new,
+        );
+      })),
+      "owned-key-drop-boom",
+    );
+    check_idx_invalidated!(unsync::UniqueIndex<KeyDropRow, KeyDropKey>, txn);
+
+    // Sync & Unsync SecondaryIndex apply_update.
+    let arm = Arc::new(AtomicBool::new(false));
+    let idx = SecondaryIndex::<KeyDropRow, KeyDropKey>::new();
+    let mut txn =
+      <SecondaryIndex<KeyDropRow, KeyDropKey> as TableIndex<KeyDropRow, KeyDropPk>>::begin(&idx);
+    let r1 = mk_row(1, 10, 20, 21, &arm);
+    let r1_new = mk_row(1, 11, 20, 21, &arm);
+    <SecondaryIndex<KeyDropRow, KeyDropKey> as TableIndex<KeyDropRow, KeyDropPk>>::apply_insert(
+      &mut txn, &pk1, &r1,
+    );
+    arm.store(true, Ordering::SeqCst);
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        <SecondaryIndex<KeyDropRow, KeyDropKey> as TableIndex<KeyDropRow, KeyDropPk>>::apply_update(
+          &mut txn, &pk1, &r1, &r1_new,
+        );
+      })),
+      "owned-key-drop-boom",
+    );
+    check_idx_invalidated!(SecondaryIndex<KeyDropRow, KeyDropKey>, txn);
+
+    let arm = Arc::new(AtomicBool::new(false));
+    let idx = unsync::SecondaryIndex::<KeyDropRow, KeyDropKey>::new();
+    let mut txn = <unsync::SecondaryIndex<KeyDropRow, KeyDropKey> as TableIndex<
+      KeyDropRow,
+      KeyDropPk,
+    >>::begin(&idx);
+    let r1 = mk_row(1, 10, 20, 21, &arm);
+    let r1_new = mk_row(1, 11, 20, 21, &arm);
+    <unsync::SecondaryIndex<KeyDropRow, KeyDropKey> as TableIndex<KeyDropRow, KeyDropPk>>::apply_insert(
+      &mut txn, &pk1, &r1,
+    );
+    arm.store(true, Ordering::SeqCst);
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        <unsync::SecondaryIndex<KeyDropRow, KeyDropKey> as TableIndex<
+          KeyDropRow,
+          KeyDropPk,
+        >>::apply_update(&mut txn, &pk1, &r1, &r1_new);
+      })),
+      "owned-key-drop-boom",
+    );
+    check_idx_invalidated!(unsync::SecondaryIndex<KeyDropRow, KeyDropKey>, txn);
+  }
+
+  // 2. Sync & Unsync TableTxn::remove_where remains invalidated when RemovalOps key drops panic.
+  {
+    use core::sync::atomic::AtomicUsize;
+
+    struct CountdownComp {
+      val: u8,
+      is_owned_copy: bool,
+      drops_until_panic: Arc<AtomicUsize>,
+    }
+
+    impl Clone for CountdownComp {
+      fn clone(&self) -> Self {
+        Self {
+          val: self.val,
+          is_owned_copy: true,
+          drops_until_panic: Arc::clone(&self.drops_until_panic),
+        }
+      }
+    }
+
+    impl PartialEq for CountdownComp {
+      fn eq(&self, other: &Self) -> bool {
+        self.val == other.val
+      }
+    }
+    impl Eq for CountdownComp {}
+    impl PartialOrd for CountdownComp {
+      fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+        Some(self.cmp(other))
+      }
+    }
+    impl Ord for CountdownComp {
+      fn cmp(&self, other: &Self) -> CmpOrd {
+        self.val.cmp(&other.val)
+      }
+    }
+
+    impl Drop for CountdownComp {
+      fn drop(&mut self) {
+        if self.is_owned_copy {
+          let prev = self
+            .drops_until_panic
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+              if v > 0 { Some(v - 1) } else { None }
+            });
+          if prev == Ok(1) {
+            panic!("removal-ops-key-drop-boom");
+          }
+        }
+      }
+    }
+
+    #[derive(Clone)]
+    struct CountdownRow {
+      id: [CountdownComp; 1],
+      key: u8,
+      arm_gate: Arc<AtomicBool>,
+    }
+    impl core::fmt::Debug for CountdownRow {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CountdownRow")
+          .field("id", &self.id[0].val)
+          .field("key", &self.key)
+          .finish()
+      }
+    }
+    impl CheapClone for CountdownRow {}
+
+    struct CountdownPk;
+    impl PrimaryKey<CountdownRow> for CountdownPk {
+      type Key = [CountdownComp];
+      type Ref<'a> = &'a [CountdownComp];
+      fn extract(row: &CountdownRow) -> Self::Ref<'_> {
+        &row.id
+      }
+    }
+
+    struct ArmOnRemoveExtractor;
+    impl KeyExtractor<CountdownRow> for ArmOnRemoveExtractor {
+      const NAME: &'static str = "countdown.arm_on_remove";
+      type Key = u8;
+      type Ref<'a> = &'a u8;
+      fn extract(row: &CountdownRow) -> Option<Self::Ref<'_>> {
+        if row.arm_gate.load(Ordering::SeqCst) {
+          // 1st drop is `pk_buf` in `remove_selected_from_indexes`; 2nd drop is `drop(ops)`.
+          row.id[0].drops_until_panic.store(2, Ordering::SeqCst);
+        }
+        Some(&row.key)
+      }
+    }
+
+    let mk_cd = |id: u8, key: u8, cd: &Arc<AtomicUsize>, gate: &Arc<AtomicBool>| CountdownRow {
+      id: [CountdownComp {
+        val: id,
+        is_owned_copy: false,
+        drops_until_panic: Arc::clone(cd),
+      }],
+      key,
+      arm_gate: Arc::clone(gate),
+    };
+
+    let cd = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(AtomicBool::new(false));
+    let tbl =
+      Table::<CountdownRow, CountdownPk, SecondaryIndex<CountdownRow, ArmOnRemoveExtractor>>::new();
+    let mut ttx = tbl.txn();
+    assert!(ttx.insert(mk_cd(1, 10, &cd, &gate)).unwrap().is_none());
+    assert!(ttx.insert(mk_cd(2, 11, &cd, &gate)).unwrap().is_none());
+    let tbl = ttx.commit();
+
+    gate.store(true, Ordering::SeqCst);
+    let mut ttx = tbl.txn();
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = ttx.remove_where(|r| r.id[0].val == 1);
+      })),
+      "removal-ops-key-drop-boom",
+    );
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = ttx.is_dirty();
+      })),
+      EXPECTED_TBL_INVALIDATED,
+    );
+    drop(ttx);
+
+    let cd = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(AtomicBool::new(false));
+    let utbl = unsync::Table::<
+      CountdownRow,
+      CountdownPk,
+      unsync::SecondaryIndex<CountdownRow, ArmOnRemoveExtractor>,
+    >::new();
+    let mut uttx = utbl.txn();
+    assert!(uttx.insert(mk_cd(1, 10, &cd, &gate)).unwrap().is_none());
+    assert!(uttx.insert(mk_cd(2, 11, &cd, &gate)).unwrap().is_none());
+    let utbl = uttx.commit();
+
+    gate.store(true, Ordering::SeqCst);
+    let mut uttx = utbl.txn();
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = uttx.remove_where(|r| r.id[0].val == 1);
+      })),
+      "removal-ops-key-drop-boom",
+    );
+    assert_panic_msg(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = uttx.is_dirty();
+      })),
+      EXPECTED_TBL_INVALIDATED,
+    );
+    drop(uttx);
+  }
 }
