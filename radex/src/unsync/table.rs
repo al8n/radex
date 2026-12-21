@@ -337,7 +337,7 @@ enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
   Clean(Table<Row, Pk, Idx>),
   Dirty(DirtyState<Row, Pk, Idx>),
   Committed {
-    _committed: Table<Row, Pk, Idx>,
+    _committed_primary: Radix<<Pk::Key as RadixKey>::Owned, Row>,
     _indexes: Option<Idx::Txn>,
     _cleanup: Option<DeferredCleanup<Row, Pk, Idx>>,
   },
@@ -375,11 +375,11 @@ fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
         crate::catch_first_panic(&mut first_panic, || drop(cleanup));
       }
       TxnInner::Committed {
-        _committed,
+        _committed_primary,
         _indexes,
         _cleanup,
       } => {
-        crate::catch_first_panic(&mut first_panic, || drop(_committed));
+        crate::catch_first_panic(&mut first_panic, || drop(_committed_primary));
         crate::catch_first_panic(&mut first_panic, || drop(_indexes));
         crate::catch_first_panic(&mut first_panic, || drop(_cleanup));
       }
@@ -1087,10 +1087,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
   }
 
   #[inline]
-  pub(crate) fn commit_in_place(&mut self) -> Table<Row, Pk, Idx>
-  where
-    Idx: Clone,
-  {
+  pub(crate) fn commit_in_place(&mut self) -> Table<Row, Pk, Idx> {
     if self.invalidated {
       txn_invalidated();
     }
@@ -1100,17 +1097,14 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         let Some(TxnInner::Clean(table)) = self.inner.take() else {
           unreachable!()
         };
+        let committed_primary = table.primary_ref().clone();
         self.inner = Some(TxnInner::Committed {
-          _committed: table,
+          _committed_primary: committed_primary,
           _indexes: None,
           _cleanup: None,
         });
-        let Some(TxnInner::Committed { _committed, .. }) = self.inner.as_ref() else {
-          unreachable!()
-        };
-        let committed = _committed.clone();
         self.invalidated = false;
-        committed
+        table
       }
       Some(TxnInner::Dirty(dirty)) => {
         self.invalidated = true;
@@ -1123,22 +1117,19 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         else {
           unreachable!()
         };
+        let retained_primary = primary.clone();
         let committed = Table {
           primary: Some(primary),
           indexes: Some(committed_indexes),
           _marker: PhantomData,
         };
         self.inner = Some(TxnInner::Committed {
-          _committed: committed,
+          _committed_primary: retained_primary,
           _indexes: Some(indexes),
           _cleanup: Some(cleanup),
         });
-        let Some(TxnInner::Committed { _committed, .. }) = self.inner.as_ref() else {
-          unreachable!()
-        };
-        let returned = _committed.clone();
         self.invalidated = false;
-        returned
+        committed
       }
       Some(TxnInner::Committed { .. }) | None => txn_committed(),
     }

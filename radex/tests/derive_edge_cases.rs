@@ -970,3 +970,292 @@ fn derived_schema_and_table_index_commit_stage_outputs_until_unlock() {
     .expect("derived commit staged field drop deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn derived_schema_and_table_index_commit_reject_retry_after_unwind() {
+  use core::sync::atomic::{AtomicBool, Ordering};
+  use std::sync::Arc;
+
+  struct OneShotPanicClone {
+    armed: Arc<AtomicBool>,
+  }
+
+  impl Clone for OneShotPanicClone {
+    fn clone(&self) -> Self {
+      if self.armed.swap(false, Ordering::SeqCst) {
+        panic!("flaky-skip-clone-boom");
+      }
+      Self {
+        armed: Arc::clone(&self.armed),
+      }
+    }
+  }
+
+  #[derive(Clone, TableIndex)]
+  #[radex(row = Row, pk = RowId)]
+  struct RetryDerivedIdx {
+    #[radex(skip)]
+    rev: u64,
+    #[radex(skip)]
+    flaky: OneShotPanicClone,
+    code: UniqueIndex<Row, RowCode>,
+  }
+
+  #[derive(Clone, Schema)]
+  struct RetryDerivedSchema {
+    #[radex(skip)]
+    rev: u64,
+    #[radex(skip)]
+    flaky: OneShotPanicClone,
+    rows: Table<Row, RowId>,
+  }
+
+  // TableIndex: unwind mid-commit then retry must panic instead of reusing stale `rev`.
+  let idx_armed = Arc::new(AtomicBool::new(false));
+  let idx = RetryDerivedIdx {
+    rev: 0,
+    flaky: OneShotPanicClone {
+      armed: Arc::clone(&idx_armed),
+    },
+    code: UniqueIndex::new(),
+  };
+  let mut itxn = <RetryDerivedIdx as TableIndex<Row, RowId>>::begin(&idx);
+  itxn.rev = 1;
+  idx_armed.store(true, Ordering::SeqCst);
+  let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    <RetryDerivedIdx as TableIndex<Row, RowId>>::commit(&mut itxn)
+  }));
+  assert_eq!(
+    first.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+    Some("flaky-skip-clone-boom")
+  );
+  itxn.rev = 2;
+  let retry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    <RetryDerivedIdx as TableIndex<Row, RowId>>::commit(&mut itxn)
+  }));
+  assert_eq!(
+    retry.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+    Some("derived transaction commit cannot be called more than once")
+  );
+
+  let mut itxn_ok = <RetryDerivedIdx as TableIndex<Row, RowId>>::begin(&idx);
+  itxn_ok.rev = 7;
+  let committed_idx = <RetryDerivedIdx as TableIndex<Row, RowId>>::commit(&mut itxn_ok);
+  assert_eq!(committed_idx.rev, 7);
+  assert!(!committed_idx.flaky.armed.load(Ordering::SeqCst));
+  assert!(committed_idx.code.is_empty());
+  let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    <RetryDerivedIdx as TableIndex<Row, RowId>>::commit(&mut itxn_ok)
+  }));
+  assert_eq!(
+    second.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+    Some("derived transaction commit cannot be called more than once")
+  );
+
+  // Schema: unwind mid-commit then retry must panic instead of reusing stale `rev`.
+  let schema_armed = Arc::new(AtomicBool::new(false));
+  let schema = RetryDerivedSchema {
+    rev: 0,
+    flaky: OneShotPanicClone {
+      armed: Arc::clone(&schema_armed),
+    },
+    rows: Table::new(),
+  };
+  let mut stxn = <RetryDerivedSchema as Schema>::begin(&schema);
+  stxn.rev = 1;
+  schema_armed.store(true, Ordering::SeqCst);
+  let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    <RetryDerivedSchema as Schema>::commit(&mut stxn)
+  }));
+  assert_eq!(
+    first.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+    Some("flaky-skip-clone-boom")
+  );
+  stxn.rev = 2;
+  let retry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    <RetryDerivedSchema as Schema>::commit(&mut stxn)
+  }));
+  assert_eq!(
+    retry.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+    Some("derived transaction commit cannot be called more than once")
+  );
+
+  let mut stxn_ok = <RetryDerivedSchema as Schema>::begin(&schema);
+  stxn_ok.rev = 9;
+  let committed_schema = <RetryDerivedSchema as Schema>::commit(&mut stxn_ok);
+  assert_eq!(committed_schema.rev, 9);
+  assert!(!committed_schema.flaky.armed.load(Ordering::SeqCst));
+  assert!(committed_schema.rows.is_empty());
+  let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    <RetryDerivedSchema as Schema>::commit(&mut stxn_ok)
+  }));
+  assert_eq!(
+    second.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+    Some("derived transaction commit cannot be called more than once")
+  );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn derived_schema_and_table_index_skip_field_drops_before_builtin_txn_preventing_double_panic() {
+  use core::sync::atomic::{AtomicBool, Ordering};
+  use std::sync::Arc;
+
+  #[derive(Debug)]
+  struct PanicDropRow {
+    id: u64,
+    armed: bool,
+    dropped: Arc<AtomicBool>,
+  }
+
+  impl Clone for PanicDropRow {
+    fn clone(&self) -> Self {
+      Self {
+        id: self.id,
+        armed: false,
+        dropped: Arc::clone(&self.dropped),
+      }
+    }
+  }
+
+  impl CheapClone for PanicDropRow {}
+
+  impl Drop for PanicDropRow {
+    fn drop(&mut self) {
+      if self.armed {
+        self.dropped.store(true, Ordering::SeqCst);
+        panic!("row-drop-boom");
+      }
+    }
+  }
+
+  struct PanicDropPk;
+  impl PrimaryKey<PanicDropRow> for PanicDropPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &PanicDropRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct ArcPanicDropPk;
+  impl PrimaryKey<Arc<PanicDropRow>> for ArcPanicDropPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &Arc<PanicDropRow>) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct ArcPanicDropKey;
+  impl KeyExtractor<Arc<PanicDropRow>> for ArcPanicDropKey {
+    const NAME: &'static str = "panic_drop.id";
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &Arc<PanicDropRow>) -> Option<Self::Ref<'_>> {
+      Some(&row.id)
+    }
+  }
+
+  struct PanicSkipMeta {
+    armed: bool,
+  }
+
+  impl Clone for PanicSkipMeta {
+    fn clone(&self) -> Self {
+      Self { armed: false }
+    }
+  }
+
+  impl Drop for PanicSkipMeta {
+    fn drop(&mut self) {
+      if self.armed {
+        panic!("skip-meta-drop-boom");
+      }
+    }
+  }
+
+  #[derive(Clone, Schema)]
+  struct SkipAfterTableSchema {
+    // Declared before `skip_meta` on the schema; generated `*Txn` declares `skip_meta` first so a
+    // panicking skipped field unwinds into `TableTxn`'s panic-isolated `Drop` instead of aborting.
+    rows: Table<PanicDropRow, PanicDropPk>,
+    #[radex(skip)]
+    skip_meta: PanicSkipMeta,
+  }
+
+  #[derive(Clone, TableIndex)]
+  #[radex(row = Arc<PanicDropRow>, pk = ArcPanicDropPk)]
+  struct SkipAfterBuiltinIdx {
+    // Declared before `skip_meta` on the index bundle; generated `*Txn` declares `skip_meta` first
+    // so a panicking skipped field unwinds into `UniqueIndexTxn`'s panic-isolated `Drop`.
+    by_id: UniqueIndex<Arc<PanicDropRow>, ArcPanicDropKey>,
+    #[radex(skip)]
+    skip_meta: PanicSkipMeta,
+  }
+
+  let db = radex::sync::Radex::new(SkipAfterTableSchema {
+    rows: Table::new(),
+    skip_meta: PanicSkipMeta { armed: false },
+  });
+
+  let row_dropped = Arc::new(AtomicBool::new(false));
+  let defer_ran = Arc::new(AtomicBool::new(false));
+  let row_dropped_clone = Arc::clone(&row_dropped);
+  let defer_ran_clone = Arc::clone(&defer_ran);
+
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    let mut tx = db.write();
+    assert!(
+      tx.rows
+        .insert(PanicDropRow {
+          id: 99,
+          armed: true,
+          dropped: row_dropped_clone,
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(tx.rows.clear(), 1);
+    tx.skip_meta.armed = true;
+    tx.defer(move || {
+      defer_ran_clone.store(true, Ordering::SeqCst);
+    });
+    let _ = tx.commit();
+  }));
+
+  assert_eq!(
+    res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
+    Some("skip-meta-drop-boom")
+  );
+  assert!(row_dropped.load(Ordering::SeqCst));
+  assert!(defer_ran.load(Ordering::SeqCst));
+
+  let idx_row_dropped = Arc::new(AtomicBool::new(false));
+  let idx = SkipAfterBuiltinIdx {
+    by_id: UniqueIndex::new(),
+    skip_meta: PanicSkipMeta { armed: false },
+  };
+  let mut itxn =
+    <SkipAfterBuiltinIdx as TableIndex<Arc<PanicDropRow>, ArcPanicDropPk>>::begin(&idx);
+  let row = Arc::new(PanicDropRow {
+    id: 7,
+    armed: true,
+    dropped: Arc::clone(&idx_row_dropped),
+  });
+  let pk = 7u64.to_be_bytes();
+  <SkipAfterBuiltinIdx as TableIndex<Arc<PanicDropRow>, ArcPanicDropPk>>::apply_insert(
+    &mut itxn, &pk, &row,
+  );
+  drop(row);
+  itxn.skip_meta.armed = true;
+  let idx_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(itxn)));
+  assert_eq!(
+    idx_res
+      .err()
+      .and_then(|p| p.downcast_ref::<&str>().copied()),
+    Some("skip-meta-drop-boom")
+  );
+  assert!(idx_row_dropped.load(Ordering::SeqCst));
+}

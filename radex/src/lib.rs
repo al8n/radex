@@ -71,6 +71,13 @@ pub mod __private {
     schema::{Schema, SchemaTable},
   };
 
+  /// Panics when a derived `Schema::commit` or `TableIndex::commit` is invoked more than once.
+  #[cold]
+  #[inline(never)]
+  pub const fn derived_commit_reentered() -> ! {
+    panic!("derived transaction commit cannot be called more than once")
+  }
+
   /// Drops staged derive-macro commit outputs one by one with `std` panic isolation so a later
   /// field destructor cannot abort an active unwind or prevent remaining fields from dropping.
   pub struct DropIsolator {

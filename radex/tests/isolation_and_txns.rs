@@ -3233,7 +3233,7 @@ fn committed_table_and_index_txns_panic_cleanly_on_reuse() {
 
 #[cfg(feature = "std")]
 #[test]
-fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
+fn sync_commit_skips_index_clone_and_unlocks_before_dropping_rows_on_index_commit_panic() {
   use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::Weak;
 
@@ -3270,24 +3270,34 @@ fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
     #[derive(Default)]
     struct PanicOnCloneIndex {
       panic_on_clone: Arc<AtomicBool>,
+      panic_on_commit: Arc<AtomicBool>,
     }
 
     impl Clone for PanicOnCloneIndex {
       fn clone(&self) -> Self {
-        if self.panic_on_clone.swap(false, Ordering::SeqCst) {
+        if self.panic_on_clone.load(Ordering::SeqCst) {
           panic!("index-clone-commit-boom");
         }
         Self {
           panic_on_clone: Arc::clone(&self.panic_on_clone),
+          panic_on_commit: Arc::clone(&self.panic_on_commit),
         }
       }
     }
 
+    struct PanicOnCloneIndexTxn {
+      panic_on_clone: Arc<AtomicBool>,
+      panic_on_commit: Arc<AtomicBool>,
+    }
+
     impl radex::TableIndex<RowArc, RowPk> for PanicOnCloneIndex {
-      type Txn = Arc<AtomicBool>;
+      type Txn = PanicOnCloneIndexTxn;
 
       fn begin(&self) -> Self::Txn {
-        Arc::clone(&self.panic_on_clone)
+        PanicOnCloneIndexTxn {
+          panic_on_clone: Arc::clone(&self.panic_on_clone),
+          panic_on_commit: Arc::clone(&self.panic_on_commit),
+        }
       }
 
       fn validate_insert(_txn: &Self::Txn, _pk: &[u8], _row: &RowArc) -> Result<(), radex::Error> {
@@ -3310,8 +3320,12 @@ fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
       fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &RowArc) {}
 
       fn commit(txn: &mut Self::Txn) -> Self {
+        if txn.panic_on_commit.swap(false, Ordering::SeqCst) {
+          panic!("index-commit-boom");
+        }
         Self {
-          panic_on_clone: Arc::clone(txn),
+          panic_on_clone: Arc::clone(&txn.panic_on_clone),
+          panic_on_commit: Arc::clone(&txn.panic_on_commit),
         }
       }
 
@@ -3354,10 +3368,12 @@ fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
     }
 
     let panic_on_clone = Arc::new(AtomicBool::new(false));
+    let panic_on_commit = Arc::new(AtomicBool::new(false));
     let db = Arc::new(radex::sync::Radex::new(ClonePanicIdxSchema {
       plain: Table::new(),
       tricky: Table::with_indexes(PanicOnCloneIndex {
         panic_on_clone: Arc::clone(&panic_on_clone),
+        panic_on_commit: Arc::clone(&panic_on_commit),
       }),
     }));
     let drops = Arc::new(AtomicUsize::new(0));
@@ -3369,36 +3385,47 @@ fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
       })
     };
 
-    // Case 1: Dirty `tricky` table with a cleared transaction-only row; `Idx::clone` panics
-    // during `commit_in_place`. Must unlock before dropping any retained rows.
-    let res_dirty = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // Case 1: Dirty `tricky` table with a cleared transaction-only row must NOT invoke `Idx::clone`
+    // during `commit_in_place`, and must unlock before dropping the retained row.
+    {
       let mut tx = db.write();
       assert!(tx.tricky.insert(mk(1)).is_ok());
       assert_eq!(tx.tricky.clear(), 1);
       panic_on_clone.store(true, Ordering::SeqCst);
-      tx.commit();
-    }));
-    assert_eq!(
-      res_dirty.unwrap_err().downcast_ref::<&str>(),
-      Some(&"index-clone-commit-boom")
-    );
+      let _ = tx.commit();
+    }
+    assert!(panic_on_clone.load(Ordering::SeqCst));
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 
-    // Case 2: Clean `tricky` table panics in `Idx::clone` after `plain` already committed a
-    // transaction-only row. Must unlock before dropping `plain`'s committed row.
+    // Case 2: Clean `tricky` table alongside dirty `plain` must NOT invoke `Idx::clone` during
+    // `commit_in_place`.
     panic_on_clone.store(false, Ordering::SeqCst);
-    let res_clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    {
       let mut tx = db.write();
       assert!(tx.plain.insert(mk(2)).is_ok());
       panic_on_clone.store(true, Ordering::SeqCst);
-      tx.commit();
+      let _ = tx.commit();
+    }
+    assert!(panic_on_clone.load(Ordering::SeqCst));
+    assert_eq!(db.read().plain.len(), 1);
+    assert!(db.read().tricky.is_empty());
+
+    // Case 3: When `Idx::commit` panics on `tricky` after `plain` already committed a new row,
+    // `plain`'s retained primary root keeps its row alive until writer unlock (zero deadlock).
+    panic_on_clone.store(false, Ordering::SeqCst);
+    let res_commit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = db.write();
+      assert!(tx.plain.insert(mk(3)).is_ok());
+      assert!(tx.tricky.insert(mk(4)).is_ok());
+      panic_on_commit.store(true, Ordering::SeqCst);
+      let _ = tx.commit();
     }));
     assert_eq!(
-      res_clean.unwrap_err().downcast_ref::<&str>(),
-      Some(&"index-clone-commit-boom")
+      res_commit.unwrap_err().downcast_ref::<&str>(),
+      Some(&"index-commit-boom")
     );
-    assert_eq!(drops.load(Ordering::SeqCst), 2);
-    assert!(db.read().plain.is_empty());
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    assert_eq!(db.read().plain.len(), 1);
     assert!(db.read().tricky.is_empty());
 
     let _ = done_tx.send(());
@@ -3406,7 +3433,7 @@ fn sync_panicking_index_clone_during_commit_unlocks_before_dropping_rows() {
 
   done_rx
     .recv_timeout(deadlock_timeout())
-    .expect("panicking index clone during commit deadlocked under writer mutex");
+    .expect("index commit panic deadlocked under writer mutex");
   handle.join().expect("worker thread panicked");
 }
 

@@ -303,7 +303,8 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
   };
 
-  let mut txn_fields = Vec::with_capacity(fields.len());
+  let mut skip_txn_fields = Vec::new();
+  let mut non_skip_txn_fields = Vec::new();
   let mut staging_fields = Vec::with_capacity(fields.len());
   let mut staging_init_fields = Vec::with_capacity(fields.len());
   let mut staging_drop_stmts = Vec::with_capacity(fields.len());
@@ -346,7 +347,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     });
 
     if fattrs.skip {
-      txn_fields.push(quote! {
+      skip_txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: #fty
       });
@@ -356,14 +357,12 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       });
       commit_stage_stmts.push(quote! {
         #(#cfgs)*
-        if txn.__radex_commit_staging.#fident.is_none() {
-          txn.__radex_commit_staging.#fident = #priv_mod::core::option::Option::Some(
-            <#fty as #priv_mod::Clone>::clone(&txn.#fident),
-          );
-        }
+        txn.__radex_commit_staging.#fident = #priv_mod::core::option::Option::Some(
+          <#fty as #priv_mod::Clone>::clone(&txn.#fident),
+        );
       });
     } else {
-      txn_fields.push(quote! {
+      non_skip_txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: <#fty as #priv_mod::SchemaTable>::Txn
       });
@@ -430,6 +429,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     #[allow(missing_docs, non_camel_case_types)]
     #allow_deprecated
     #txn_vis struct #staging_ident #impl_generics #where_clause {
+      __radex_commit_attempted: #priv_mod::core::primitive::bool,
       #(#staging_fields,)*
     }
 
@@ -438,7 +438,8 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
-      #(#txn_fields,)*
+      #(#skip_txn_fields,)*
+      #(#non_skip_txn_fields,)*
       __radex_commit_staging: #staging_ident #ty_generics,
     }
 
@@ -451,6 +452,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         #txn_ident {
           #(#begin_fields,)*
           __radex_commit_staging: #staging_ident {
+            __radex_commit_attempted: false,
             #(#staging_init_fields,)*
           },
         }
@@ -459,6 +461,10 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       #[inline]
       #[allow(unused_variables)]
       fn commit(txn: &mut Self::Txn) -> Self {
+        if txn.__radex_commit_staging.__radex_commit_attempted {
+          #priv_mod::derived_commit_reentered();
+        }
+        txn.__radex_commit_staging.__radex_commit_attempted = true;
         #(#commit_stage_stmts)*
         Self {
           #(#commit_take_fields,)*
@@ -598,7 +604,8 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
-  let mut txn_fields = Vec::with_capacity(fields.len());
+  let mut skip_txn_fields = Vec::new();
+  let mut non_skip_txn_fields = Vec::new();
   let mut staging_fields = Vec::with_capacity(fields.len());
   let mut staging_init_fields = Vec::with_capacity(fields.len());
   let mut staging_drop_stmts = Vec::with_capacity(fields.len());
@@ -650,7 +657,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     });
 
     if fattrs.skip {
-      txn_fields.push(quote! {
+      skip_txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: #fty
       });
@@ -660,14 +667,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       });
       commit_stage_stmts.push(quote! {
         #(#cfgs)*
-        if txn.__radex_commit_staging.#fident.is_none() {
-          txn.__radex_commit_staging.#fident = #priv_mod::core::option::Option::Some(
-            <#fty as #priv_mod::Clone>::clone(&txn.#fident),
-          );
-        }
+        txn.__radex_commit_staging.#fident = #priv_mod::core::option::Option::Some(
+          <#fty as #priv_mod::Clone>::clone(&txn.#fident),
+        );
       });
     } else {
-      txn_fields.push(quote! {
+      non_skip_txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::Txn
       });
@@ -805,6 +810,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     #[allow(missing_docs, non_camel_case_types)]
     #allow_deprecated
     #txn_vis struct #staging_ident #impl_generics #where_clause {
+      __radex_commit_attempted: #priv_mod::core::primitive::bool,
       #(#staging_fields,)*
     }
 
@@ -813,7 +819,8 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
-      #(#txn_fields,)*
+      #(#skip_txn_fields,)*
+      #(#non_skip_txn_fields,)*
       __radex_commit_staging: #staging_ident #ty_generics,
     }
 
@@ -829,6 +836,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #txn_ident {
           #(#begin_fields,)*
           __radex_commit_staging: #staging_ident {
+            __radex_commit_attempted: false,
             #(#staging_init_fields,)*
           },
         }
@@ -923,6 +931,10 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[inline]
       #[allow(unused_variables)]
       fn commit(txn: &mut Self::Txn) -> Self {
+        if txn.__radex_commit_staging.__radex_commit_attempted {
+          #priv_mod::derived_commit_reentered();
+        }
+        txn.__radex_commit_staging.__radex_commit_attempted = true;
         #(#commit_stage_stmts)*
         Self {
           #(#commit_take_fields,)*
