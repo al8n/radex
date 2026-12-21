@@ -1516,21 +1516,17 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     };
     let needs_root_defer =
       core::mem::needs_drop::<Row>() || core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>();
-    let removed_count = if !needs_root_defer && !Idx::NEEDS_PER_ROW_REMOVE {
-      primary.delete_prefix(q)
-    } else if !Idx::NEEDS_PER_ROW_REMOVE
-      && subtree_retained_in(primary, cleanup.latest_primary(), q)
-    {
-      primary.delete_prefix(q)
-    } else if Idx::NEEDS_PER_ROW_REMOVE && {
-      let mut selected = Vec::new();
-      if collect_retained_subtree_rows(primary, cleanup.latest_primary(), q, &mut selected) {
-        Idx::__remove_batch(indexes, &selected);
-        true
-      } else {
-        false
-      }
-    } {
+    let removed_count = if (!needs_root_defer && !Idx::NEEDS_PER_ROW_REMOVE)
+      || (!Idx::NEEDS_PER_ROW_REMOVE && subtree_retained_in(primary, cleanup.latest_primary(), q))
+      || (Idx::NEEDS_PER_ROW_REMOVE && {
+        let mut selected = Vec::new();
+        if collect_retained_subtree_rows(primary, cleanup.latest_primary(), q, &mut selected) {
+          Idx::__remove_batch(indexes, &selected);
+          true
+        } else {
+          false
+        }
+      }) {
       primary.delete_prefix(q)
     } else if (!core::mem::needs_drop::<Row>()
       || !core::mem::needs_drop::<<Pk::Key as RadixKey>::Owned>())
@@ -1671,30 +1667,18 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
               removed += primary.delete_prefix(key);
             }
           });
-        } else if !Idx::NEEDS_PER_ROW_REMOVE
-          && all_ops_retained_in(primary, cleanup.latest_primary(), &ops)
-        {
-          ops.for_each_op(|key, exact| {
-            if exact {
-              if let Some(old) = primary.remove(key) {
-                if core::mem::needs_drop::<Row>() {
-                  cleanup.deferred_rows.push(old);
-                }
-                removed += 1;
-              }
+        } else if (!Idx::NEEDS_PER_ROW_REMOVE
+          && all_ops_retained_in(primary, cleanup.latest_primary(), &ops))
+          || (Idx::NEEDS_PER_ROW_REMOVE && {
+            let mut selected = Vec::with_capacity(selected_ordinals.len());
+            if collect_retained_ops_rows(primary, cleanup.latest_primary(), &ops, &mut selected) {
+              Idx::__remove_batch(indexes, &selected);
+              true
             } else {
-              removed += primary.delete_prefix(key);
+              false
             }
-          });
-        } else if Idx::NEEDS_PER_ROW_REMOVE && {
-          let mut selected = Vec::with_capacity(selected_ordinals.len());
-          if collect_retained_ops_rows(primary, cleanup.latest_primary(), &ops, &mut selected) {
-            Idx::__remove_batch(indexes, &selected);
-            true
-          } else {
-            false
-          }
-        } {
+          })
+        {
           ops.for_each_op(|key, exact| {
             if exact {
               if let Some(old) = primary.remove(key) {

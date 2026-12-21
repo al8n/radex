@@ -3399,12 +3399,14 @@ mod deferred_rows_tests {
           res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
           Some("second-row-extract-boom")
         );
-        assert!(txn.invalidated);
-        assert!(
-          std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = <$uniq_ty as TableIndex<BatchRowHandle, BatchPk>>::commit(&mut txn);
-          }))
-          .is_err()
+        let commit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = <$uniq_ty as TableIndex<BatchRowHandle, BatchPk>>::commit(&mut txn);
+        }));
+        assert_eq!(
+          commit_res
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some("index transaction was invalidated by a panic during a previous mutation")
         );
       }};
     }
@@ -3433,12 +3435,14 @@ mod deferred_rows_tests {
           res.err().and_then(|p| p.downcast_ref::<&str>().copied()),
           Some("pk-buf-drop-boom")
         );
-        assert!(txn.invalidated);
-        assert!(
-          std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = <$idx_ty as TableIndex<BatchRowHandle, BatchPk>>::commit(&mut txn);
-          }))
-          .is_err()
+        let commit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let _ = <$idx_ty as TableIndex<BatchRowHandle, BatchPk>>::commit(&mut txn);
+        }));
+        assert_eq!(
+          commit_res
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().copied()),
+          Some("index transaction was invalidated by a panic during a previous mutation")
         );
       }};
     }
