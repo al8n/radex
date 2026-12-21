@@ -424,6 +424,18 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
   };
 
+  let (drop_scope_enter_field, drop_scope_exit_field, drop_scope_enter_init, drop_scope_exit_init) =
+    if fields.is_empty() {
+      (quote! {}, quote! {}, quote! {}, quote! {})
+    } else {
+      (
+        quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter, },
+        quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit, },
+        quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter::new(), },
+        quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit::new(), },
+      )
+    };
+
   Ok(quote! {
     #[doc(hidden)]
     #[allow(missing_docs, non_camel_case_types)]
@@ -438,9 +450,11 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
+      #drop_scope_enter_field
       #(#skip_txn_fields,)*
       #(#non_skip_txn_fields,)*
       __radex_commit_staging: #staging_ident #ty_generics,
+      #drop_scope_exit_field
     }
 
     #allow_deprecated
@@ -450,11 +464,13 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       #[inline]
       fn begin(&self) -> Self::Txn {
         #txn_ident {
+          #drop_scope_enter_init
           #(#begin_fields,)*
           __radex_commit_staging: #staging_ident {
             __radex_commit_attempted: false,
             #(#staging_init_fields,)*
           },
+          #drop_scope_exit_init
         }
       }
 
@@ -805,6 +821,18 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
+  let (drop_scope_enter_field, drop_scope_exit_field, drop_scope_enter_init, drop_scope_exit_init) =
+    if fields.is_empty() {
+      (quote! {}, quote! {}, quote! {}, quote! {})
+    } else {
+      (
+        quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter, },
+        quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit, },
+        quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter::new(), },
+        quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit::new(), },
+      )
+    };
+
   Ok(quote! {
     #[doc(hidden)]
     #[allow(missing_docs, non_camel_case_types)]
@@ -819,9 +847,11 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
+      #drop_scope_enter_field
       #(#skip_txn_fields,)*
       #(#non_skip_txn_fields,)*
       __radex_commit_staging: #staging_ident #ty_generics,
+      #drop_scope_exit_field
     }
 
     #allow_deprecated
@@ -834,11 +864,13 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[inline]
       fn begin(&self) -> Self::Txn {
         #txn_ident {
+          #drop_scope_enter_init
           #(#begin_fields,)*
           __radex_commit_staging: #staging_ident {
             __radex_commit_attempted: false,
             #(#staging_init_fields,)*
           },
+          #drop_scope_exit_init
         }
       }
 

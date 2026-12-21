@@ -78,6 +78,50 @@ pub mod __private {
     panic!("derived transaction commit cannot be called more than once")
   }
 
+  /// Zero-sized guard placed as the first field of derived transaction structs to open a `std`
+  /// panic-collecting drop scope before sibling fields begin dropping.
+  #[derive(Default)]
+  pub struct DropScopeEnter {
+    _private: (),
+  }
+
+  impl DropScopeEnter {
+    #[inline]
+    pub const fn new() -> Self {
+      Self { _private: () }
+    }
+  }
+
+  #[cfg(feature = "std")]
+  impl core::ops::Drop for DropScopeEnter {
+    #[inline]
+    fn drop(&mut self) {
+      crate::push_active_drop_scope();
+    }
+  }
+
+  /// Zero-sized guard placed as the last field of derived transaction structs to close the `std`
+  /// panic-collecting drop scope opened by [`DropScopeEnter`] after all sibling fields drop.
+  #[derive(Default)]
+  pub struct DropScopeExit {
+    _private: (),
+  }
+
+  impl DropScopeExit {
+    #[inline]
+    pub const fn new() -> Self {
+      Self { _private: () }
+    }
+  }
+
+  #[cfg(feature = "std")]
+  impl core::ops::Drop for DropScopeExit {
+    #[inline]
+    fn drop(&mut self) {
+      crate::exit_active_drop_scope();
+    }
+  }
+
   /// Drops staged derive-macro commit outputs one by one with `std` panic isolation so a later
   /// field destructor cannot abort an active unwind or prevent remaining fields from dropping.
   pub struct DropIsolator {
@@ -104,7 +148,7 @@ pub mod __private {
     #[inline]
     pub fn drop_val<T>(&mut self, val: T) {
       #[cfg(feature = "std")]
-      crate::catch_first_panic(&mut self.first_panic, || drop(val));
+      crate::catch_first_panic_scoped(&mut self.first_panic, || drop(val));
       #[cfg(not(feature = "std"))]
       {
         let _ = self;
@@ -116,11 +160,7 @@ pub mod __private {
     pub fn finish(self) {
       #[cfg(feature = "std")]
       if let Some(payload) = self.first_panic {
-        if std::thread::panicking() {
-          crate::drop_panic_payload(payload);
-        } else {
-          std::panic::resume_unwind(payload);
-        }
+        crate::finish_drop_panic(payload);
       }
     }
   }
@@ -129,11 +169,24 @@ pub mod __private {
 #[cfg(feature = "std")]
 pub(crate) type PanicPayload = std::boxed::Box<dyn core::any::Any + Send>;
 
+#[cfg(feature = "std")]
+enum DropScopeFrame {
+  Active(Option<PanicPayload>),
+  Paused,
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+  static DROP_SCOPES: core::cell::RefCell<std::vec::Vec<DropScopeFrame>> =
+    const { core::cell::RefCell::new(std::vec::Vec::new()) };
+}
+
 /// Safely disposes of a suppressed panic payload, retrying up to a small bound so normal secondary
 /// payloads (such as `&'static str`) are freed cleanly without leaking, while a self-reproducing
 /// `Drop` panic still terminates without aborting.
 #[cfg(feature = "std")]
 pub(crate) fn drop_panic_payload(mut payload: PanicPayload) {
+  let _pause = DropScopePauseGuard::enter();
   for _ in 0..8 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
       Ok(()) => return,
@@ -143,17 +196,208 @@ pub(crate) fn drop_panic_payload(mut payload: PanicPayload) {
   core::mem::forget(payload);
 }
 
-/// Runs `f` inside `catch_unwind`, storing the first captured panic payload in `first_panic` and
-/// safely disposing of any later payload so a panicking payload destructor cannot abort the drain
-/// or overwrite `first_panic`.
+#[cfg(feature = "std")]
+fn record_first_panic(first_panic: &mut Option<PanicPayload>, payload: PanicPayload) {
+  if first_panic.is_none() {
+    *first_panic = Some(payload);
+  } else {
+    drop_panic_payload(payload);
+  }
+}
+
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn has_active_drop_scope() -> bool {
+  DROP_SCOPES
+    .try_with(|scopes| {
+      scopes
+        .try_borrow()
+        .is_ok_and(|s| matches!(s.last(), Some(DropScopeFrame::Active(_))))
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(feature = "std")]
+fn push_drop_scope(frame: DropScopeFrame) -> bool {
+  DROP_SCOPES
+    .try_with(|scopes| {
+      if let Ok(mut s) = scopes.try_borrow_mut() {
+        s.push(frame);
+        true
+      } else {
+        false
+      }
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn push_active_drop_scope() {
+  let _ = push_drop_scope(DropScopeFrame::Active(None));
+}
+
+#[cfg(feature = "std")]
+fn pop_active_drop_scope() -> Option<PanicPayload> {
+  DROP_SCOPES
+    .try_with(|scopes| {
+      let mut s = scopes.try_borrow_mut().ok()?;
+      if matches!(s.last(), Some(DropScopeFrame::Active(_))) {
+        match s.pop() {
+          Some(DropScopeFrame::Active(payload)) => payload,
+          _ => None,
+        }
+      } else {
+        None
+      }
+    })
+    .unwrap_or(None)
+}
+
+#[cfg(feature = "std")]
+fn try_defer_to_active_drop_scope(payload: PanicPayload) -> Result<(), PanicPayload> {
+  let mut payload = Some(payload);
+  let mut dispose = None;
+  let handled = DROP_SCOPES
+    .try_with(|scopes| {
+      if let Ok(mut s) = scopes.try_borrow_mut()
+        && let Some(DropScopeFrame::Active(slot)) = s.last_mut()
+      {
+        if slot.is_none() {
+          *slot = payload.take();
+        } else {
+          dispose = payload.take();
+        }
+        true
+      } else {
+        false
+      }
+    })
+    .unwrap_or(false);
+  if let Some(extra) = dispose {
+    drop_panic_payload(extra);
+  }
+  if handled {
+    Ok(())
+  } else {
+    Err(payload.expect("unhandled panic payload"))
+  }
+}
+
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn exit_active_drop_scope() {
+  if let Some(payload) = pop_active_drop_scope()
+    && let Err(payload) = try_defer_to_active_drop_scope(payload)
+  {
+    if std::thread::panicking() {
+      drop_panic_payload(payload);
+    } else {
+      std::panic::resume_unwind(payload);
+    }
+  }
+}
+
+/// Finalizes a panic captured inside a `Drop` implementation: suppresses secondary panics during
+/// an active unwind, defers primary panics to an enclosing active drop scope so sibling fields
+/// finish dropping without aborting, and otherwise resumes unwinding immediately.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+pub(crate) fn finish_drop_panic(payload: PanicPayload) {
+  if std::thread::panicking() {
+    drop_panic_payload(payload);
+    return;
+  }
+  if let Err(payload) = try_defer_to_active_drop_scope(payload) {
+    std::panic::resume_unwind(payload);
+  }
+}
+
+/// Drops a leaf value inside an isolated, scope-paused `catch_unwind` and finalizes any captured
+/// panic via [`finish_drop_panic`].
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+pub(crate) fn drop_isolated_value<T>(val: T) {
+  let mut first_panic = None;
+  catch_first_panic(&mut first_panic, || drop(val));
+  if let Some(payload) = first_panic {
+    finish_drop_panic(payload);
+  }
+}
+
+#[cfg(feature = "std")]
+struct DropScopePauseGuard(bool);
+
+#[cfg(feature = "std")]
+impl DropScopePauseGuard {
+  #[inline]
+  fn enter() -> Self {
+    if !has_active_drop_scope() {
+      return Self(false);
+    }
+    Self(push_drop_scope(DropScopeFrame::Paused))
+  }
+}
+
+#[cfg(feature = "std")]
+impl Drop for DropScopePauseGuard {
+  #[inline]
+  fn drop(&mut self) {
+    if self.0 {
+      let _ = DROP_SCOPES.try_with(|scopes| {
+        if let Ok(mut s) = scopes.try_borrow_mut()
+          && matches!(s.last(), Some(DropScopeFrame::Paused))
+        {
+          s.pop();
+        }
+      });
+    }
+  }
+}
+
+/// Runs `f` inside `catch_unwind` with any enclosing drop scope paused so arbitrary user code
+/// (such as `Row::drop` or deferred callbacks) observes normal standalone panic behavior, storing
+/// the first captured panic payload in `first_panic` and safely disposing of any later payload.
 #[cfg(feature = "std")]
 pub(crate) fn catch_first_panic(first_panic: &mut Option<PanicPayload>, f: impl FnOnce()) {
+  let _pause = DropScopePauseGuard::enter();
   if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-    if first_panic.is_none() {
-      *first_panic = Some(payload);
-    } else {
-      drop_panic_payload(payload);
+    record_first_panic(first_panic, payload);
+  }
+}
+
+/// Runs `f` inside `catch_unwind` with a fresh active drop scope so nested built-in destructors
+/// defer their first panic until all sibling fields (including nested derived `#[radex(skip)]`
+/// fields) have finished dropping, preserving the earliest panic payload.
+#[cfg(feature = "std")]
+pub(crate) fn catch_first_panic_scoped(first_panic: &mut Option<PanicPayload>, f: impl FnOnce()) {
+  struct ScopeGuard(bool);
+
+  impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+      if self.0
+        && let Some(payload) = pop_active_drop_scope()
+      {
+        drop_panic_payload(payload);
+      }
     }
+  }
+
+  let mut guard = ScopeGuard(push_drop_scope(DropScopeFrame::Active(None)));
+  let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+  let deferred = if guard.0 {
+    guard.0 = false;
+    pop_active_drop_scope()
+  } else {
+    None
+  };
+  if let Some(payload) = deferred {
+    record_first_panic(first_panic, payload);
+  }
+  if let Err(payload) = unwind {
+    record_first_panic(first_panic, payload);
   }
 }
 
@@ -195,11 +439,7 @@ impl<F> Drop for DeferredList<F> {
     let mut first_panic = None;
     drop_deferred_lifo(callbacks, &mut first_panic);
     if let Some(payload) = first_panic {
-      if std::thread::panicking() {
-        drop_panic_payload(payload);
-      } else {
-        std::panic::resume_unwind(payload);
-      }
+      finish_drop_panic(payload);
     }
   }
 }

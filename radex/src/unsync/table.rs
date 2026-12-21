@@ -71,14 +71,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
       crate::catch_first_panic(&mut first_panic, || drop(primary));
     }
     if let Some(indexes) = self.indexes.take() {
-      crate::catch_first_panic(&mut first_panic, || drop(indexes));
+      crate::catch_first_panic_scoped(&mut first_panic, || drop(indexes));
     }
     if let Some(payload) = first_panic {
-      if std::thread::panicking() {
-        crate::drop_panic_payload(payload);
-      } else {
-        std::panic::resume_unwind(payload);
-      }
+      crate::finish_drop_panic(payload);
     }
   }
 
@@ -305,14 +301,10 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> DeferredCleanup<Row, Pk, Idx> {
       crate::catch_first_panic(&mut first_panic, || drop(root));
     }
     if let Some(base_table) = self._base_table.take() {
-      crate::catch_first_panic(&mut first_panic, || drop(base_table));
+      crate::catch_first_panic_scoped(&mut first_panic, || drop(base_table));
     }
     if let Some(payload) = first_panic {
-      if std::thread::panicking() {
-        crate::drop_panic_payload(payload);
-      } else {
-        std::panic::resume_unwind(payload);
-      }
+      crate::finish_drop_panic(payload);
     }
   }
 }
@@ -363,7 +355,7 @@ fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
   if let Some(inner) = inner {
     match inner {
       TxnInner::Clean(table) => {
-        crate::catch_first_panic(&mut first_panic, || drop(table));
+        crate::catch_first_panic_scoped(&mut first_panic, || drop(table));
       }
       TxnInner::Dirty(DirtyState {
         primary,
@@ -371,8 +363,8 @@ fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
         cleanup,
       }) => {
         crate::catch_first_panic(&mut first_panic, || drop(primary));
-        crate::catch_first_panic(&mut first_panic, || drop(indexes));
-        crate::catch_first_panic(&mut first_panic, || drop(cleanup));
+        crate::catch_first_panic_scoped(&mut first_panic, || drop(indexes));
+        crate::catch_first_panic_scoped(&mut first_panic, || drop(cleanup));
       }
       TxnInner::Committed {
         _committed_primary,
@@ -380,18 +372,14 @@ fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
         _cleanup,
       } => {
         crate::catch_first_panic(&mut first_panic, || drop(_committed_primary));
-        crate::catch_first_panic(&mut first_panic, || drop(_indexes));
-        crate::catch_first_panic(&mut first_panic, || drop(_cleanup));
+        crate::catch_first_panic_scoped(&mut first_panic, || drop(_indexes));
+        crate::catch_first_panic_scoped(&mut first_panic, || drop(_cleanup));
       }
     }
   }
   staging.drop_isolated(&mut first_panic);
   if let Some(payload) = first_panic {
-    if std::thread::panicking() {
-      crate::drop_panic_payload(payload);
-    } else {
-      std::panic::resume_unwind(payload);
-    }
+    crate::finish_drop_panic(payload);
   }
 }
 
@@ -1034,7 +1022,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
               crate::drop_panic_payload(payload);
             } else {
               let mut resume = Some(payload);
-              crate::catch_first_panic(&mut resume, || drop(table));
+              crate::catch_first_panic_scoped(&mut resume, || drop(table));
               std::panic::resume_unwind(resume.expect("first panic payload preserved"));
             }
           }
@@ -1060,8 +1048,8 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         #[cfg(feature = "std")]
         {
           let mut first_panic = None;
-          crate::catch_first_panic(&mut first_panic, || drop(indexes));
-          crate::catch_first_panic(&mut first_panic, || drop(cleanup));
+          crate::catch_first_panic_scoped(&mut first_panic, || drop(indexes));
+          crate::catch_first_panic_scoped(&mut first_panic, || drop(cleanup));
           self.staging.drop_isolated(&mut first_panic);
           self.invalidated = false;
           if let Some(payload) = first_panic {
@@ -1069,7 +1057,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
               crate::drop_panic_payload(payload);
             } else {
               let mut resume = Some(payload);
-              crate::catch_first_panic(&mut resume, || drop(committed));
+              crate::catch_first_panic_scoped(&mut resume, || drop(committed));
               std::panic::resume_unwind(resume.expect("first panic payload preserved"));
             }
           }

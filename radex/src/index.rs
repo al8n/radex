@@ -56,11 +56,7 @@ impl<Row> DeferredRows<Row> {
       crate::catch_first_panic(&mut first_panic, || drop(row));
     }
     if let Some(payload) = first_panic {
-      if std::thread::panicking() {
-        crate::drop_panic_payload(payload);
-      } else {
-        std::panic::resume_unwind(payload);
-      }
+      crate::finish_drop_panic(payload);
     }
   }
 }
@@ -99,15 +95,6 @@ pub(crate) const fn index_txn_committed() -> ! {
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
-pub(crate) fn drop_trie_while_panicking<T>(trie: Option<T>) {
-  if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(trie))) {
-    crate::drop_panic_payload(payload);
-  }
-}
-
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
 pub(crate) fn drop_index_txn_parts<T, S, Row>(
   state: Option<IndexTxnState<T, S>>,
   deferred_rows: DeferredRows<Row>,
@@ -116,11 +103,7 @@ pub(crate) fn drop_index_txn_parts<T, S, Row>(
   crate::catch_first_panic(&mut first_panic, || drop(state));
   crate::catch_first_panic(&mut first_panic, || drop(deferred_rows));
   if let Some(payload) = first_panic {
-    if std::thread::panicking() {
-      crate::drop_panic_payload(payload);
-    } else {
-      std::panic::resume_unwind(payload);
-    }
+    crate::finish_drop_panic(payload);
   }
 }
 
@@ -137,11 +120,7 @@ fn drop_bucket_index_txn_parts<T, S, Row>(
   scratch.drop_isolated(&mut first_panic);
   crate::catch_first_panic(&mut first_panic, || drop(deferred_rows));
   if let Some(payload) = first_panic {
-    if std::thread::panicking() {
-      crate::drop_panic_payload(payload);
-    } else {
-      std::panic::resume_unwind(payload);
-    }
+    crate::finish_drop_panic(payload);
   }
 }
 
@@ -713,11 +692,11 @@ impl<Row, E: KeyExtractor<Row>> Drop for UniqueIndex<Row, E> {
   #[inline]
   fn drop(&mut self) {
     if (!core::mem::needs_drop::<Row>() && !core::mem::needs_drop::<<E::Key as RadixKey>::Owned>())
-      || !std::thread::panicking()
+      || (!std::thread::panicking() && !crate::has_active_drop_scope())
     {
       return;
     }
-    drop_trie_while_panicking(self.trie.take());
+    crate::drop_isolated_value(self.trie.take());
   }
 }
 
@@ -1201,11 +1180,11 @@ impl<Row, E: KeyExtractor<Row>> Drop for SecondaryIndex<Row, E> {
   #[inline]
   fn drop(&mut self) {
     if (!core::mem::needs_drop::<Row>() && !core::mem::needs_drop::<<E::Key as RadixKey>::Owned>())
-      || !std::thread::panicking()
+      || (!std::thread::panicking() && !crate::has_active_drop_scope())
     {
       return;
     }
-    drop_trie_while_panicking(self.trie.take());
+    crate::drop_isolated_value(self.trie.take());
   }
 }
 
@@ -1662,11 +1641,11 @@ impl<Row, E: MultiKeyExtractor<Row>> Drop for MultiIndex<Row, E> {
   #[inline]
   fn drop(&mut self) {
     if (!core::mem::needs_drop::<Row>() && !core::mem::needs_drop::<<E::Key as RadixKey>::Owned>())
-      || !std::thread::panicking()
+      || (!std::thread::panicking() && !crate::has_active_drop_scope())
     {
       return;
     }
-    drop_trie_while_panicking(self.trie.take());
+    crate::drop_isolated_value(self.trie.take());
   }
 }
 

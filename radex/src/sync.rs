@@ -101,15 +101,11 @@ fn abort_state<S: Schema>(state: TxnState<'_, S>) {
   drop(guard);
   let deferred = deferred.into_vec();
   let mut first_panic = None;
-  crate::catch_first_panic(&mut first_panic, || drop(txn));
-  crate::catch_first_panic(&mut first_panic, || drop(base));
+  crate::catch_first_panic_scoped(&mut first_panic, || drop(txn));
+  crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
   crate::drop_deferred_lifo(deferred, &mut first_panic);
   if let Some(payload) = first_panic {
-    if std::thread::panicking() {
-      crate::drop_panic_payload(payload);
-    } else {
-      std::panic::resume_unwind(payload);
-    }
+    crate::finish_drop_panic(payload);
   }
 }
 
@@ -179,8 +175,8 @@ impl<'a, S: Schema> Txn<'a, S> {
         Err(payload) => {
           drop(guard);
           let mut first_panic = Some(payload);
-          crate::catch_first_panic(&mut first_panic, || drop(txn));
-          crate::catch_first_panic(&mut first_panic, || drop(base));
+          crate::catch_first_panic_scoped(&mut first_panic, || drop(txn));
+          crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
           crate::drop_deferred_lifo(deferred, &mut first_panic);
           std::panic::resume_unwind(first_panic.expect("pre-publication panic payload preserved"));
         }
@@ -192,13 +188,13 @@ impl<'a, S: Schema> Txn<'a, S> {
     #[cfg(feature = "watch")]
     crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));
     drop(guard);
-    crate::catch_first_panic(&mut first_panic, || drop(prev));
-    crate::catch_first_panic(&mut first_panic, || drop(txn));
-    crate::catch_first_panic(&mut first_panic, || drop(base));
+    crate::catch_first_panic_scoped(&mut first_panic, || drop(prev));
+    crate::catch_first_panic_scoped(&mut first_panic, || drop(txn));
+    crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
 
     if let Some(payload) = crate::run_deferred_lifo(deferred, |f| f(), first_panic) {
       let mut resume = Some(payload);
-      crate::catch_first_panic(&mut resume, || drop(next));
+      crate::catch_first_panic_scoped(&mut resume, || drop(next));
       std::panic::resume_unwind(resume.expect("first panic payload preserved"));
     }
     next
