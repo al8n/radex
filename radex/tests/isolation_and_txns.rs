@@ -1017,7 +1017,7 @@ fn uncommitted_txn_drop_and_abort_do_not_abort_on_panicking_deferred_captures() 
   struct PanicOnDrop(&'static str);
   impl Drop for PanicOnDrop {
     fn drop(&mut self) {
-      panic!("{}", self.0);
+      std::panic::panic_any(self.0);
     }
   }
 
