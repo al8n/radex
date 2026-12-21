@@ -637,7 +637,11 @@ impl<Row, IdxTxn> TxnStaging<Row, IdxTxn> {
   #[cfg(feature = "std")]
   #[cold]
   #[inline(never)]
-  pub(crate) fn drop_isolated(&mut self, first_panic: &mut Option<crate::PanicPayload>) {
+  pub(crate) fn drop_isolated(
+    &mut self,
+    first_panic: &mut Option<crate::PanicPayload>,
+    explicit: bool,
+  ) {
     if let Some(row) = self.pending_row.take() {
       crate::catch_first_panic(first_panic, || drop(row));
     }
@@ -645,10 +649,10 @@ impl<Row, IdxTxn> TxnStaging<Row, IdxTxn> {
       crate::catch_first_panic(first_panic, || drop(row));
     }
     if let Some(candidate) = self.pending_candidate.take() {
-      crate::catch_first_panic_scoped(first_panic, || drop(candidate));
+      crate::catch_first_panic_scoped_mode(first_panic, explicit, || drop(candidate));
     }
     while let Some(candidate) = self.deferred_candidates.pop() {
-      crate::catch_first_panic_scoped(first_panic, || drop(candidate));
+      crate::catch_first_panic_scoped_mode(first_panic, explicit, || drop(candidate));
     }
   }
 }
@@ -787,7 +791,7 @@ fn drop_txn_parts<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>>(
       }
     }
   }
-  staging.drop_isolated(&mut first_panic);
+  staging.drop_isolated(&mut first_panic, false);
   if let Some(payload) = first_panic {
     crate::finish_drop_panic(payload);
   }
@@ -1459,21 +1463,23 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         #[cfg(feature = "std")]
         if !self.staging.is_empty() {
           let mut first_panic = None;
-          self.staging.drop_isolated(&mut first_panic);
+          self.staging.drop_isolated(&mut first_panic, true);
           if let Some(payload) = first_panic {
-            if std::thread::panicking() {
-              crate::drop_panic_payload(payload);
-            } else {
-              let mut resume = Some(payload);
-              crate::catch_first_panic_scoped(&mut resume, || drop(table));
-              std::panic::resume_unwind(resume.expect("first panic payload preserved"));
-            }
+            let mut resume = Some(payload);
+            crate::catch_first_panic_scoped(&mut resume, || drop(table));
+            std::panic::resume_unwind(resume.expect("first panic payload preserved"));
           }
         }
         table
       }
       Some(TxnInner::Dirty(dirty)) => {
         self.invalidated = true;
+        #[cfg(feature = "std")]
+        let committed_indexes = {
+          let _pause = crate::DropScopePauseGuard::enter();
+          Idx::commit(&mut dirty.indexes)
+        };
+        #[cfg(not(feature = "std"))]
         let committed_indexes = Idx::commit(&mut dirty.indexes);
         let Some(TxnInner::Dirty(DirtyState {
           primary,
@@ -1502,18 +1508,14 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           let mut first_panic = None;
           #[cfg(feature = "watch")]
           crate::catch_first_panic(&mut first_panic, || drop(dropped_primary));
-          crate::catch_first_panic_scoped(&mut first_panic, || drop(indexes));
-          crate::catch_first_panic_scoped(&mut first_panic, || drop(cleanup));
-          self.staging.drop_isolated(&mut first_panic);
+          crate::catch_first_panic_scoped_explicit(&mut first_panic, || drop(indexes));
+          crate::catch_first_panic_scoped_explicit(&mut first_panic, || drop(cleanup));
+          self.staging.drop_isolated(&mut first_panic, true);
           self.invalidated = false;
           if let Some(payload) = first_panic {
-            if std::thread::panicking() {
-              crate::drop_panic_payload(payload);
-            } else {
-              let mut resume = Some(payload);
-              crate::catch_first_panic_scoped(&mut resume, || drop(committed));
-              std::panic::resume_unwind(resume.expect("first panic payload preserved"));
-            }
+            let mut resume = Some(payload);
+            crate::catch_first_panic_scoped(&mut resume, || drop(committed));
+            std::panic::resume_unwind(resume.expect("first panic payload preserved"));
           }
         }
         #[cfg(not(feature = "std"))]

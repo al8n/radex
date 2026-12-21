@@ -88,7 +88,7 @@ struct TxnState<'a, S: Schema> {
   deferred: crate::DeferredList<DeferredCallback<'a>>,
 }
 
-fn abort_state<S: Schema>(state: TxnState<'_, S>) -> Option<crate::PanicPayload> {
+fn abort_state<S: Schema>(state: TxnState<'_, S>, explicit: bool) -> Option<crate::PanicPayload> {
   let TxnState {
     db: _,
     guard,
@@ -101,9 +101,9 @@ fn abort_state<S: Schema>(state: TxnState<'_, S>) -> Option<crate::PanicPayload>
   drop(guard);
   let deferred = deferred.into_vec();
   let mut first_panic = None;
-  crate::catch_first_panic_scoped(&mut first_panic, || drop(txn));
-  crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
-  crate::drop_deferred_lifo(deferred, &mut first_panic);
+  crate::catch_first_panic_scoped_mode(&mut first_panic, explicit, || drop(txn));
+  crate::catch_first_panic_scoped_mode(&mut first_panic, explicit, || drop(base));
+  crate::drop_deferred_lifo(deferred, &mut first_panic, explicit);
   first_panic
 }
 
@@ -167,18 +167,20 @@ impl<'a, S: Schema> Txn<'a, S> {
 
     // Commit by mutable reference so `txn` stays owned here across both normal commits and panics;
     // the writer mutex is always released before `txn`, `prev`, `base`, or deferred captures drop.
-    let committed =
-      match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn))) {
-        Ok(committed) => committed,
-        Err(payload) => {
-          drop(guard);
-          let mut first_panic = Some(payload);
-          crate::catch_first_panic_scoped(&mut first_panic, || drop(txn));
-          crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
-          crate::drop_deferred_lifo(deferred, &mut first_panic);
-          std::panic::resume_unwind(first_panic.expect("pre-publication panic payload preserved"));
-        }
-      };
+    let committed = match {
+      let _pause = crate::DropScopePauseGuard::enter();
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn)))
+    } {
+      Ok(committed) => committed,
+      Err(payload) => {
+        drop(guard);
+        let mut first_panic = Some(payload);
+        crate::catch_first_panic_scoped(&mut first_panic, || drop(txn));
+        crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
+        crate::drop_deferred_lifo(deferred, &mut first_panic, false);
+        std::panic::resume_unwind(first_panic.expect("pre-publication panic payload preserved"));
+      }
+    };
 
     let next = Arc::new(committed);
     let prev = db.state.swap(Arc::clone(&next));
@@ -186,9 +188,9 @@ impl<'a, S: Schema> Txn<'a, S> {
     #[cfg(feature = "watch")]
     crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));
     drop(guard);
-    crate::catch_first_panic_scoped(&mut first_panic, || drop(prev));
-    crate::catch_first_panic_scoped(&mut first_panic, || drop(txn));
-    crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
+    crate::catch_first_panic_scoped_explicit(&mut first_panic, || drop(prev));
+    crate::catch_first_panic_scoped_explicit(&mut first_panic, || drop(txn));
+    crate::catch_first_panic_scoped_explicit(&mut first_panic, || drop(base));
 
     if let Some(payload) = crate::run_deferred_lifo(deferred, |f| f(), first_panic) {
       let mut resume = Some(payload);
@@ -202,7 +204,7 @@ impl<'a, S: Schema> Txn<'a, S> {
   #[inline]
   pub fn abort(mut self) {
     if let Some(state) = self.state.take()
-      && let Some(payload) = abort_state(state)
+      && let Some(payload) = abort_state(state, true)
     {
       std::panic::resume_unwind(payload);
     }
@@ -213,7 +215,7 @@ impl<S: Schema> Drop for Txn<'_, S> {
   #[inline]
   fn drop(&mut self) {
     if let Some(state) = self.state.take()
-      && let Some(payload) = abort_state(state)
+      && let Some(payload) = abort_state(state, false)
     {
       crate::finish_drop_panic(payload);
     }
