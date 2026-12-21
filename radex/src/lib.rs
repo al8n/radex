@@ -78,51 +78,7 @@ pub mod __private {
     panic!("derived transaction commit cannot be called more than once")
   }
 
-  /// Zero-sized guard placed before `#[radex(skip)]` fields on derived transaction structs to
-  /// pause outer drop-scope collection while user skipped-field destructors execute.
-  #[derive(Default)]
-  pub struct DropScopePauseEnter {
-    _private: (),
-  }
-
-  impl DropScopePauseEnter {
-    #[inline]
-    pub const fn new() -> Self {
-      Self { _private: () }
-    }
-  }
-
-  #[cfg(feature = "std")]
-  impl core::ops::Drop for DropScopePauseEnter {
-    #[inline]
-    fn drop(&mut self) {
-      crate::push_paused_drop_scope();
-    }
-  }
-
-  /// Zero-sized guard placed after `#[radex(skip)]` fields on derived transaction structs to
-  /// restore outer drop-scope collection once user skipped-field destructors finish.
-  #[derive(Default)]
-  pub struct DropScopePauseExit {
-    _private: (),
-  }
-
-  impl DropScopePauseExit {
-    #[inline]
-    pub const fn new() -> Self {
-      Self { _private: () }
-    }
-  }
-
-  #[cfg(feature = "std")]
-  impl core::ops::Drop for DropScopePauseExit {
-    #[inline]
-    fn drop(&mut self) {
-      crate::pop_paused_drop_scope();
-    }
-  }
-
-  /// Zero-sized guard placed before non-skip fields of derived transaction structs to open a `std`
+  /// Zero-sized guard placed as the first field of derived transaction structs to open a `std`
   /// panic-collecting drop scope before sibling fields begin dropping.
   #[derive(Default)]
   pub struct DropScopeEnter {
@@ -223,9 +179,10 @@ enum DropScopeFrame {
 std::thread_local! {
   static DROP_SCOPES: core::cell::RefCell<std::vec::Vec<DropScopeFrame>> =
     const { core::cell::RefCell::new(std::vec::Vec::new()) };
-  // Destructor-free (`!needs_drop`) per-thread identifier used only if `DROP_SCOPES` has already
-  // been destroyed during thread exit.
+  // Destructor-free (`!needs_drop`) per-thread identifier and active flag used only if
+  // `DROP_SCOPES` has already been destroyed during thread exit.
   static THREAD_SCOPE_ID: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+  static THREAD_FALLBACK_ACTIVE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 #[cfg(feature = "std")]
@@ -256,10 +213,10 @@ fn with_drop_scopes<R>(
   // `DROP_SCOPES` was already destroyed during thread exit; fall back to a destructor-free
   // per-thread slot in `FALLBACK_DROP_SCOPES` and drop the backing `Vec` outside the lock once
   // the final frame is popped.
-  let mut tid = THREAD_SCOPE_ID.with(core::cell::Cell::get);
-  if tid == 0 && !create_if_missing {
+  if !create_if_missing && !THREAD_FALLBACK_ACTIVE.with(core::cell::Cell::get) {
     return None;
   }
+  let mut tid = THREAD_SCOPE_ID.with(core::cell::Cell::get);
   let mut released = None;
   let out = {
     let mut guard = FALLBACK_DROP_SCOPES
@@ -277,6 +234,7 @@ fn with_drop_scopes<R>(
       let res = f.take().expect("drop scope callback")(&mut guard.entries[pos].1);
       if guard.entries[pos].1.is_empty() {
         released = Some(guard.entries.swap_remove(pos).1);
+        THREAD_FALLBACK_ACTIVE.with(|active| active.set(false));
       }
       Some(res)
     } else if create_if_missing {
@@ -284,6 +242,7 @@ fn with_drop_scopes<R>(
       let res = f.take().expect("drop scope callback")(&mut vec);
       if !vec.is_empty() {
         guard.entries.push((tid, vec));
+        THREAD_FALLBACK_ACTIVE.with(|active| active.set(true));
       } else {
         released = Some(vec);
       }
@@ -349,12 +308,6 @@ fn push_drop_scope(frame: DropScopeFrame) -> bool {
 #[inline]
 pub(crate) fn push_active_drop_scope() {
   let _ = push_drop_scope(DropScopeFrame::Active(None));
-}
-
-#[cfg(feature = "std")]
-#[inline]
-pub(crate) fn push_paused_drop_scope() {
-  let _ = push_drop_scope(DropScopeFrame::Paused);
 }
 
 #[cfg(feature = "std")]

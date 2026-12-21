@@ -230,8 +230,11 @@ fn allow_deprecated_attr<'a>(
 ///
 /// Supported field attributes under `#[radex(...)]`:
 /// - `skip`: carries a non-table field (such as a revision counter or `PhantomData`) into the
-///   transaction by `Clone` on `begin` and moves it back on `commit`, skipping `SchemaTable` and
-///   watch notifications.
+///   transaction by `Clone` on `begin` and clones it back on `commit`, skipping `SchemaTable` and
+///   watch notifications. Under `std`, skipped fields drop within the enclosing transaction's
+///   panic-collecting drop scope so nested tables or indexes cannot trigger a double-panic abort;
+///   destructors that catch panics from another `radex` transaction locally should call explicit
+///   `abort()` rather than relying on implicit `Drop`.
 /// - `vis = ...`: overrides the visibility of this specific field on the generated transaction
 ///   struct (takes precedence over `txn(fields = ...)` and the schema field's visibility).
 #[proc_macro_derive(Schema, attributes(radex))]
@@ -424,22 +427,6 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
   };
 
-  let (
-    drop_scope_pause_enter_field,
-    drop_scope_pause_exit_field,
-    drop_scope_pause_enter_init,
-    drop_scope_pause_exit_init,
-  ) = if skip_txn_fields.is_empty() {
-    (quote! {}, quote! {}, quote! {}, quote! {})
-  } else {
-    (
-      quote! { __radex_drop_scope_pause_enter: #priv_mod::DropScopePauseEnter, },
-      quote! { __radex_drop_scope_pause_exit: #priv_mod::DropScopePauseExit, },
-      quote! { __radex_drop_scope_pause_enter: #priv_mod::DropScopePauseEnter::new(), },
-      quote! { __radex_drop_scope_pause_exit: #priv_mod::DropScopePauseExit::new(), },
-    )
-  };
-
   let (drop_scope_enter_field, drop_scope_exit_field, drop_scope_enter_init, drop_scope_exit_init) =
     if fields.is_empty() {
       (quote! {}, quote! {}, quote! {}, quote! {})
@@ -466,10 +453,8 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
-      #drop_scope_pause_enter_field
-      #(#skip_txn_fields,)*
-      #drop_scope_pause_exit_field
       #drop_scope_enter_field
+      #(#skip_txn_fields,)*
       #(#non_skip_txn_fields,)*
       __radex_commit_staging: #staging_ident #ty_generics,
       #drop_scope_exit_field
@@ -489,8 +474,6 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             __radex_commit_attempted: false,
             #(#staging_init_fields,)*
           },
-          #drop_scope_pause_enter_init
-          #drop_scope_pause_exit_init
           #drop_scope_enter_init
           #drop_scope_exit_init
         }
@@ -546,8 +529,12 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 /// - `crate = "path::to::radex"`: overrides the `radex` crate path when re-exported or renamed.
 ///
 /// Supported field attributes under `#[radex(...)]`:
-/// - `skip`: carries a non-index field (such as `PhantomData`) by `Clone` on `begin` and moves it
-///   back on `commit`, skipping index validation, mutation, and watch notifications.
+/// - `skip`: carries a non-index field (such as `PhantomData`) by `Clone` on `begin` and clones it
+///   back on `commit`, skipping index validation, mutation, and watch notifications. Under `std`,
+///   skipped fields drop within the enclosing transaction's panic-collecting drop scope so nested
+///   tables or indexes cannot trigger a double-panic abort; destructors that catch panics from
+///   another `radex` transaction locally should call explicit `abort()` rather than relying on
+///   implicit `Drop`.
 /// - `vis = ...`: overrides the visibility of this specific field on the generated transaction
 ///   struct.
 #[proc_macro_derive(TableIndex, attributes(radex))]
@@ -843,22 +830,6 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
-  let (
-    drop_scope_pause_enter_field,
-    drop_scope_pause_exit_field,
-    drop_scope_pause_enter_init,
-    drop_scope_pause_exit_init,
-  ) = if skip_txn_fields.is_empty() {
-    (quote! {}, quote! {}, quote! {}, quote! {})
-  } else {
-    (
-      quote! { __radex_drop_scope_pause_enter: #priv_mod::DropScopePauseEnter, },
-      quote! { __radex_drop_scope_pause_exit: #priv_mod::DropScopePauseExit, },
-      quote! { __radex_drop_scope_pause_enter: #priv_mod::DropScopePauseEnter::new(), },
-      quote! { __radex_drop_scope_pause_exit: #priv_mod::DropScopePauseExit::new(), },
-    )
-  };
-
   let (drop_scope_enter_field, drop_scope_exit_field, drop_scope_enter_init, drop_scope_exit_init) =
     if fields.is_empty() {
       (quote! {}, quote! {}, quote! {}, quote! {})
@@ -885,10 +856,8 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
-      #drop_scope_pause_enter_field
-      #(#skip_txn_fields,)*
-      #drop_scope_pause_exit_field
       #drop_scope_enter_field
+      #(#skip_txn_fields,)*
       #(#non_skip_txn_fields,)*
       __radex_commit_staging: #staging_ident #ty_generics,
       #drop_scope_exit_field
@@ -911,8 +880,6 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
             __radex_commit_attempted: false,
             #(#staging_init_fields,)*
           },
-          #drop_scope_pause_enter_init
-          #drop_scope_pause_exit_init
           #drop_scope_enter_init
           #drop_scope_exit_init
         }

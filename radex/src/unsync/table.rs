@@ -28,10 +28,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Drop for Table<Row, Pk, Idx> {
     if !primary_may_panic && !indexes_may_panic {
       return;
     }
-    if !(primary_may_panic && indexes_may_panic)
-      && !std::thread::panicking()
-      && !crate::has_active_drop_scope()
-    {
+    if !indexes_may_panic && !std::thread::panicking() && !crate::has_active_drop_scope() {
       return;
     }
     self.drop_isolated();
