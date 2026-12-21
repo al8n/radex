@@ -9,8 +9,8 @@ mod icount_impl {
   use std::{hint::black_box, process, sync::Arc};
 
   use radex::{
-    CheapClone, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema, SchemaTable,
-    SecondaryIndex, Table, TableTxn, UniqueIndex, sync::Radex, unsync,
+    CheapClone, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema, SecondaryIndex,
+    Table, TableTxn, UniqueIndex, sync::Radex, unsync,
   };
 
   const WARMUP_ITERS: u64 = 8;
@@ -90,9 +90,9 @@ mod icount_impl {
       }
     }
 
-    fn commit(txn: &mut Self::Txn) -> Self {
+    fn commit(txn: Self::Txn) -> Self {
       Self {
-        orders: Table::commit_table(&mut txn.orders),
+        orders: txn.orders.commit(),
       }
     }
 
@@ -122,9 +122,9 @@ mod icount_impl {
       }
     }
 
-    fn commit(txn: &mut Self::Txn) -> Self {
+    fn commit(txn: Self::Txn) -> Self {
       Self {
-        orders: Table::commit_table(&mut txn.orders),
+        orders: txn.orders.commit(),
       }
     }
 
@@ -221,9 +221,9 @@ mod icount_impl {
       }
     }
 
-    fn commit(txn: &mut Self::Txn) -> Self {
+    fn commit(txn: Self::Txn) -> Self {
       Self {
-        services: Table::commit_table(&mut txn.services),
+        services: txn.services.commit(),
       }
     }
 
@@ -282,7 +282,7 @@ mod icount_impl {
         })
         .expect("primary insert succeeds");
     }
-    PrimaryOnlySchema::commit(&mut tx)
+    PrimaryOnlySchema::commit(tx)
   }
 
   fn build_churn_schema(count: usize) -> ChurnSchema {
@@ -298,7 +298,7 @@ mod icount_impl {
         })
         .expect("churn insert succeeds");
     }
-    ChurnSchema::commit(&mut tx)
+    ChurnSchema::commit(tx)
   }
 
   fn build_service_schema(count: usize) -> ServiceSchema {
@@ -309,7 +309,7 @@ mod icount_impl {
         .insert(make_service_row(i, 1))
         .expect("service insert succeeds");
     }
-    ServiceSchema::commit(&mut tx)
+    ServiceSchema::commit(tx)
   }
 
   #[inline(never)]
@@ -373,7 +373,7 @@ mod icount_impl {
     for &row in batch {
       tx.orders.insert(row).expect("primary insert succeeds");
     }
-    let committed = PrimaryOnlySchema::commit(&mut tx);
+    let committed = PrimaryOnlySchema::commit(tx);
     let len = committed.orders.len() as u64;
     drop(committed);
     black_box(len)
@@ -396,7 +396,7 @@ mod icount_impl {
         .insert(Arc::clone(row))
         .expect("multi-index update succeeds");
     }
-    let committed = ServiceSchema::commit(&mut tx);
+    let committed = ServiceSchema::commit(tx);
     let len = committed.services.len() as u64;
     drop(committed);
     black_box(len)
@@ -410,7 +410,7 @@ mod icount_impl {
       .insert(Arc::clone(dup))
       .expect_err("duplicate email must be rejected");
     let rejected = u64::from(err.kind().is_unique_violation());
-    let committed = ServiceSchema::commit(&mut tx);
+    let committed = ServiceSchema::commit(tx);
     let len = committed.services.len() as u64;
     drop(committed);
     black_box(rejected + len)
@@ -428,13 +428,13 @@ mod icount_impl {
           price: probe_id,
         })
         .expect("churn insert succeeds");
-      ChurnSchema::commit(&mut tx)
+      ChurnSchema::commit(tx)
     };
     let after = {
       let mut tx = mid.begin();
       let removed = tx.orders.remove(&probe_id);
       black_box(removed);
-      ChurnSchema::commit(&mut tx)
+      ChurnSchema::commit(tx)
     };
     let len = after.orders.len() as u64 + mid.orders.len() as u64;
     drop(after);

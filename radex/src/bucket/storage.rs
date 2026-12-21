@@ -6,13 +6,13 @@ macro_rules! define_bucket_core {
     use cheap_clone::CheapClone;
     use iradix::RadixKey;
 
-    use self::btree::{BTree, BTreeScratch, TreeIter};
+    use self::btree::{BTree, TreeIter};
     #[cfg(test)]
     use crate::bucket::BucketTier;
     use crate::{
       PrimaryKey,
       bucket::{SMALL_PROMOTE_THRESHOLD, TREE_DEMOTE_THRESHOLD},
-      key::{cmp_owned_to_key, cmp_radix_pair},
+      key::{cmp_radix_pair, eq_radix_pair},
     };
 
     enum BucketInner<Row> {
@@ -86,388 +86,148 @@ macro_rules! define_bucket_core {
         }
       }
 
-      fn get_by<F>(&self, mut cmp_row: F) -> Option<&Row>
-      where
-        F: FnMut(&Row) -> Ordering,
-      {
-        match &self.inner {
-          BucketInner::Single(existing) => {
-            (cmp_row(existing) == Ordering::Equal).then_some(existing)
-          }
-          BucketInner::Small(rows) => rows
-            .binary_search_by(&mut cmp_row)
-            .ok()
-            .map(|idx| &rows[idx]),
-          BucketInner::Tree(tree) => tree.get_by(&mut cmp_row),
-        }
-      }
-
       pub(crate) fn get<Pk, K>(&self, pk: &K) -> Option<&Row>
       where
         Pk: PrimaryKey<Row>,
         K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
       {
-        self.get_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_radix_pair(&*r_pk, pk)
-        })
-      }
-
-      #[inline]
-      pub(crate) fn contains_pk<Pk>(&self, pk: &[<Pk::Key as RadixKey>::Owned]) -> bool
-      where
-        Pk: PrimaryKey<Row>,
-      {
-        self
-          .get_by(|r| {
-            let r_pk = Pk::extract(r);
-            cmp_owned_to_key(pk, &*r_pk).reverse()
-          })
-          .is_some()
-      }
-
-      pub(crate) fn insert<Pk, Q>(self, pk: &Q, row: Row) -> Self
-      where
-        Pk: PrimaryKey<Row>,
-        Q: crate::QueryKey<Pk::Key> + ?Sized,
-        Row: CheapClone,
-      {
-        let mut scratch = BucketScratchCore::new();
-        scratch.set_bucket(self);
-        scratch.btree.pending_row = Some(row);
-        let pk = pk.as_query_key();
-        let displaced = scratch.insert_pending_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_radix_pair(&*r_pk, pk)
-        });
-        drop(displaced);
-        scratch
-          .take_bucket()
-          .expect("insert always leaves a bucket")
-      }
-
-      pub(crate) fn remove<Pk, Q>(self, pk: &Q) -> Option<Self>
-      where
-        Pk: PrimaryKey<Row>,
-        Q: crate::QueryKey<Pk::Key> + ?Sized,
-        Row: CheapClone,
-      {
-        let mut scratch = BucketScratchCore::new();
-        scratch.set_bucket(self);
-        let pk = pk.as_query_key();
-        let removed = scratch.remove_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_radix_pair(&*r_pk, pk)
-        });
-        drop(removed);
-        scratch.take_bucket()
-      }
-    }
-
-    /// Transaction-owned staging storage for in-place bucket mutations so detached buckets,
-    /// incoming/displaced rows, and partial COW clones stay owned by the transaction on unwind.
-    pub(crate) struct BucketScratchCore<Row> {
-      bucket: Option<BucketCore<Row>>,
-      _deferred_buckets: Vec<BucketCore<Row>>,
-      btree: BTreeScratch<Row>,
-    }
-
-    #[cfg(feature = "std")]
-    impl<Row> Drop for BucketScratchCore<Row> {
-      #[inline]
-      fn drop(&mut self) {
-        if self.is_empty() || !core::mem::needs_drop::<Row>() {
-          return;
-        }
-        let mut first_panic = None;
-        self.drop_isolated(&mut first_panic);
-        if let Some(payload) = first_panic {
-          crate::finish_drop_panic(payload);
-        }
-      }
-    }
-
-    impl<Row> BucketScratchCore<Row> {
-      #[inline]
-      pub(crate) const fn new() -> Self {
-        Self {
-          bucket: None,
-          _deferred_buckets: Vec::new(),
-          btree: BTreeScratch::new(),
-        }
-      }
-
-      #[inline]
-      pub(crate) fn set_bucket(&mut self, bucket: BucketCore<Row>) {
-        self.bucket = Some(bucket);
-      }
-
-      #[inline]
-      pub(crate) fn take_bucket(&mut self) -> Option<BucketCore<Row>> {
-        self.bucket.take()
-      }
-
-      #[inline]
-      pub(crate) fn push_deferred_bucket(&mut self, bucket: BucketCore<Row>) {
-        if core::mem::needs_drop::<Row>() {
-          self._deferred_buckets.push(bucket);
-        }
-      }
-
-      #[cfg(feature = "std")]
-      #[inline]
-      pub(crate) fn is_empty(&self) -> bool {
-        self.bucket.is_none() && self._deferred_buckets.is_empty() && self.btree.is_empty()
-      }
-
-      #[cfg(feature = "std")]
-      #[cold]
-      #[inline(never)]
-      pub(crate) fn drop_isolated(&mut self, first_panic: &mut Option<crate::PanicPayload>) {
-        self.btree.drop_isolated(first_panic);
-        if let Some(bucket) = self.bucket.take() {
-          crate::catch_first_panic_leaf(first_panic, || drop(bucket));
-        }
-        while let Some(bucket) = self._deferred_buckets.pop() {
-          crate::catch_first_panic_leaf(first_panic, || drop(bucket));
-        }
-      }
-
-      pub(crate) fn insert_in_place<Pk>(
-        &mut self,
-        pk: &[<Pk::Key as RadixKey>::Owned],
-        row: &Row,
-      ) -> Option<Row>
-      where
-        Pk: PrimaryKey<Row>,
-        Row: CheapClone,
-      {
-        self.btree.pending_row = Some(row.cheap_clone());
-        self.insert_pending_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_owned_to_key(pk, &*r_pk).reverse()
-        })
-      }
-
-      fn insert_pending_by<F>(&mut self, mut cmp_row: F) -> Option<Row>
-      where
-        F: FnMut(&Row) -> Ordering,
-        Row: CheapClone,
-      {
-        let bucket = self.bucket.as_mut().expect("staged bucket present");
-        match &mut bucket.inner {
+        match &self.inner {
           BucketInner::Single(existing) => {
-            let ord = cmp_row(existing);
-            let new_row = self.btree.pending_row.take().expect("staged incoming row");
-            let Some(BucketCore {
-              inner: BucketInner::Single(existing),
-            }) = self.bucket.take()
-            else {
-              unreachable!()
+            let existing_pk = Pk::extract(existing);
+            eq_radix_pair(&*existing_pk, pk).then_some(existing)
+          }
+          BucketInner::Small(rows) => rows
+            .binary_search_by(|r| {
+              let r_pk = Pk::extract(r);
+              cmp_radix_pair(&*r_pk, pk)
+            })
+            .ok()
+            .map(|idx| &rows[idx]),
+          BucketInner::Tree(tree) => tree.get::<Pk, K>(pk),
+        }
+      }
+
+      pub(crate) fn insert<Pk, K>(self, pk: &K, row: Row) -> Self
+      where
+        Pk: PrimaryKey<Row>,
+        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+        Row: CheapClone,
+      {
+        match self.inner {
+          BucketInner::Single(existing) => {
+            let ord = {
+              let existing_pk = Pk::extract(&existing);
+              cmp_radix_pair(&*existing_pk, pk)
             };
             match ord {
-              Ordering::Equal => {
-                self.bucket = Some(BucketCore::single(new_row));
-                Some(existing)
-              }
-              Ordering::Less => {
-                self.bucket = Some(BucketCore {
-                  inner: BucketInner::Small($ptr::new(vec![existing, new_row])),
-                });
-                None
-              }
-              Ordering::Greater => {
-                self.bucket = Some(BucketCore {
-                  inner: BucketInner::Small($ptr::new(vec![new_row, existing])),
-                });
-                None
-              }
+              Ordering::Equal => Self::single(row),
+              Ordering::Less => Self {
+                inner: BucketInner::Small($ptr::new(vec![existing, row])),
+              },
+              Ordering::Greater => Self {
+                inner: BucketInner::Small($ptr::new(vec![row, existing])),
+              },
             }
           }
-          BucketInner::Small(rows) => {
-            let search = rows.binary_search_by(&mut cmp_row);
-            match search {
+          BucketInner::Small(mut rows) => {
+            match rows.binary_search_by(|r| {
+              let r_pk = Pk::extract(r);
+              cmp_radix_pair(&*r_pk, pk)
+            }) {
               Ok(idx) => {
-                if let Some(vec) = $ptr::get_mut(rows) {
-                  let new_row = self.btree.pending_row.take().expect("staged incoming row");
-                  let displaced = core::mem::replace(&mut vec[idx], new_row);
-                  return Some(displaced);
+                $ptr::make_mut(&mut rows)[idx] = row;
+                Self {
+                  inner: BucketInner::Small(rows),
                 }
-                self.btree.scratch_rows.clear();
-                self.btree.scratch_rows.reserve(rows.len());
-                for r in &rows[..idx] {
-                  self.btree.scratch_rows.push(r.cheap_clone());
-                }
-                self
-                  .btree
-                  .scratch_rows
-                  .push(self.btree.pending_row.take().expect("staged incoming row"));
-                for r in &rows[idx + 1..] {
-                  self.btree.scratch_rows.push(r.cheap_clone());
-                }
-                let cloned = core::mem::take(&mut self.btree.scratch_rows);
-                *rows = $ptr::new(cloned);
-                None
               }
               Err(idx) => {
                 if rows.len() < SMALL_PROMOTE_THRESHOLD {
-                  if let Some(vec) = $ptr::get_mut(rows) {
-                    let new_row = self.btree.pending_row.take().expect("staged incoming row");
-                    vec.insert(idx, new_row);
-                    return None;
+                  $ptr::make_mut(&mut rows).insert(idx, row);
+                  Self {
+                    inner: BucketInner::Small(rows),
                   }
-                  self.btree.scratch_rows.clear();
-                  self.btree.scratch_rows.reserve(rows.len() + 1);
-                  for r in &rows[..idx] {
-                    self.btree.scratch_rows.push(r.cheap_clone());
-                  }
-                  self
-                    .btree
-                    .scratch_rows
-                    .push(self.btree.pending_row.take().expect("staged incoming row"));
-                  for r in &rows[idx..] {
-                    self.btree.scratch_rows.push(r.cheap_clone());
-                  }
-                  let cloned = core::mem::take(&mut self.btree.scratch_rows);
-                  *rows = $ptr::new(cloned);
-                  None
                 } else {
-                  let vec = if let Some(existing_vec) = $ptr::get_mut(rows) {
-                    let new_row = self.btree.pending_row.take().expect("staged incoming row");
-                    let mut vec = core::mem::take(existing_vec);
-                    vec.insert(idx, new_row);
-                    vec
-                  } else {
-                    self.btree.scratch_rows.clear();
-                    self.btree.scratch_rows.reserve(rows.len() + 1);
-                    for r in &rows[..idx] {
-                      self.btree.scratch_rows.push(r.cheap_clone());
-                    }
-                    self
-                      .btree
-                      .scratch_rows
-                      .push(self.btree.pending_row.take().expect("staged incoming row"));
-                    for r in &rows[idx..] {
-                      self.btree.scratch_rows.push(r.cheap_clone());
-                    }
-                    core::mem::take(&mut self.btree.scratch_rows)
-                  };
-                  self.bucket = Some(BucketCore {
-                    inner: BucketInner::Tree(BTree::from_sorted_vec(vec)),
+                  let mut vec = $ptr::try_unwrap(rows).unwrap_or_else(|shared| {
+                    let mut cloned = Vec::with_capacity(shared.len() + 1);
+                    cloned.extend(shared.iter().map(CheapClone::cheap_clone));
+                    cloned
                   });
-                  None
+                  vec.insert(idx, row);
+                  Self {
+                    inner: BucketInner::Tree(BTree::from_sorted_vec(vec)),
+                  }
                 }
               }
             }
           }
-          BucketInner::Tree(tree) => {
-            if let Some((median, right)) = tree.insert_in_place_by(&mut cmp_row, &mut self.btree) {
-              let Some(BucketCore {
-                inner: BucketInner::Tree(tree),
-              }) = self.bucket.take()
-              else {
-                unreachable!()
-              };
-              self.bucket = Some(BucketCore {
-                inner: BucketInner::Tree(tree.apply_root_split(median, right)),
-              });
-              None
-            } else {
-              self.btree.pending_row.take()
-            }
-          }
+          BucketInner::Tree(tree) => Self {
+            inner: BucketInner::Tree(tree.insert::<Pk, K>(pk, row)),
+          },
         }
       }
 
-      pub(crate) fn remove_in_place<Pk>(
-        &mut self,
-        pk: &[<Pk::Key as RadixKey>::Owned],
-      ) -> Option<Row>
+      pub(crate) fn remove<Pk, K>(self, pk: &K) -> Option<Self>
       where
         Pk: PrimaryKey<Row>,
+        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
-        self.remove_by(|r| {
-          let r_pk = Pk::extract(r);
-          cmp_owned_to_key(pk, &*r_pk).reverse()
-        })
-      }
-
-      fn remove_by<F>(&mut self, mut cmp_row: F) -> Option<Row>
-      where
-        F: FnMut(&Row) -> Ordering,
-        Row: CheapClone,
-      {
-        let bucket = self.bucket.as_mut().expect("staged bucket present");
-        match &mut bucket.inner {
+        match self.inner {
           BucketInner::Single(existing) => {
-            if cmp_row(existing) == Ordering::Equal {
-              let Some(BucketCore {
-                inner: BucketInner::Single(existing),
-              }) = self.bucket.take()
-              else {
-                unreachable!()
-              };
-              Some(existing)
-            } else {
+            let matches = {
+              let existing_pk = Pk::extract(&existing);
+              eq_radix_pair(&*existing_pk, pk)
+            };
+            if matches {
               None
+            } else {
+              Some(Self::single(existing))
             }
           }
-          BucketInner::Small(rows) => {
-            let Ok(idx) = rows.binary_search_by(&mut cmp_row) else {
-              return None;
+          BucketInner::Small(mut rows) => {
+            let Ok(idx) = rows.binary_search_by(|r| {
+              let r_pk = Pk::extract(r);
+              cmp_radix_pair(&*r_pk, pk)
+            }) else {
+              return Some(Self {
+                inner: BucketInner::Small(rows),
+              });
             };
             if rows.len() <= 2 {
-              if let Some(vec) = $ptr::get_mut(rows) {
-                let removed = vec.remove(idx);
-                let remaining = vec.pop();
-                self.bucket = remaining.map(BucketCore::single);
-                return Some(removed);
-              }
-              if let Some(other) = 1usize.checked_sub(idx).and_then(|i| rows.get(i)) {
-                self.btree.pending_row = Some(other.cheap_clone());
-                let remaining = self.btree.pending_row.take().expect("staged remaining row");
-                self.bucket = Some(BucketCore::single(remaining));
-              } else {
-                self.bucket = None;
-              }
-              return None;
+              let remaining = match $ptr::try_unwrap(rows) {
+                Ok(mut vec) => {
+                  vec.remove(idx);
+                  vec.pop()
+                }
+                Err(shared) => 1usize
+                  .checked_sub(idx)
+                  .and_then(|i| shared.get(i))
+                  .map(CheapClone::cheap_clone),
+              };
+              return remaining.map(Self::single);
             }
-            if let Some(vec) = $ptr::get_mut(rows) {
-              return Some(vec.remove(idx));
-            }
-            self.btree.scratch_rows.clear();
-            self.btree.scratch_rows.reserve(rows.len() - 1);
-            for r in &rows[..idx] {
-              self.btree.scratch_rows.push(r.cheap_clone());
-            }
-            for r in &rows[idx + 1..] {
-              self.btree.scratch_rows.push(r.cheap_clone());
-            }
-            let cloned = core::mem::take(&mut self.btree.scratch_rows);
-            *rows = $ptr::new(cloned);
-            None
+            let vec = $ptr::make_mut(&mut rows);
+            vec.remove(idx);
+            Some(Self {
+              inner: BucketInner::Small(rows),
+            })
           }
           BucketInner::Tree(tree) => {
-            if !tree.remove_in_place_by(&mut cmp_row, &mut self.btree) {
-              return None;
-            }
-            if tree.len() == 0 {
-              self.bucket = None;
-              return self.btree.pending_row.take();
-            }
+            let tree = tree.remove::<Pk, K>(pk)?;
             if tree.len() <= TREE_DEMOTE_THRESHOLD {
-              tree.drain_into_scratch(&mut self.btree.scratch_rows);
-              let mut vec = core::mem::take(&mut self.btree.scratch_rows);
-              self.bucket = match vec.len() {
+              let mut vec = tree.into_sorted_vec();
+              match vec.len() {
                 0 => None,
-                1 => vec.pop().map(BucketCore::single),
-                _ => Some(BucketCore {
+                1 => vec.pop().map(Self::single),
+                _ => Some(Self {
                   inner: BucketInner::Small($ptr::new(vec)),
                 }),
-              };
+              }
+            } else {
+              Some(Self {
+                inner: BucketInner::Tree(tree),
+              })
             }
-            self.btree.pending_row.take()
           }
         }
       }

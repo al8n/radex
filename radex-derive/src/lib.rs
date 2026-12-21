@@ -230,11 +230,8 @@ fn allow_deprecated_attr<'a>(
 ///
 /// Supported field attributes under `#[radex(...)]`:
 /// - `skip`: carries a non-table field (such as a revision counter or `PhantomData`) into the
-///   transaction by `Clone` on `begin` and clones it back on `commit`, skipping `SchemaTable` and
-///   watch notifications. Under `std`, skipped fields drop within the enclosing transaction's
-///   panic-collecting drop scope so nested tables or indexes cannot trigger a double-panic abort;
-///   destructors that catch panics from another `radex` transaction locally should call explicit
-///   `abort()` rather than relying on implicit `Drop`.
+///   transaction by `Clone` on `begin` and moves it back on `commit`, skipping `SchemaTable` and
+///   watch notifications.
 /// - `vis = ...`: overrides the visibility of this specific field on the generated transaction
 ///   struct (takes precedence over `txn(fields = ...)` and the schema field's visibility).
 #[proc_macro_derive(Schema, attributes(radex))]
@@ -283,7 +280,6 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
   let txn_ident = txn_cfg.name.unwrap_or_else(|| format_ident!("{ident}Txn"));
-  let staging_ident = format_ident!("__Radex{txn_ident}CommitStaging");
   let txn_vis = txn_cfg.vis.unwrap_or_else(|| input.vis.clone());
   let default_field_vis = txn_cfg.fields_vis;
   let priv_mod = quote!(#crate_path::__private);
@@ -306,24 +302,14 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
   };
 
-  let mut skip_txn_fields = Vec::new();
-  let mut non_skip_txn_fields = Vec::new();
-  let mut skip_drop_pats = Vec::new();
-  let mut non_skip_drop_pats = Vec::new();
-  let mut skip_drop_stmts = Vec::new();
-  let mut non_skip_drop_stmts = Vec::new();
-  let mut staging_fields = Vec::with_capacity(fields.len());
-  let mut staging_init_fields = Vec::with_capacity(fields.len());
-  let mut staging_drop_stmts = Vec::with_capacity(fields.len());
+  let mut txn_fields = Vec::with_capacity(fields.len());
   let mut begin_fields = Vec::with_capacity(fields.len());
-  let mut commit_stage_stmts = Vec::with_capacity(fields.len());
-  let mut commit_take_fields = Vec::with_capacity(fields.len());
+  let mut commit_fields = Vec::with_capacity(fields.len());
   #[cfg(feature = "watch")]
   let mut notify_fields = Vec::with_capacity(fields.len());
 
-  for (field_idx, f) in fields.iter().enumerate() {
+  for f in fields {
     let fident = f.ident.as_ref().expect("named field");
-    let binding = format_ident!("__radex_field_{field_idx}");
     let fty = &f.ty;
     let fattrs = parse_field_attrs(f)?;
     let cfgs = cfg_attrs(&f.attrs);
@@ -333,75 +319,31 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       .or(default_field_vis.as_ref())
       .unwrap_or(&f.vis);
 
-    staging_fields.push(quote! {
-      #(#cfgs)*
-      #fident: #priv_mod::core::option::Option<#fty>
-    });
-    staging_init_fields.push(quote! {
-      #(#cfgs)*
-      #fident: #priv_mod::core::option::Option::None
-    });
-    staging_drop_stmts.push(quote! {
-      #(#cfgs)*
-      if let #priv_mod::core::option::Option::Some(__radex_val) = self.#fident.take() {
-        __radex_drop.drop_val(__radex_val);
-      }
-    });
-    commit_take_fields.push(quote! {
-      #(#cfgs)*
-      #fident: txn.__radex_commit_staging.#fident
-        .take()
-        .expect("staged schema commit field present")
-    });
-
     if fattrs.skip {
-      skip_txn_fields.push(quote! {
+      txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: #fty
-      });
-      skip_drop_pats.push(quote! {
-        #(#cfgs)*
-        #fident: #binding
-      });
-      skip_drop_stmts.push(quote! {
-        #(#cfgs)*
-        __radex_drop.drop_val(#binding);
       });
       begin_fields.push(quote! {
         #(#cfgs)*
         #fident: <#fty as #priv_mod::Clone>::clone(&self.#fident)
       });
-      commit_stage_stmts.push(quote! {
+      commit_fields.push(quote! {
         #(#cfgs)*
-        txn.__radex_commit_staging.#fident = #priv_mod::core::option::Option::Some(
-          <#fty as #priv_mod::Clone>::clone(&txn.#fident),
-        );
+        #fident: txn.#fident
       });
     } else {
-      non_skip_txn_fields.push(quote! {
+      txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: <#fty as #priv_mod::SchemaTable>::Txn
-      });
-      non_skip_drop_pats.push(quote! {
-        #(#cfgs)*
-        #fident: #binding
-      });
-      non_skip_drop_stmts.push(quote! {
-        #(#cfgs)*
-        __radex_drop.drop_val_with(
-          #binding,
-          <#fty as #priv_mod::SchemaTable>::__drop_txn_isolated,
-        );
       });
       begin_fields.push(quote! {
         #(#cfgs)*
         #fident: <#fty as #priv_mod::SchemaTable>::begin_table(&self.#fident)
       });
-      commit_stage_stmts.push(quote! {
+      commit_fields.push(quote! {
         #(#cfgs)*
-        txn.__radex_commit_staging.#fident = #priv_mod::core::option::Option::Some(
-          <#fty as #priv_mod::SchemaTable>::commit_table(&mut txn.#fident),
-        );
+        #fident: <#fty as #priv_mod::SchemaTable>::commit_table(txn.#fident)
       });
       #[cfg(feature = "watch")]
       notify_fields.push(quote! {
@@ -434,75 +376,11 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
   let allow_deprecated = allow_deprecated_attr(&input.attrs, fields);
 
-  let staging_drop_impl = if fields.is_empty() {
-    quote! {}
-  } else {
-    quote! {
-      #allow_deprecated
-      impl #impl_generics #priv_mod::core::ops::Drop for #staging_ident #ty_generics #where_clause {
-        #[inline]
-        #[allow(unused_mut, unused_variables)]
-        fn drop(&mut self) {
-          let mut __radex_drop = #priv_mod::DropIsolator::new();
-          #(#staging_drop_stmts)*
-          __radex_drop.finish();
-        }
-      }
-    }
-  };
-
-  let (
-    drop_scope_enter_field,
-    drop_scope_exit_field,
-    drop_scope_enter_init,
-    drop_scope_exit_init,
-    drop_scope_enter_pat,
-    drop_scope_exit_pat,
-    drop_scope_disarm_stmts,
-  ) = if fields.is_empty() {
-    (
-      quote! {},
-      quote! {},
-      quote! {},
-      quote! {},
-      quote! {},
-      quote! {},
-      quote! {},
-    )
-  } else {
-    (
-      quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter, },
-      quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit, },
-      quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter::new(), },
-      quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit::new(), },
-      quote! { __radex_drop_scope_enter, },
-      quote! { __radex_drop_scope_exit, },
-      quote! {
-        __radex_drop_scope_enter.disarm();
-        __radex_drop_scope_exit.disarm();
-      },
-    )
-  };
-
   Ok(quote! {
-    #[doc(hidden)]
-    #[allow(missing_docs, non_camel_case_types)]
-    #allow_deprecated
-    #txn_vis struct #staging_ident #impl_generics #where_clause {
-      __radex_commit_attempted: #priv_mod::core::primitive::bool,
-      #(#staging_fields,)*
-    }
-
-    #staging_drop_impl
-
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
-      #drop_scope_enter_field
-      #(#skip_txn_fields,)*
-      #(#non_skip_txn_fields,)*
-      __radex_commit_staging: #staging_ident #ty_generics,
-      #drop_scope_exit_field
+      #(#txn_fields,)*
     }
 
     #allow_deprecated
@@ -511,52 +389,20 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
       #[inline]
       fn begin(&self) -> Self::Txn {
-        // Initialize all infallible drop-scope guards together after every fallible field
-        // initializer so a panicking `begin()` cannot drop an enter guard without its exit guard.
         #txn_ident {
           #(#begin_fields,)*
-          __radex_commit_staging: #staging_ident {
-            __radex_commit_attempted: false,
-            #(#staging_init_fields,)*
-          },
-          #drop_scope_enter_init
-          #drop_scope_exit_init
         }
       }
 
       #[inline]
       #[allow(unused_variables)]
-      fn commit(txn: &mut Self::Txn) -> Self {
-        if txn.__radex_commit_staging.__radex_commit_attempted {
-          #priv_mod::derived_commit_reentered();
-        }
-        txn.__radex_commit_staging.__radex_commit_attempted = true;
-        #(#commit_stage_stmts)*
+      fn commit(txn: Self::Txn) -> Self {
         Self {
-          #(#commit_take_fields,)*
+          #(#commit_fields,)*
         }
       }
 
       #watch_impl
-
-      #[doc(hidden)]
-      #[inline]
-      #[allow(unused_mut, unused_variables)]
-      fn __drop_txn_isolated(__radex_txn: Self::Txn) {
-        let #txn_ident {
-          #drop_scope_enter_pat
-          #(#skip_drop_pats,)*
-          #(#non_skip_drop_pats,)*
-          __radex_commit_staging,
-          #drop_scope_exit_pat
-        } = __radex_txn;
-        #drop_scope_disarm_stmts
-        let mut __radex_drop = #priv_mod::DropIsolator::new();
-        #(#skip_drop_stmts)*
-        #(#non_skip_drop_stmts)*
-        __radex_drop.drop_val(__radex_commit_staging);
-        __radex_drop.finish();
-      }
     }
 
     #allow_deprecated
@@ -569,17 +415,11 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       }
 
       #[inline]
-      fn commit_table(txn: &mut Self::Txn) -> Self {
+      fn commit_table(txn: Self::Txn) -> Self {
         <Self as #priv_mod::Schema>::commit(txn)
       }
 
       #schema_table_watch_impl
-
-      #[doc(hidden)]
-      #[inline]
-      fn __drop_txn_isolated(txn: Self::Txn) {
-        <Self as #priv_mod::Schema>::__drop_txn_isolated(txn);
-      }
     }
   })
 }
@@ -599,12 +439,8 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 /// - `crate = "path::to::radex"`: overrides the `radex` crate path when re-exported or renamed.
 ///
 /// Supported field attributes under `#[radex(...)]`:
-/// - `skip`: carries a non-index field (such as `PhantomData`) by `Clone` on `begin` and clones it
-///   back on `commit`, skipping index validation, mutation, and watch notifications. Under `std`,
-///   skipped fields drop within the enclosing transaction's panic-collecting drop scope so nested
-///   tables or indexes cannot trigger a double-panic abort; destructors that catch panics from
-///   another `radex` transaction locally should call explicit `abort()` rather than relying on
-///   implicit `Drop`.
+/// - `skip`: carries a non-index field (such as `PhantomData`) by `Clone` on `begin` and moves it
+///   back on `commit`, skipping index validation, mutation, and watch notifications.
 /// - `vis = ...`: overrides the visibility of this specific field on the generated transaction
 ///   struct.
 #[proc_macro_derive(TableIndex, attributes(radex))]
@@ -676,7 +512,6 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
   let txn_ident = txn_cfg.name.unwrap_or_else(|| format_ident!("{ident}Txn"));
-  let staging_ident = format_ident!("__Radex{txn_ident}CommitStaging");
   let txn_vis = txn_cfg.vis.unwrap_or_else(|| input.vis.clone());
   let default_field_vis = txn_cfg.fields_vis;
   let priv_mod = quote!(#crate_path::__private);
@@ -699,19 +534,11 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
-  let mut skip_txn_fields = Vec::new();
-  let mut non_skip_txn_fields = Vec::new();
-  let mut skip_drop_pats = Vec::new();
-  let mut non_skip_drop_pats = Vec::new();
-  let mut skip_drop_stmts = Vec::new();
-  let mut non_skip_drop_stmts = Vec::new();
-  let mut staging_fields = Vec::with_capacity(fields.len());
-  let mut staging_init_fields = Vec::with_capacity(fields.len());
-  let mut staging_drop_stmts = Vec::with_capacity(fields.len());
+  let mut txn_fields = Vec::with_capacity(fields.len());
   let mut begin_fields = Vec::with_capacity(fields.len());
   let mut clean_support_flags = Vec::with_capacity(fields.len());
   let mut needs_per_row_remove_flags = Vec::with_capacity(fields.len());
-  let mut supports_bulk_clear_flags = Vec::with_capacity(fields.len());
+  let mut bulk_clear_flags = Vec::with_capacity(fields.len());
   let mut validate_insert_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_update_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_insert_stmts = Vec::with_capacity(fields.len());
@@ -720,15 +547,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   let mut apply_update_stmts = Vec::with_capacity(fields.len());
   let mut remove_stmts = Vec::with_capacity(fields.len());
   let mut clear_stmts = Vec::with_capacity(fields.len());
-  let mut remove_batch_stmts = Vec::with_capacity(fields.len());
-  let mut commit_stage_stmts = Vec::with_capacity(fields.len());
-  let mut commit_take_fields = Vec::with_capacity(fields.len());
+  let mut commit_fields = Vec::with_capacity(fields.len());
   #[cfg(feature = "watch")]
   let mut notify_stmts = Vec::with_capacity(fields.len());
 
-  for (field_idx, f) in fields.iter().enumerate() {
+  for f in fields {
     let fident = f.ident.as_ref().expect("named field");
-    let binding = format_ident!("__radex_field_{field_idx}");
     let fty = &f.ty;
     let fattrs = parse_field_attrs(f)?;
     let cfgs = cfg_attrs(&f.attrs);
@@ -738,65 +562,23 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       .or(default_field_vis.as_ref())
       .unwrap_or(&f.vis);
 
-    staging_fields.push(quote! {
-      #(#cfgs)*
-      #fident: #priv_mod::core::option::Option<#fty>
-    });
-    staging_init_fields.push(quote! {
-      #(#cfgs)*
-      #fident: #priv_mod::core::option::Option::None
-    });
-    staging_drop_stmts.push(quote! {
-      #(#cfgs)*
-      if let #priv_mod::core::option::Option::Some(__radex_val) = self.#fident.take() {
-        __radex_drop.drop_val(__radex_val);
-      }
-    });
-    commit_take_fields.push(quote! {
-      #(#cfgs)*
-      #fident: txn.__radex_commit_staging.#fident
-        .take()
-        .expect("staged index commit field present")
-    });
-
     if fattrs.skip {
-      skip_txn_fields.push(quote! {
+      txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: #fty
-      });
-      skip_drop_pats.push(quote! {
-        #(#cfgs)*
-        #fident: #binding
-      });
-      skip_drop_stmts.push(quote! {
-        #(#cfgs)*
-        __radex_drop.drop_val(#binding);
       });
       begin_fields.push(quote! {
         #(#cfgs)*
         #fident: <#fty as #priv_mod::Clone>::clone(&self.#fident)
       });
-      commit_stage_stmts.push(quote! {
+      commit_fields.push(quote! {
         #(#cfgs)*
-        txn.__radex_commit_staging.#fident = #priv_mod::core::option::Option::Some(
-          <#fty as #priv_mod::Clone>::clone(&txn.#fident),
-        );
+        #fident: txn.#fident
       });
     } else {
-      non_skip_txn_fields.push(quote! {
+      txn_fields.push(quote! {
         #(#cfgs)*
         #fvis #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::Txn
-      });
-      non_skip_drop_pats.push(quote! {
-        #(#cfgs)*
-        #fident: #binding
-      });
-      non_skip_drop_stmts.push(quote! {
-        #(#cfgs)*
-        __radex_drop.drop_val_with(
-          #binding,
-          <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__drop_txn_isolated,
-        );
       });
       begin_fields.push(quote! {
         #(#cfgs)*
@@ -810,7 +592,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::NEEDS_PER_ROW_REMOVE
       });
-      supports_bulk_clear_flags.push(quote! {
+      bulk_clear_flags.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__SUPPORTS_BULK_CLEAR
       });
@@ -846,15 +628,9 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__clear(&mut txn.#fident);
       });
-      remove_batch_stmts.push(quote! {
+      commit_fields.push(quote! {
         #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__remove_batch(&mut txn.#fident, rows);
-      });
-      commit_stage_stmts.push(quote! {
-        #(#cfgs)*
-        txn.__radex_commit_staging.#fident = #priv_mod::core::option::Option::Some(
-          <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::commit(&mut txn.#fident),
-        );
+        #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::commit(txn.#fident)
       });
       #[cfg(feature = "watch")]
       notify_stmts.push(quote! {
@@ -920,13 +696,13 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     }
   };
 
-  let supports_bulk_clear_expr = if supports_bulk_clear_flags.is_empty() {
+  let supports_bulk_clear_expr = if bulk_clear_flags.is_empty() {
     quote!(true)
   } else {
     quote! {
       {
         let __radex_flags: &[#priv_mod::core::primitive::bool] = &[
-          #(#supports_bulk_clear_flags,)*
+          #(#bulk_clear_flags,)*
         ];
         let mut __radex_i = 0;
         while __radex_i < __radex_flags.len() {
@@ -942,75 +718,11 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
   let allow_deprecated = allow_deprecated_attr(&input.attrs, fields);
 
-  let staging_drop_impl = if fields.is_empty() {
-    quote! {}
-  } else {
-    quote! {
-      #allow_deprecated
-      impl #impl_generics #priv_mod::core::ops::Drop for #staging_ident #ty_generics #where_clause {
-        #[inline]
-        #[allow(unused_mut, unused_variables)]
-        fn drop(&mut self) {
-          let mut __radex_drop = #priv_mod::DropIsolator::new();
-          #(#staging_drop_stmts)*
-          __radex_drop.finish();
-        }
-      }
-    }
-  };
-
-  let (
-    drop_scope_enter_field,
-    drop_scope_exit_field,
-    drop_scope_enter_init,
-    drop_scope_exit_init,
-    drop_scope_enter_pat,
-    drop_scope_exit_pat,
-    drop_scope_disarm_stmts,
-  ) = if fields.is_empty() {
-    (
-      quote! {},
-      quote! {},
-      quote! {},
-      quote! {},
-      quote! {},
-      quote! {},
-      quote! {},
-    )
-  } else {
-    (
-      quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter, },
-      quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit, },
-      quote! { __radex_drop_scope_enter: #priv_mod::DropScopeEnter::new(), },
-      quote! { __radex_drop_scope_exit: #priv_mod::DropScopeExit::new(), },
-      quote! { __radex_drop_scope_enter, },
-      quote! { __radex_drop_scope_exit, },
-      quote! {
-        __radex_drop_scope_enter.disarm();
-        __radex_drop_scope_exit.disarm();
-      },
-    )
-  };
-
   Ok(quote! {
-    #[doc(hidden)]
-    #[allow(missing_docs, non_camel_case_types)]
-    #allow_deprecated
-    #txn_vis struct #staging_ident #impl_generics #where_clause {
-      __radex_commit_attempted: #priv_mod::core::primitive::bool,
-      #(#staging_fields,)*
-    }
-
-    #staging_drop_impl
-
     #[allow(missing_docs)]
     #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
-      #drop_scope_enter_field
-      #(#skip_txn_fields,)*
-      #(#non_skip_txn_fields,)*
-      __radex_commit_staging: #staging_ident #ty_generics,
-      #drop_scope_exit_field
+      #(#txn_fields,)*
     }
 
     #allow_deprecated
@@ -1019,21 +731,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       const SUPPORTS_CLEAN_VALIDATION: #priv_mod::core::primitive::bool = #supports_clean_validation_expr;
       const NEEDS_PER_ROW_REMOVE: #priv_mod::core::primitive::bool = #needs_per_row_remove_expr;
-      #[doc(hidden)]
       const __SUPPORTS_BULK_CLEAR: #priv_mod::core::primitive::bool = #supports_bulk_clear_expr;
 
       #[inline]
       fn begin(&self) -> Self::Txn {
-        // Initialize all infallible drop-scope guards together after every fallible field
-        // initializer so a panicking `begin()` cannot drop an enter guard without its exit guard.
         #txn_ident {
           #(#begin_fields,)*
-          __radex_commit_staging: #staging_ident {
-            __radex_commit_attempted: false,
-            #(#staging_init_fields,)*
-          },
-          #drop_scope_enter_init
-          #drop_scope_exit_init
         }
       }
 
@@ -1123,56 +826,21 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #(#remove_stmts)*
       }
 
-      #[doc(hidden)]
       #[inline]
       #[allow(unused_variables)]
       fn __clear(txn: &mut Self::Txn) {
         #(#clear_stmts)*
       }
 
-      #[doc(hidden)]
       #[inline]
       #[allow(unused_variables)]
-      fn __remove_batch(txn: &mut Self::Txn, rows: &[&#row_ty])
-      where
-        #row_ty: #priv_mod::CheapClone,
-      {
-        #(#remove_batch_stmts)*
-      }
-
-      #[inline]
-      #[allow(unused_variables)]
-      fn commit(txn: &mut Self::Txn) -> Self {
-        if txn.__radex_commit_staging.__radex_commit_attempted {
-          #priv_mod::derived_commit_reentered();
-        }
-        txn.__radex_commit_staging.__radex_commit_attempted = true;
-        #(#commit_stage_stmts)*
+      fn commit(txn: Self::Txn) -> Self {
         Self {
-          #(#commit_take_fields,)*
+          #(#commit_fields,)*
         }
       }
 
       #watch_impl
-
-      #[doc(hidden)]
-      #[inline]
-      #[allow(unused_mut, unused_variables)]
-      fn __drop_txn_isolated(__radex_txn: Self::Txn) {
-        let #txn_ident {
-          #drop_scope_enter_pat
-          #(#skip_drop_pats,)*
-          #(#non_skip_drop_pats,)*
-          __radex_commit_staging,
-          #drop_scope_exit_pat
-        } = __radex_txn;
-        #drop_scope_disarm_stmts
-        let mut __radex_drop = #priv_mod::DropIsolator::new();
-        #(#skip_drop_stmts)*
-        #(#non_skip_drop_stmts)*
-        __radex_drop.drop_val(__radex_commit_staging);
-        __radex_drop.finish();
-      }
     }
   })
 }

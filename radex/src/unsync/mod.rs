@@ -14,8 +14,6 @@ use core::{
   ops::{Deref, DerefMut},
 };
 use std::boxed::Box;
-#[cfg(feature = "std")]
-use std::vec::Vec;
 
 pub use bucket::{Bucket, BucketIter};
 pub use index::{
@@ -74,13 +72,11 @@ impl<S: Schema + Clone> Radex<S> {
     };
     let txn = base.begin();
     Txn {
-      state: Some(TxnState {
-        db: self,
-        base_gen,
-        txn,
-        base,
-        deferred: crate::DeferredList::new(),
-      }),
+      db: self,
+      base_gen,
+      txn,
+      base,
+      deferred: crate::DeferredList::new(),
     }
   }
 }
@@ -93,7 +89,8 @@ impl<S: Default> Default for Radex<S> {
 
 type DeferredCallback<'a> = Box<dyn FnOnce() + 'a>;
 
-struct TxnState<'a, S: Schema> {
+/// An active single-threaded write transaction on [`unsync::Radex`](Radex).
+pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
   base_gen: u64,
   txn: S::Txn,
@@ -101,49 +98,11 @@ struct TxnState<'a, S: Schema> {
   deferred: crate::DeferredList<DeferredCallback<'a>>,
 }
 
-#[cfg(feature = "std")]
-fn abort_state<S: Schema>(state: TxnState<'_, S>, explicit: bool) -> Option<crate::PanicPayload> {
-  let TxnState {
-    db: _,
-    base_gen: _,
-    txn,
-    base,
-    deferred,
-  } = state;
-  let deferred = deferred.into_vec();
-  let mut first_panic = None;
-  crate::catch_first_panic_scoped_mode(&mut first_panic, explicit, || S::__drop_txn_isolated(txn));
-  crate::catch_first_panic_scoped_mode(&mut first_panic, explicit, || drop(base));
-  crate::drop_deferred_lifo(deferred, &mut first_panic, explicit);
-  first_panic
-}
-
-/// An active single-threaded write transaction on [`unsync::Radex`](Radex).
-pub struct Txn<'a, S: Schema> {
-  state: Option<TxnState<'a, S>>,
-}
-
 impl<'a, S: Schema> Txn<'a, S> {
-  #[inline]
-  fn state(&self) -> &TxnState<'a, S> {
-    self
-      .state
-      .as_ref()
-      .expect("active unsync transaction state")
-  }
-
-  #[inline]
-  fn state_mut(&mut self) -> &mut TxnState<'a, S> {
-    self
-      .state
-      .as_mut()
-      .expect("active unsync transaction state")
-  }
-
   /// Returns the immutable base snapshot this write transaction was opened against.
   #[inline]
   pub fn base(&self) -> &S {
-    &self.state().base
+    &self.base
   }
 
   /// Registers a callback to run in LIFO order strictly after this transaction commits and
@@ -155,39 +114,13 @@ impl<'a, S: Schema> Txn<'a, S> {
   /// aborted or dropped without committing, deferred callbacks are discarded without running.
   #[inline]
   pub fn defer(&mut self, f: impl FnOnce() + 'a) {
-    self.state_mut().deferred.push(Box::new(f));
+    self.deferred.push(Box::new(f));
   }
 
   /// Explicitly aborts the transaction, discarding all staged mutations and deferred callbacks.
   #[inline]
   pub fn abort(self) {
-    #[cfg(feature = "std")]
-    let _pause = crate::DropScopePauseGuard::enter();
-    self.abort_inner();
-  }
-
-  #[inline]
-  fn abort_inner(mut self) {
-    #[cfg(feature = "std")]
-    if let Some(state) = self.state.take()
-      && let Some(payload) = abort_state(state, true)
-    {
-      std::panic::resume_unwind(payload);
-    }
-    #[cfg(not(feature = "std"))]
-    drop(self.state.take());
-  }
-}
-
-#[cfg(feature = "std")]
-impl<S: Schema> Drop for Txn<'_, S> {
-  #[inline]
-  fn drop(&mut self) {
-    if let Some(state) = self.state.take()
-      && let Some(payload) = abort_state(state, false)
-    {
-      crate::finish_drop_panic(payload);
-    }
+    drop(self);
   }
 }
 
@@ -202,149 +135,59 @@ impl<'a, S: Schema + Clone> Txn<'a, S> {
   /// Panics before modifying the database state if another transaction has already committed since
   /// this transaction began.
   pub fn commit(self) -> S {
-    #[cfg(feature = "std")]
-    let _pause = crate::DropScopePauseGuard::enter();
-    self.commit_inner()
-  }
+    // Bind `deferred` before `base` and `txn` so any pre-publication unwind drops staged state and
+    // `base` before `DeferredList` drains uninvoked captures in LIFO order.
+    let db = self.db;
+    let base_gen = self.base_gen;
+    let deferred = self.deferred;
+    let base = self.base;
+    let txn = self.txn;
 
-  fn commit_inner(mut self) -> S {
-    let TxnState {
-      db,
-      base_gen,
-      deferred,
-      base,
-      mut txn,
-    } = self.state.take().expect("active unsync transaction state");
+    if db.generation.get() != base_gen {
+      stale_commit();
+    }
+    let next_gen = base_gen
+      .checked_add(1)
+      .expect("unsync transaction generation overflow");
+
+    let next = S::commit(txn);
+    let published = next.clone();
+    let prev = {
+      let mut state = db.state.borrow_mut();
+      if db.generation.get() != base_gen {
+        drop(state);
+        stale_commit();
+      }
+      let prev = core::mem::replace(&mut *state, published);
+      db.generation.set(next_gen);
+      prev
+    };
+
     #[cfg(feature = "std")]
     {
-      let deferred = deferred.into_vec();
-      let abort_pre_publish = |mut first_panic: Option<crate::PanicPayload>,
-                               txn: S::Txn,
-                               base: S,
-                               deferred: Vec<DeferredCallback<'a>>|
-       -> ! {
-        crate::catch_first_panic_scoped(&mut first_panic, || S::__drop_txn_isolated(txn));
-        crate::catch_first_panic_scoped(&mut first_panic, || drop(base));
-        crate::drop_deferred_lifo(deferred, &mut first_panic, false);
-        std::panic::resume_unwind(first_panic.expect("pre-publication panic payload preserved"));
-      };
-
-      let next_gen = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if db.generation.get() != base_gen {
-          stale_commit();
-        }
-        base_gen
-          .checked_add(1)
-          .expect("unsync transaction generation overflow")
-      })) {
-        Ok(next_gen) => next_gen,
-        Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
-      };
-
-      let next =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| S::commit(&mut txn))) {
-          Ok(next) => next,
-          Err(payload) => abort_pre_publish(Some(payload), txn, base, deferred),
-        };
-
-      let mut published =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| next.clone())) {
-          Ok(published) => Some(published),
-          Err(payload) => {
-            let mut first_panic = Some(payload);
-            crate::catch_first_panic_scoped(&mut first_panic, || drop(next));
-            abort_pre_publish(first_panic, txn, base, deferred);
-          }
-        };
-
-      let prev = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut state = db.state.borrow_mut();
-        if db.generation.get() != base_gen {
-          drop(state);
-          stale_commit();
-        }
-        let prev = core::mem::replace(
-          &mut *state,
-          published.take().expect("published snapshot present"),
-        );
-        db.generation.set(next_gen);
-        drop(state);
-        prev
-      })) {
-        Ok(prev) => prev,
-        Err(payload) => {
-          let mut first_panic = Some(payload);
-          crate::catch_first_panic_scoped(&mut first_panic, || drop(published.take()));
-          crate::catch_first_panic_scoped(&mut first_panic, || drop(next));
-          abort_pre_publish(first_panic, txn, base, deferred);
-        }
-      };
-
       let mut first_panic = None;
       #[cfg(feature = "watch")]
       crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));
-      crate::catch_first_panic_scoped_explicit(&mut first_panic, || drop(prev));
-      crate::catch_first_panic_scoped_explicit(&mut first_panic, || S::__drop_txn_isolated(txn));
-      crate::catch_first_panic_scoped_explicit(&mut first_panic, || drop(base));
-
-      if let Some(payload) = crate::run_deferred_lifo(deferred, |f| f(), first_panic) {
-        let mut resume = Some(payload);
-        crate::catch_first_panic_scoped(&mut resume, || drop(next));
-        std::panic::resume_unwind(resume.expect("first panic payload preserved"));
+      crate::catch_first_panic(&mut first_panic, || drop(prev));
+      crate::catch_first_panic(&mut first_panic, || drop(base));
+      if let Some(payload) = crate::run_deferred_lifo(deferred.into_vec(), |f| f(), first_panic) {
+        std::panic::resume_unwind(payload);
       }
       next
     }
     #[cfg(not(feature = "std"))]
     {
-      // `deferred` is bound before `base` and `txn` so any unwind drops staged state and `base`
-      // before `DeferredList` drains uninvoked captures in LIFO order. Before deliberate panics,
-      // explicitly release any `RefCell` borrow and drop staged values + `deferred` first so
-      // capture destructors cannot cause a nested panic during unwinding.
-      if db.generation.get() != base_gen {
-        drop(txn);
-        drop(base);
-        drop(deferred);
-        stale_commit();
-      }
-      let next_gen = match base_gen.checked_add(1) {
-        Some(next_gen) => next_gen,
-        None => {
-          drop(txn);
-          drop(base);
-          drop(deferred);
-          panic!("unsync transaction generation overflow");
-        }
-      };
-      let next = S::commit(&mut txn);
-      let published = next.clone();
-      let prev = {
-        let mut state = db.state.borrow_mut();
-        if db.generation.get() != base_gen {
-          drop(state);
-          drop(published);
-          drop(next);
-          drop(txn);
-          drop(base);
-          drop(deferred);
-          stale_commit();
-        }
-        let prev = core::mem::replace(&mut *state, published);
-        db.generation.set(next_gen);
-        prev
-      };
-      let guard = crate::DeferredLifoGuard::new(deferred.into_vec(), |f| f());
+      // Construct the guard before moving `prev` and `base` into the inner block so both old
+      // snapshots finish dropping before deferred callbacks drain on unwind.
+      let deferred_guard = crate::DeferredLifoGuard::new(deferred.into_vec(), |f| f());
       {
-        // Bind `prev_snap`, `committed_txn`, and `base_snap` inside an inner scope after `guard`
-        // so that even if `notify_changes_since` unwinds, all three drop before `guard` runs
-        // deferred callbacks.
-        let (base_snap, committed_txn, prev_snap) = (base, txn, prev);
+        let (old_state, old_base) = (prev, base);
         #[cfg(feature = "watch")]
-        next.notify_changes_since(&prev_snap);
-        drop(prev_snap);
-        drop(committed_txn);
-        drop(base_snap);
+        next.notify_changes_since(&old_state);
+        drop(old_state);
+        drop(old_base);
       }
-      guard.run();
+      deferred_guard.run();
       next
     }
   }
@@ -355,13 +198,13 @@ impl<S: Schema> Deref for Txn<'_, S> {
 
   #[inline]
   fn deref(&self) -> &Self::Target {
-    &self.state().txn
+    &self.txn
   }
 }
 
 impl<S: Schema> DerefMut for Txn<'_, S> {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
-    &mut self.state_mut().txn
+    &mut self.txn
   }
 }

@@ -1,11 +1,12 @@
 macro_rules! define_btree {
   ($ptr:ident) => {
-    use core::{cmp::Ordering, iter::FusedIterator, mem};
+    use core::{iter::FusedIterator, mem};
     use std::{vec, vec::Vec};
 
-    #[cfg(test)]
-    use crate::{PrimaryKey, key::cmp_radix_pair};
     use cheap_clone::CheapClone;
+    use iradix::RadixKey;
+
+    use crate::{PrimaryKey, key::cmp_radix_pair};
 
     /// Minimum degree of the internal COW B-tree.
     ///
@@ -20,62 +21,16 @@ macro_rules! define_btree {
       children: Vec<$ptr<Self>>,
     }
 
-    pub(super) struct BTreeScratch<Row> {
-      pub(super) pending_row: Option<Row>,
-      pub(super) scratch_rows: Vec<Row>,
-      pub(super) pending_node: Option<$ptr<BTreeNode<Row>>>,
-    }
-
-    impl<Row> BTreeScratch<Row> {
-      #[inline]
-      pub(super) const fn new() -> Self {
+    impl<Row: CheapClone> Clone for BTreeNode<Row> {
+      fn clone(&self) -> Self {
         Self {
-          pending_row: None,
-          scratch_rows: Vec::new(),
-          pending_node: None,
-        }
-      }
-
-      #[cfg(feature = "std")]
-      #[inline]
-      pub(super) fn is_empty(&self) -> bool {
-        self.pending_row.is_none() && self.scratch_rows.is_empty() && self.pending_node.is_none()
-      }
-
-      #[cfg(feature = "std")]
-      #[cold]
-      #[inline(never)]
-      pub(super) fn drop_isolated(&mut self, first_panic: &mut Option<crate::PanicPayload>) {
-        if let Some(row) = self.pending_row.take() {
-          crate::catch_first_panic_leaf(first_panic, || drop(row));
-        }
-        while let Some(row) = self.scratch_rows.pop() {
-          crate::catch_first_panic_leaf(first_panic, || drop(row));
-        }
-        if let Some(node) = self.pending_node.take() {
-          crate::catch_first_panic_leaf(first_panic, || drop(node));
+          rows: self.rows.iter().map(CheapClone::cheap_clone).collect(),
+          children: self.children.iter().map($ptr::clone).collect(),
         }
       }
     }
 
-    fn make_node_mut<'a, Row: CheapClone>(
-      node_ptr: &'a mut $ptr<BTreeNode<Row>>,
-      scratch_rows: &mut Vec<Row>,
-    ) -> &'a mut BTreeNode<Row> {
-      if $ptr::get_mut(node_ptr).is_none() {
-        scratch_rows.clear();
-        scratch_rows.reserve(node_ptr.rows.len());
-        for r in &node_ptr.rows {
-          scratch_rows.push(r.cheap_clone());
-        }
-        let rows = mem::take(scratch_rows);
-        let children = node_ptr.children.iter().map($ptr::clone).collect();
-        *node_ptr = $ptr::new(BTreeNode { rows, children });
-      }
-      $ptr::get_mut(node_ptr).expect("node is uniquely owned")
-    }
-
-    pub(super) enum InsertOutcome<Row> {
+    enum InsertOutcome<Row> {
       Replaced,
       Inserted,
       Split {
@@ -138,45 +93,40 @@ macro_rules! define_btree {
         }
       }
 
-      /// Drains all rows in ascending primary-key order into `out` (used when demoting a small
-      /// tree back to `Small`), moving elements without cloning from uniquely owned nodes while
-      /// keeping every unconsumed row rooted in `self` across any fallible shared-node clones.
-      pub(super) fn drain_into_scratch(&mut self, out: &mut Vec<Row>)
+      /// Drains all rows in ascending primary-key order into a flat `Vec<Row>` (used when demoting
+      /// a small tree back to `Small`). Moves elements without cloning when nodes are uniquely
+      /// owned.
+      pub(super) fn into_sorted_vec(self) -> Vec<Row>
       where
         Row: CheapClone,
       {
-        out.clear();
-        out.reserve(self.len);
-        Self::drain_node_mut(&mut self.root, out);
+        let mut out = Vec::with_capacity(self.len);
+        Self::drain_node(self.root, &mut out);
+        out
       }
 
-      fn drain_node_mut(node_ptr: &mut $ptr<BTreeNode<Row>>, out: &mut Vec<Row>)
+      fn drain_node(node_ptr: $ptr<BTreeNode<Row>>, out: &mut Vec<Row>)
       where
         Row: CheapClone,
       {
-        if let Some(node) = $ptr::get_mut(node_ptr) {
-          if node.children.is_empty() {
-            out.append(&mut node.rows);
-          } else {
-            // Reverse `node.rows` so `pop()` yields rows in ascending order while keeping every
-            // unconsumed row rooted inside `node.rows` across recursive child calls.
-            node.rows.reverse();
-            let mut child_idx = 0;
-            while !node.rows.is_empty() {
-              if child_idx < node.children.len() {
-                Self::drain_node_mut(&mut node.children[child_idx], out);
-                child_idx += 1;
-              }
-              if let Some(row) = node.rows.pop() {
+        match $ptr::try_unwrap(node_ptr) {
+          Ok(node) => {
+            if node.children.is_empty() {
+              out.extend(node.rows);
+            } else {
+              let mut child_iter = node.children.into_iter();
+              for row in node.rows {
+                if let Some(child) = child_iter.next() {
+                  Self::drain_node(child, out);
+                }
                 out.push(row);
               }
-            }
-            if child_idx < node.children.len() {
-              Self::drain_node_mut(&mut node.children[child_idx], out);
+              if let Some(last_child) = child_iter.next() {
+                Self::drain_node(last_child, out);
+              }
             }
           }
-        } else {
-          Self::collect_node_ref(node_ptr, out);
+          Err(shared) => Self::collect_node_ref(&shared, out),
         }
       }
 
@@ -215,13 +165,17 @@ macro_rules! define_btree {
         node.rows.last()
       }
 
-      pub(super) fn get_by<F>(&self, cmp_row: &mut F) -> Option<&Row>
+      pub(super) fn get<Pk, K>(&self, pk: &K) -> Option<&Row>
       where
-        F: FnMut(&Row) -> Ordering,
+        Pk: PrimaryKey<Row>,
+        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
       {
         let mut node: &BTreeNode<Row> = &self.root;
         loop {
-          match node.rows.binary_search_by(&mut *cmp_row) {
+          match node.rows.binary_search_by(|r| {
+            let r_pk = Pk::extract(r);
+            cmp_radix_pair(&*r_pk, pk)
+          }) {
             Ok(idx) => return Some(&node.rows[idx]),
             Err(idx) => {
               if node.children.is_empty() {
@@ -233,74 +187,50 @@ macro_rules! define_btree {
         }
       }
 
-      pub(super) fn insert_in_place_by<F>(
-        &mut self,
-        cmp_row: &mut F,
-        scratch: &mut BTreeScratch<Row>,
-      ) -> Option<(Row, $ptr<BTreeNode<Row>>)>
+      pub(super) fn insert<Pk, K>(mut self, pk: &K, row: Row) -> Self
       where
-        F: FnMut(&Row) -> Ordering,
+        Pk: PrimaryKey<Row>,
+        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
-        match Self::insert_rec(&mut self.root, cmp_row, scratch) {
-          InsertOutcome::Replaced => None,
+        match Self::insert_rec::<Pk, K>(&mut self.root, pk, row) {
+          InsertOutcome::Replaced => self,
           InsertOutcome::Inserted => {
             self.len += 1;
-            None
+            self
           }
-          InsertOutcome::Split { median, right } => Some((median, right)),
+          InsertOutcome::Split { median, right } => Self {
+            root: $ptr::new(BTreeNode {
+              rows: vec![median],
+              children: vec![self.root, right],
+            }),
+            len: self.len + 1,
+          },
         }
       }
 
-      #[inline]
-      pub(super) fn apply_root_split(self, median: Row, right: $ptr<BTreeNode<Row>>) -> Self {
-        Self {
-          root: $ptr::new(BTreeNode {
-            rows: vec![median],
-            children: vec![self.root, right],
-          }),
-          len: self.len + 1,
-        }
-      }
-
-      fn insert_rec<F>(
+      fn insert_rec<Pk, K>(
         node_ptr: &mut $ptr<BTreeNode<Row>>,
-        cmp_row: &mut F,
-        scratch: &mut BTreeScratch<Row>,
+        pk: &K,
+        row: Row,
       ) -> InsertOutcome<Row>
       where
-        F: FnMut(&Row) -> Ordering,
+        Pk: PrimaryKey<Row>,
+        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
-        match node_ptr.rows.binary_search_by(&mut *cmp_row) {
+        let node = $ptr::make_mut(node_ptr);
+        match node.rows.binary_search_by(|r| {
+          let r_pk = Pk::extract(r);
+          cmp_radix_pair(&*r_pk, pk)
+        }) {
           Ok(idx) => {
-            if let Some(node) = $ptr::get_mut(node_ptr) {
-              let new_row = scratch.pending_row.take().expect("staged incoming row");
-              let displaced = mem::replace(&mut node.rows[idx], new_row);
-              scratch.pending_row = Some(displaced);
-              return InsertOutcome::Replaced;
-            }
-            scratch.scratch_rows.clear();
-            scratch.scratch_rows.reserve(node_ptr.rows.len());
-            for r in &node_ptr.rows[..idx] {
-              scratch.scratch_rows.push(r.cheap_clone());
-            }
-            scratch
-              .scratch_rows
-              .push(scratch.pending_row.take().expect("staged incoming row"));
-            for r in &node_ptr.rows[idx + 1..] {
-              scratch.scratch_rows.push(r.cheap_clone());
-            }
-            let rows = mem::take(&mut scratch.scratch_rows);
-            let children = node_ptr.children.iter().map($ptr::clone).collect();
-            *node_ptr = $ptr::new(BTreeNode { rows, children });
+            node.rows[idx] = row;
             InsertOutcome::Replaced
           }
           Err(idx) => {
-            let node = make_node_mut(node_ptr, &mut scratch.scratch_rows);
             if node.children.is_empty() {
-              let new_row = scratch.pending_row.take().expect("staged incoming row");
-              node.rows.insert(idx, new_row);
+              node.rows.insert(idx, row);
               if node.rows.len() <= BTREE_MAX_KEYS {
                 return InsertOutcome::Inserted;
               }
@@ -315,7 +245,7 @@ macro_rules! define_btree {
               };
             }
 
-            match Self::insert_rec(&mut node.children[idx], cmp_row, scratch) {
+            match Self::insert_rec::<Pk, K>(&mut node.children[idx], pk, row) {
               InsertOutcome::Replaced => InsertOutcome::Replaced,
               InsertOutcome::Inserted => InsertOutcome::Inserted,
               InsertOutcome::Split { median, right } => {
@@ -340,163 +270,101 @@ macro_rules! define_btree {
         }
       }
 
-      pub(super) fn remove_in_place_by<F>(
-        &mut self,
-        cmp_row: &mut F,
-        scratch: &mut BTreeScratch<Row>,
-      ) -> bool
+      pub(super) fn remove<Pk, K>(mut self, pk: &K) -> Option<Self>
       where
-        F: FnMut(&Row) -> Ordering,
+        Pk: PrimaryKey<Row>,
+        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
         // Avoid any COW path-copying when removing an absent key.
-        if self.get_by(cmp_row).is_none() {
-          return false;
+        if self.get::<Pk, K>(pk).is_none() {
+          return Some(self);
         }
 
-        if Self::remove_rec(&mut self.root, cmp_row, scratch) {
+        if Self::remove_rec::<Pk, K>(&mut self.root, pk) {
           self.len -= 1;
-          if self.len > 0 && self.root.rows.is_empty() && !self.root.children.is_empty() {
-            let next_root = if let Some(root) = $ptr::get_mut(&mut self.root) {
-              root.children.pop().expect("collapsed root has one child")
-            } else {
-              $ptr::clone(&self.root.children[0])
-            };
-            self.root = next_root;
+          if self.len == 0 {
+            return None;
           }
-          return true;
+          if self.root.rows.is_empty() && !self.root.children.is_empty() {
+            self.root = match $ptr::try_unwrap(self.root) {
+              Ok(mut root) => root.children.pop().expect("collapsed root has one child"),
+              Err(shared) => $ptr::clone(&shared.children[0]),
+            };
+          }
         }
-        false
+        Some(self)
       }
 
-      fn remove_rec<F>(
-        node_ptr: &mut $ptr<BTreeNode<Row>>,
-        cmp_row: &mut F,
-        scratch: &mut BTreeScratch<Row>,
-      ) -> bool
+      fn remove_rec<Pk, K>(node_ptr: &mut $ptr<BTreeNode<Row>>, pk: &K) -> bool
       where
-        F: FnMut(&Row) -> Ordering,
+        Pk: PrimaryKey<Row>,
+        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
-        match node_ptr.rows.binary_search_by(&mut *cmp_row) {
+        let node = $ptr::make_mut(node_ptr);
+        match node.rows.binary_search_by(|r| {
+          let r_pk = Pk::extract(r);
+          cmp_radix_pair(&*r_pk, pk)
+        }) {
           Ok(idx) => {
-            if node_ptr.children.is_empty() {
-              if let Some(node) = $ptr::get_mut(node_ptr) {
-                scratch.pending_row = Some(node.rows.remove(idx));
-                return true;
-              }
-              scratch.scratch_rows.clear();
-              scratch.scratch_rows.reserve(node_ptr.rows.len() - 1);
-              for r in &node_ptr.rows[..idx] {
-                scratch.scratch_rows.push(r.cheap_clone());
-              }
-              for r in &node_ptr.rows[idx + 1..] {
-                scratch.scratch_rows.push(r.cheap_clone());
-              }
-              let rows = mem::take(&mut scratch.scratch_rows);
-              *node_ptr = $ptr::new(BTreeNode {
-                rows,
-                children: Vec::new(),
-              });
+            if node.children.is_empty() {
+              node.rows.remove(idx);
               return true;
             }
-            if let Some(node) = $ptr::get_mut(node_ptr) {
-              Self::remove_max(
-                &mut node.children[idx],
-                &mut scratch.pending_row,
-                &mut scratch.scratch_rows,
-              );
-              let pred = scratch.pending_row.take().expect("staged predecessor row");
-              let removed = mem::replace(&mut node.rows[idx], pred);
-              scratch.pending_row = Some(removed);
-              if node.children[idx].rows.len() < BTREE_MIN_KEYS {
-                Self::rebalance_child(node, idx, &mut scratch.scratch_rows);
-              }
-              return true;
-            }
-            scratch.pending_node = Some($ptr::clone(&node_ptr.children[idx]));
-            Self::remove_max(
-              scratch.pending_node.as_mut().expect("staged child node"),
-              &mut scratch.pending_row,
-              &mut scratch.scratch_rows,
-            );
-            scratch.scratch_rows.clear();
-            scratch.scratch_rows.reserve(node_ptr.rows.len());
-            for r in &node_ptr.rows[..idx] {
-              scratch.scratch_rows.push(r.cheap_clone());
-            }
-            scratch
-              .scratch_rows
-              .push(scratch.pending_row.take().expect("staged predecessor row"));
-            for r in &node_ptr.rows[idx + 1..] {
-              scratch.scratch_rows.push(r.cheap_clone());
-            }
-            let rows = mem::take(&mut scratch.scratch_rows);
-            let mut children = Vec::with_capacity(node_ptr.children.len());
-            children.extend(node_ptr.children[..idx].iter().map($ptr::clone));
-            children.push(scratch.pending_node.take().expect("staged child node"));
-            children.extend(node_ptr.children[idx + 1..].iter().map($ptr::clone));
-            *node_ptr = $ptr::new(BTreeNode { rows, children });
-            let node = $ptr::get_mut(node_ptr).expect("freshly allocated internal node is unique");
+            let pred = Self::remove_max(&mut node.children[idx]);
+            node.rows[idx] = pred;
             if node.children[idx].rows.len() < BTREE_MIN_KEYS {
-              Self::rebalance_child(node, idx, &mut scratch.scratch_rows);
+              Self::rebalance_child(node, idx);
             }
             true
           }
           Err(idx) => {
-            if node_ptr.children.is_empty() {
+            if node.children.is_empty() {
               return false;
             }
-            let node = make_node_mut(node_ptr, &mut scratch.scratch_rows);
-            let removed = Self::remove_rec(&mut node.children[idx], cmp_row, scratch);
+            let removed = Self::remove_rec::<Pk, K>(&mut node.children[idx], pk);
             if removed && node.children[idx].rows.len() < BTREE_MIN_KEYS {
-              Self::rebalance_child(node, idx, &mut scratch.scratch_rows);
+              Self::rebalance_child(node, idx);
             }
             removed
           }
         }
       }
 
-      fn remove_max(
-        node_ptr: &mut $ptr<BTreeNode<Row>>,
-        pending_row: &mut Option<Row>,
-        scratch_rows: &mut Vec<Row>,
-      ) where
+      fn remove_max(node_ptr: &mut $ptr<BTreeNode<Row>>) -> Row
+      where
         Row: CheapClone,
       {
-        let node = make_node_mut(node_ptr, scratch_rows);
+        let node = $ptr::make_mut(node_ptr);
         if node.children.is_empty() {
-          *pending_row = Some(node.rows.pop().expect("non-empty leaf"));
-          return;
+          return node.rows.pop().expect("non-empty leaf");
         }
         let last_idx = node.children.len() - 1;
-        Self::remove_max(&mut node.children[last_idx], pending_row, scratch_rows);
+        let max_row = Self::remove_max(&mut node.children[last_idx]);
         if node.children[last_idx].rows.len() < BTREE_MIN_KEYS {
-          Self::rebalance_child(node, last_idx, scratch_rows);
+          Self::rebalance_child(node, last_idx);
         }
+        max_row
       }
 
       /// Repairs an underfull child (`rows.len() == BTREE_MIN_KEYS - 1`) by borrowing from an
       /// immediate sibling with surplus rows, or merging two adjacent siblings with their
       /// separator.
-      fn rebalance_child(parent: &mut BTreeNode<Row>, child_idx: usize, scratch_rows: &mut Vec<Row>)
+      fn rebalance_child(parent: &mut BTreeNode<Row>, child_idx: usize)
       where
         Row: CheapClone,
       {
         // Case 1: borrow from left sibling.
         if child_idx > 0 && parent.children[child_idx - 1].rows.len() > BTREE_MIN_KEYS {
-          let _ = make_node_mut(&mut parent.children[child_idx - 1], scratch_rows);
-          let _ = make_node_mut(&mut parent.children[child_idx], scratch_rows);
           let (borrowed_row, borrowed_child) = {
-            let left = $ptr::get_mut(&mut parent.children[child_idx - 1])
-              .expect("left sibling is uniquely owned");
+            let left = $ptr::make_mut(&mut parent.children[child_idx - 1]);
             let row = left.rows.pop().expect("left sibling has surplus rows");
             let child = left.children.pop();
             (row, child)
           };
           let sep = mem::replace(&mut parent.rows[child_idx - 1], borrowed_row);
-          let child =
-            $ptr::get_mut(&mut parent.children[child_idx]).expect("child is uniquely owned");
+          let child = $ptr::make_mut(&mut parent.children[child_idx]);
           child.rows.insert(0, sep);
           if let Some(c) = borrowed_child {
             child.children.insert(0, c);
@@ -508,11 +376,8 @@ macro_rules! define_btree {
         if child_idx + 1 < parent.children.len()
           && parent.children[child_idx + 1].rows.len() > BTREE_MIN_KEYS
         {
-          let _ = make_node_mut(&mut parent.children[child_idx + 1], scratch_rows);
-          let _ = make_node_mut(&mut parent.children[child_idx], scratch_rows);
           let (borrowed_row, borrowed_child) = {
-            let right = $ptr::get_mut(&mut parent.children[child_idx + 1])
-              .expect("right sibling is uniquely owned");
+            let right = $ptr::make_mut(&mut parent.children[child_idx + 1]);
             let row = right.rows.remove(0);
             let child = if right.children.is_empty() {
               None
@@ -522,8 +387,7 @@ macro_rules! define_btree {
             (row, child)
           };
           let sep = mem::replace(&mut parent.rows[child_idx], borrowed_row);
-          let child =
-            $ptr::get_mut(&mut parent.children[child_idx]).expect("child is uniquely owned");
+          let child = $ptr::make_mut(&mut parent.children[child_idx]);
           child.rows.push(sep);
           if let Some(c) = borrowed_child {
             child.children.push(c);
@@ -537,37 +401,23 @@ macro_rules! define_btree {
         } else {
           (0, 1)
         };
-        let _ = make_node_mut(&mut parent.children[left_idx], scratch_rows);
-        if $ptr::get_mut(&mut parent.children[right_idx]).is_some() {
-          let sep = parent.rows.remove(left_idx);
-          let mut right_ptr = parent.children.remove(right_idx);
-          let right = $ptr::get_mut(&mut right_ptr).expect("right sibling is uniquely owned");
-          let right_rows = mem::take(&mut right.rows);
-          let right_children = mem::take(&mut right.children);
-          let left =
-            $ptr::get_mut(&mut parent.children[left_idx]).expect("left sibling is uniquely owned");
-          left.rows.push(sep);
-          left.rows.extend(right_rows);
-          left.children.extend(right_children);
-        } else {
-          scratch_rows.clear();
-          scratch_rows.reserve(parent.children[right_idx].rows.len());
-          for r in &parent.children[right_idx].rows {
-            scratch_rows.push(r.cheap_clone());
+        let sep = parent.rows.remove(left_idx);
+        let right_ptr = parent.children.remove(right_idx);
+        let left = $ptr::make_mut(&mut parent.children[left_idx]);
+        left.rows.push(sep);
+        match $ptr::try_unwrap(right_ptr) {
+          Ok(right) => {
+            left.rows.extend(right.rows);
+            left.children.extend(right.children);
           }
-          let right_rows = mem::take(scratch_rows);
-          let right_children: Vec<_> = parent.children[right_idx]
-            .children
-            .iter()
-            .map($ptr::clone)
-            .collect();
-          let sep = parent.rows.remove(left_idx);
-          let _shared_right = parent.children.remove(right_idx);
-          let left =
-            $ptr::get_mut(&mut parent.children[left_idx]).expect("left sibling is uniquely owned");
-          left.rows.push(sep);
-          left.rows.extend(right_rows);
-          left.children.extend(right_children);
+          Err(shared) => {
+            left
+              .rows
+              .extend(shared.rows.iter().map(CheapClone::cheap_clone));
+            left
+              .children
+              .extend(shared.children.iter().map($ptr::clone));
+          }
         }
       }
 

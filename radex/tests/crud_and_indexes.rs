@@ -1361,8 +1361,8 @@ fn custom_index_without_clean_validation_reuses_same_txn_across_validate_and_app
 
     fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &SimpleRow) {}
 
-    fn commit(txn: &mut Self::Txn) -> Self {
-      txn.owner.clone()
+    fn commit(txn: Self::Txn) -> Self {
+      txn.owner
     }
 
     #[cfg(feature = "watch")]
@@ -1636,7 +1636,7 @@ fn interrupted_bulk_delete_invalidates_table_txn_on_both_backends() {
     fn remove(_txn: &mut Self::Txn, _pk: &[char], old: &GuardRow) {
       let _ = old.sec.borrow_mut();
     }
-    fn commit(_txn: &mut Self::Txn) -> Self {
+    fn commit(_txn: Self::Txn) -> Self {
       Self
     }
     #[cfg(feature = "watch")]
@@ -1881,8 +1881,8 @@ fn custom_index_receives_owned_pk_without_holding_extractor_guard() {
       txn.calls.set(txn.calls.get() + 1);
     }
 
-    fn commit(txn: &mut Self::Txn) -> Self {
-      txn.clone()
+    fn commit(txn: Self::Txn) -> Self {
+      txn
     }
 
     #[cfg(feature = "watch")]
@@ -1929,4 +1929,113 @@ fn custom_index_receives_owned_pk_without_holding_extractor_guard() {
   assert_eq!(utx.clear(), 1);
   assert!(utx.commit().is_empty());
   assert_eq!(non_clean_calls.get(), 5);
+}
+
+#[test]
+fn multi_index_deduplicates_duplicate_keys_on_insert_update_and_remove() {
+  #[derive(Debug)]
+  struct DupTagRow {
+    id: u64,
+    tags: Vec<String>,
+  }
+
+  type DupTagArc = Arc<DupTagRow>;
+
+  struct DupTagPk;
+  impl PrimaryKey<DupTagArc> for DupTagPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &DupTagArc) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  struct DupTags;
+  impl MultiKeyExtractor<DupTagArc> for DupTags {
+    const NAME: &'static str = "dup.tags";
+    type Key = str;
+    type Ref<'a> = &'a str;
+    type Iter<'a> = core::iter::Map<core::slice::Iter<'a, String>, fn(&'a String) -> &'a str>;
+    fn extract(row: &DupTagArc) -> Self::Iter<'_> {
+      row.tags.iter().map(String::as_str as fn(&String) -> &str)
+    }
+  }
+
+  let mk_row = |id: u64, tags: Vec<String>| Arc::new(DupTagRow { id, tags });
+
+  // Small key set (<= 16) with duplicates, plus large key set (> 16) with duplicates.
+  let small_dup = alloc::vec![
+    String::from("a"),
+    String::from("b"),
+    String::from("a"),
+    String::from("b"),
+    String::from("c"),
+  ];
+  let mut large_dup = Vec::new();
+  for i in 0..24u32 {
+    large_dup.push(format!("k{:02}", i % 10));
+  }
+  let mut large_dup_next = Vec::new();
+  for i in 5..30u32 {
+    large_dup_next.push(format!("k{:02}", i % 12));
+  }
+
+  // Sync Table + MultiIndex
+  let tbl = Table::<DupTagArc, DupTagPk, MultiIndex<DupTagArc, DupTags>>::new();
+  let mut tx = tbl.txn();
+  tx.insert(mk_row(1, small_dup.clone())).unwrap();
+  tx.insert(mk_row(2, large_dup.clone())).unwrap();
+  let snap1 = tx.commit();
+  assert_eq!(snap1.indexes().len(), 13); // 3 small ("a","b","c") + 10 large ("k00".."k09")
+  assert_eq!(snap1.indexes().count_exact("a"), 1);
+  assert_eq!(snap1.indexes().count_exact("k00"), 1);
+
+  let mut tx = snap1.txn();
+  // Update small with duplicates -> small with different duplicates; update large -> large.
+  tx.insert(mk_row(
+    1,
+    alloc::vec![String::from("b"), String::from("d"), String::from("d")],
+  ))
+  .unwrap();
+  tx.insert(mk_row(2, large_dup_next.clone())).unwrap();
+  let snap2 = tx.commit();
+  assert_eq!(snap2.indexes().count_exact("a"), 0);
+  assert_eq!(snap2.indexes().count_exact("b"), 1);
+  assert_eq!(snap2.indexes().count_exact("c"), 0);
+  assert_eq!(snap2.indexes().count_exact("d"), 1);
+  assert_eq!(snap2.indexes().count_exact("k10"), 1);
+  assert_eq!(snap2.indexes().count_exact("k11"), 1);
+
+  let mut tx = snap2.txn();
+  assert!(tx.remove(&1u64).is_some());
+  assert!(tx.remove(&2u64).is_some());
+  let snap3 = tx.commit();
+  assert!(snap3.indexes().is_empty());
+
+  // Unsync Table + unsync::MultiIndex
+  let utbl = unsync::Table::<DupTagArc, DupTagPk, unsync::MultiIndex<DupTagArc, DupTags>>::new();
+  let mut utx = utbl.txn();
+  utx.insert(mk_row(1, small_dup)).unwrap();
+  utx.insert(mk_row(2, large_dup)).unwrap();
+  let usnap1 = utx.commit();
+  assert_eq!(usnap1.indexes().len(), 13);
+  assert_eq!(usnap1.indexes().count_exact("a"), 1);
+
+  let mut utx = usnap1.txn();
+  utx
+    .insert(mk_row(
+      1,
+      alloc::vec![String::from("b"), String::from("d"), String::from("d")],
+    ))
+    .unwrap();
+  utx.insert(mk_row(2, large_dup_next)).unwrap();
+  let usnap2 = utx.commit();
+  assert_eq!(usnap2.indexes().count_exact("a"), 0);
+  assert_eq!(usnap2.indexes().count_exact("d"), 1);
+  assert_eq!(usnap2.indexes().count_exact("k11"), 1);
+
+  let mut utx = usnap2.txn();
+  assert!(utx.remove(&1u64).is_some());
+  assert!(utx.remove(&2u64).is_some());
+  assert!(utx.commit().indexes().is_empty());
 }

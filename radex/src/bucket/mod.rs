@@ -112,8 +112,18 @@ impl<Row> Bucket<Row> {
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
+    self.insert_key::<Pk, _>(pk.as_query_key(), row)
+  }
+
+  #[inline]
+  pub(crate) fn insert_key<Pk, K>(self, pk: &K, row: Row) -> Self
+  where
+    Pk: PrimaryKey<Row>,
+    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+    Row: CheapClone,
+  {
     Self {
-      core: self.core.insert::<Pk, Q>(pk, row),
+      core: self.core.insert::<Pk, K>(pk, row),
     }
   }
 
@@ -126,77 +136,17 @@ impl<Row> Bucket<Row> {
     Q: QueryKey<Pk::Key> + ?Sized,
     Row: CheapClone,
   {
-    self.core.remove::<Pk, Q>(pk).map(|core| Self { core })
+    self.remove_key::<Pk, _>(pk.as_query_key())
   }
 
   #[inline]
-  pub(crate) fn contains_pk<Pk>(&self, pk: &[<Pk::Key as RadixKey>::Owned]) -> bool
+  pub(crate) fn remove_key<Pk, K>(self, pk: &K) -> Option<Self>
   where
     Pk: PrimaryKey<Row>,
-  {
-    self.core.contains_pk::<Pk>(pk)
-  }
-}
-
-pub(crate) struct BucketScratch<Row> {
-  core: sync_core::BucketScratchCore<Row>,
-}
-
-impl<Row> BucketScratch<Row> {
-  #[inline]
-  pub(crate) const fn new() -> Self {
-    Self {
-      core: sync_core::BucketScratchCore::new(),
-    }
-  }
-
-  #[inline]
-  pub(crate) fn set_bucket(&mut self, bucket: Bucket<Row>) {
-    self.core.set_bucket(bucket.core);
-  }
-
-  #[inline]
-  pub(crate) fn take_bucket(&mut self) -> Option<Bucket<Row>> {
-    self.core.take_bucket().map(|core| Bucket { core })
-  }
-
-  #[inline]
-  pub(crate) fn push_deferred_bucket(&mut self, bucket: Bucket<Row>) {
-    self.core.push_deferred_bucket(bucket.core);
-  }
-
-  #[inline]
-  pub(crate) fn insert_in_place<Pk>(
-    &mut self,
-    pk: &[<Pk::Key as RadixKey>::Owned],
-    row: &Row,
-  ) -> Option<Row>
-  where
-    Pk: PrimaryKey<Row>,
+    K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
     Row: CheapClone,
   {
-    self.core.insert_in_place::<Pk>(pk, row)
-  }
-
-  #[inline]
-  pub(crate) fn remove_in_place<Pk>(&mut self, pk: &[<Pk::Key as RadixKey>::Owned]) -> Option<Row>
-  where
-    Pk: PrimaryKey<Row>,
-    Row: CheapClone,
-  {
-    self.core.remove_in_place::<Pk>(pk)
-  }
-
-  #[cfg(feature = "std")]
-  #[inline]
-  pub(crate) fn is_empty(&self) -> bool {
-    self.core.is_empty()
-  }
-
-  #[cfg(feature = "std")]
-  #[inline]
-  pub(crate) fn drop_isolated(&mut self, first_panic: &mut Option<crate::PanicPayload>) {
-    self.core.drop_isolated(first_panic);
+    self.core.remove::<Pk, K>(pk).map(|core| Self { core })
   }
 }
 

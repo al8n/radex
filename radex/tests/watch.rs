@@ -94,10 +94,10 @@ impl Schema for WatchSchema {
     }
   }
 
-  fn commit(txn: &mut Self::Txn) -> Self {
+  fn commit(txn: Self::Txn) -> Self {
     Self {
-      entries: Table::commit_table(&mut txn.entries),
-      other: Table::commit_table(&mut txn.other),
+      entries: Table::commit_table(txn.entries),
+      other: Table::commit_table(txn.other),
     }
   }
 
@@ -396,9 +396,9 @@ fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
       }
     }
 
-    fn commit(txn: &mut Self::Txn) -> Self {
+    fn commit(txn: Self::Txn) -> Self {
       Self {
-        entries: unsync::Table::commit_table(&mut txn.entries),
+        entries: unsync::Table::commit_table(txn.entries),
       }
     }
 
@@ -542,9 +542,9 @@ fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
       }
     }
 
-    fn commit(txn: &mut Self::Txn) -> Self {
+    fn commit(txn: Self::Txn) -> Self {
       Self {
-        entries: Table::commit_table(&mut txn.entries),
+        entries: Table::commit_table(txn.entries),
         generation: Arc::new(()),
       }
     }
@@ -906,7 +906,7 @@ fn sync_watch_index_empty_epoch_preserved_after_net_empty_commit() {
     let mut multi_all = snap0.entries.indexes().2.watch_all().changed();
 
     // Insert and remove back to empty within one transaction on Arc-backed rows so every index
-    // rebounds through its retained-root path and commits empty -> empty.
+    // commits empty -> empty and preserves its empty watch epoch.
     {
       let mut tx = db.write();
       tx.entries
