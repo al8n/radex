@@ -3242,15 +3242,20 @@ fn sync_commit_skips_index_clone_and_unlocks_before_dropping_rows_on_index_commi
     struct ReentrantRow {
       id: u64,
       db: Weak<radex::sync::Radex<ClonePanicIdxSchema>>,
+      panic_on_clone: Arc<AtomicBool>,
       drops: Arc<AtomicUsize>,
     }
 
     impl Drop for ReentrantRow {
       fn drop(&mut self) {
         if let Some(db) = self.db.upgrade() {
-          // Deadlocks if triggered while the outer writer mutex is still held.
+          // Temporarily disarm `panic_on_clone` only for this post-unlock `db.write()` probe
+          // (which calls `Schema::begin` -> `Idx::clone`), while keeping it armed throughout the
+          // outer commit's critical section. Deadlocks if triggered under the writer mutex.
+          let prev = self.panic_on_clone.swap(false, Ordering::SeqCst);
           let tx = db.write();
           tx.abort();
+          self.panic_on_clone.store(prev, Ordering::SeqCst);
         }
         self.drops.fetch_add(1, Ordering::SeqCst);
       }
@@ -3381,6 +3386,7 @@ fn sync_commit_skips_index_clone_and_unlocks_before_dropping_rows_on_index_commi
       Arc::new(ReentrantRow {
         id,
         db: Arc::downgrade(&db),
+        panic_on_clone: Arc::clone(&panic_on_clone),
         drops: Arc::clone(&drops),
       })
     };
