@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Breaking Changes
 
 - Raised MSRV to Rust `1.100` to adopt the stabilized `core::alloc::Allocator` API.
-- Upgraded `iradix` to `0.4`, removed the obsolete `triomphe` feature, and separated independent
+- Upgraded `iradix` to `0.5`, removed the obsolete `triomphe` feature, and separated independent
   `std` and `alloc` feature tiers.
 - Replaced `arc-swap` with epoch-based reclamation (`sdd 4.x`) inside `radex::sync::Radex` (with
   zero `sdd` types exposed in `radex`'s public API):
@@ -29,13 +29,18 @@ All notable changes to this project will be documented in this file.
   all `Bucket` tiers (`Single`, `Small`, and `Tree`) with zero hidden `Global` allocations.
 - Preserved generic parameter defaults (such as `<A: Allocator = Global>`) on generated `*Txn`
   structs in `#[derive(Schema)]` and `#[derive(TableIndex)]`.
+- Re-exported `iradix::BorrowedKey` and `iradix::BorrowedKeyIter` at the crate root, adopted
+  `iradix 0.5`'s `Clone`/`Debug` and specialized `size_hint`/`count`/`last`/`fold`/`rfold`
+  iterator methods across `RowIter`, `BucketedIter`, `ExactBucketIter`, and `BucketIter`, added
+  `TableTxn::last()`, and implemented `IntoIterator` for `&Table`, `&TableTxn`, `&UniqueIndex`,
+  `&SecondaryIndex`, and `&MultiIndex` (both `sync` and `unsync`).
 - Added a head-to-head `sdd` vs `arc-swap` multi-threaded Criterion benchmark (`sdd_vs_arc_swap`).
 
 ### Changed
 
 - Eliminated clone-then-reallocate on shared `Small` bucket copy-on-write mutations by
   pre-sizing the replacement vector in a single pass.
-- Switched index-free `TableTxn::remove_where` exact-node deletions to `iradix 0.4`'s
+- Switched index-free `TableTxn::remove_where` exact-node deletions to `iradix 0.5`'s
   non-cloning `delete_exact`.
 
 ## [0.1.0]

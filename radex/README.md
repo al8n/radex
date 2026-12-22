@@ -60,7 +60,10 @@ S (user-defined Schema struct)
 - **Zero key encoding via native `iradix::RadixKey` + `Bucket<Row, A>`.** Every primary, unique,
   secondary, and multi-value index walks native `RadixKey` components directly—zero byte
   serialization, zero delimiter escaping, and zero extra container allocation for single-row
-  buckets (`Bucket::single(row)` / `Bucket::single_in(row, alloc)`).
+  buckets (`Bucket::single(row)` / `Bucket::single_in(row, alloc)`). Built on `iradix 0.5` with
+  re-exported `BorrowedKey` / `BorrowedKeyIter`, forwarding `RadixKey` impls (`&K`, `&mut K`,
+  `Box<K, A>`, `Arc<K>`, `Rc<K>`, `Cow<'_, K>`), `Clone`/`Debug` iterators, and `IntoIterator`
+  across tables and indexes.
 - **Lock-free EBR reads & multi-table atomic transactions.** `sync::Radex::read()` pins the live
   snapshot in a `ReadGuard<'_, S>` with zero root reference-count atomics for hot short reads;
   `sync::Radex::snapshot()` returns an `O(1)` owned `Snapshot<S>` for long-lived or cross-`.await`
