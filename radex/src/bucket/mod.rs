@@ -16,6 +16,7 @@ pub(crate) const TREE_DEMOTE_THRESHOLD: usize = 16;
 
 #[macro_use]
 mod btree;
+mod ptr;
 #[macro_use]
 mod storage;
 
