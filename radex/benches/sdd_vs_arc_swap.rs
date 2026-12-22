@@ -264,25 +264,30 @@ mod suite {
     }
   }
 
-  fn spawn_workers<H, F>(
-    holder: &Arc<H>,
-    sync: &Arc<PoolSync>,
+  #[derive(Clone, Copy)]
+  struct WorkerConfig {
     threads: usize,
-    keys: [u64; PROBE_LEN],
     reads_per_iter: usize,
     stride: usize,
     track_remaining: bool,
+  }
+
+  fn spawn_workers<H, F>(
+    holder: &Arc<H>,
+    sync: &Arc<PoolSync>,
+    keys: [u64; PROBE_LEN],
+    cfg: WorkerConfig,
     read_op: F,
   ) -> Vec<JoinHandle<()>>
   where
     H: Send + Sync + 'static,
     F: Fn(&H, u64) -> u64 + Copy + Send + 'static,
   {
-    let mut handles = Vec::with_capacity(threads);
-    for tid in 0..threads {
+    let mut handles = Vec::with_capacity(cfg.threads);
+    for tid in 0..cfg.threads {
       let holder = Arc::clone(holder);
       let sync = Arc::clone(sync);
-      let offset = (tid * stride) & (PROBE_LEN - 1);
+      let offset = (tid * cfg.stride) & (PROBE_LEN - 1);
 
       handles.push(thread::spawn(move || {
         let mut guard = PanicSignalGuard::new(&sync);
@@ -304,14 +309,14 @@ mod suite {
             state.iters
           };
 
-          let total_ops = iters.saturating_mul(reads_per_iter as u64);
+          let total_ops = iters.saturating_mul(cfg.reads_per_iter as u64);
           let mut acc = 0u64;
           for step in 0..total_ops {
             let key = keys[((step as usize).wrapping_add(offset)) & (PROBE_LEN - 1)];
             acc = acc.wrapping_add(read_op(&holder, key));
           }
           black_box(acc);
-          if track_remaining {
+          if cfg.track_remaining {
             sync.readers_remaining.fetch_sub(1, Ordering::AcqRel);
           }
 
@@ -342,11 +347,13 @@ mod suite {
       let handles = spawn_workers(
         &holder,
         &sync,
-        threads,
         keys,
-        MT_READS_PER_ITER,
-        37,
-        false,
+        WorkerConfig {
+          threads,
+          reads_per_iter: MT_READS_PER_ITER,
+          stride: 37,
+          track_remaining: false,
+        },
         read_op,
       );
       Self { sync, handles }
@@ -401,11 +408,13 @@ mod suite {
       let handles = spawn_workers(
         &holder,
         &sync,
-        readers,
         reader_keys,
-        MIXED_READS_PER_ITER,
-        53,
-        true,
+        WorkerConfig {
+          threads: readers,
+          reads_per_iter: MIXED_READS_PER_ITER,
+          stride: 53,
+          track_remaining: true,
+        },
         read_op,
       );
       Self {

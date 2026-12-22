@@ -87,7 +87,7 @@ fn concurrent_readers_observe_whole_snapshots() {
             guard.0
           } else {
             let snap = root.snapshot();
-            assert_eq!((*snap).1, (*snap).0.to_string());
+            assert_eq!(snap.1, (*snap).0.to_string());
             (*snap).0
           };
           assert!(seen >= last);
