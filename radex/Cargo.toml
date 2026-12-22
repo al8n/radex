@@ -15,7 +15,7 @@ bench = false
 
 [features]
 default = ["std"]
-std = ["alloc", "cheap-clone/std", "iradix/std", "dep:arc-swap"]
+std = ["alloc", "cheap-clone/std", "iradix/std", "dep:sdd"]
 alloc = ["cheap-clone/alloc", "iradix/alloc"]
 watch = ["iradix/watch", "radex-derive?/watch"]
 future = ["watch", "iradix/future"]
@@ -27,10 +27,11 @@ derive = ["dep:radex-derive"]
 [dependencies]
 cheap-clone.workspace = true
 iradix.workspace = true
-arc-swap = { workspace = true, optional = true }
 radex-derive = { workspace = true, optional = true }
+sdd = { workspace = true, optional = true }
 
 [dev-dependencies]
+arc-swap.workspace = true
 criterion = "0.8"
 tokio.workspace = true
 

@@ -16,6 +16,7 @@ iradix = { version = "0.3", default-features = false, features = ["alloc"] }
 proc-macro2 = "1"
 quote = "1"
 radex-derive = { version = "0.1", path = "radex-derive" }
+sdd = "4"
 syn = { version = "2", features = ["full"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
 
