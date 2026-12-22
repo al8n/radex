@@ -28,24 +28,26 @@ Instead of flattening every index key into null-terminated byte slices with runt
 `dyn Any` downcasting, `radex` builds directly on `iradix::RadixKey` so schemas, tables, primary
 keys, secondary indexes, and multi-value indexes remain strongly typed and zero-copy on reads.
 
-> **Status:** Core foundation implemented — zero-encoding `Bucket`, two-phase atomic `TableIndex`,
-> ownership-preserving `InsertError`, `QueryKey`, `sync`/`unsync` MVCC transactions, watches, and
-> `radex-derive` (`#[derive(Schema)]`, `#[derive(TableIndex)]`). APIs are still pre-1.0.
+> **Status:** Core foundation implemented — zero-encoding allocator-aware `Bucket`, two-phase
+> atomic `TableIndex`, ownership-preserving `InsertError`, `QueryKey`, EBR-backed `sync::Radex`
+> (`ReadGuard` + `Snapshot`), single-threaded `unsync::Radex`, reactive watches, custom
+> `core::alloc::Allocator` support, and `radex-derive` (`#[derive(Schema)]`,
+> `#[derive(TableIndex)]`). Requires Rust 1.100+. APIs are still pre-1.0.
 
 ## Architecture
 
 ```text
-Radex<S: Schema>
-├── state: ArcSwap<S>              (wait-free O(1) multi-table snapshots)
-└── writer: Mutex<()>              (single active writer; RAII abort on Drop)
+Radex<S>
+├── state: EBR atomic snapshot root   (zero-refcount ReadGuard<'_, S> + O(1) owned Snapshot<S>)
+└── writer: Mutex<()>                 (single active writer; RAII abort on Drop)
 
 S (user-defined Schema struct)
-├── users: Table<Arc<User>, UserId, UserIndexes>
-│    ├── primary: Radix<PkC, Arc<User>>
+├── users: Table<Arc<User>, UserId, UserIndexes, A = Global>
+│    ├── primary: Radix<PkC, Arc<User>, A>
 │    └── indexes: UserIndexes
-│         ├── email: UniqueIndex<Arc<User>, EmailKey>
-│         └── tags:  MultiIndex<Arc<User>, TagKey>      (Radix<TagC, Bucket<Arc<User>>>)
-└── orders: Table<Order, OrderId>                       (Copy/CheapClone row stored inline!)
+│         ├── email: UniqueIndex<Arc<User>, EmailKey, A>
+│         └── tags:  MultiIndex<Arc<User>, TagKey, A>   (Radix<TagC, Bucket<Arc<User>, A>, A>)
+└── orders: Table<Order, OrderId, (), A = Global>       (Copy/CheapClone row stored inline!)
 ```
 
 ## Highlights
@@ -54,14 +56,20 @@ S (user-defined Schema struct)
   string table names, no `Box<dyn Any>` downcasts, and compile-time primary-key uniqueness.
 - **Zero forced `Arc` via [`cheap-clone`](https://github.com/al8n/cheap-clone).** `Copy` and
   `CheapClone` rows live inline inside tries and single-row buckets with zero extra heap
-  allocation; heap-heavy rows opt into `Arc<T>`, `Rc<T>`, or `triomphe::Arc<T>`.
-- **Zero key encoding via native `iradix::RadixKey` + `Bucket<Row>`.** Every primary, unique,
+  allocation; heap-heavy rows opt into `Arc<T>` or `Rc<T>`.
+- **Zero key encoding via native `iradix::RadixKey` + `Bucket<Row, A>`.** Every primary, unique,
   secondary, and multi-value index walks native `RadixKey` components directly—zero byte
   serialization, zero delimiter escaping, and zero extra container allocation for single-row
-  buckets (`Bucket::single(row)`).
-- **O(1) snapshots & multi-table atomic transactions.** Reads load an immutable `Arc<S>` snapshot
-  without blocking writers; writes build lazy per-table transactions and publish atomically via
+  buckets (`Bucket::single(row)` / `Bucket::single_in(row, alloc)`).
+- **Lock-free EBR reads & multi-table atomic transactions.** `sync::Radex::read()` pins the live
+  snapshot in a `ReadGuard<'_, S>` with zero root reference-count atomics for hot short reads;
+  `sync::Radex::snapshot()` returns an `O(1)` owned `Snapshot<S>` for long-lived or cross-`.await`
+  reads. Writes build lazy per-table transactions and publish atomically via
   **commit → publish → notify**.
+- **Custom `core::alloc::Allocator` support (Rust 1.100+).** `Table`, `Bucket`, `UniqueIndex`,
+  `SecondaryIndex`, and `MultiIndex` (`sync` and `unsync`) accept `A: Allocator = Global` with
+  `new_in` / `with_indexes_in` and `allocator(&self) -> &A`, propagating custom allocators through
+  tries, buckets, and transaction scratch buffers with zero hidden `Global` allocations.
 - **Reactive watches (optional).** Reuses `iradix`'s `watch` / `future` (`event-listener` +
   `agnostic-lite`) so watchers wake only after a winning snapshot publication.
 - **`no_std` + `alloc` core.** Core key, index, table, schema, and single-threaded `unsync::Radex`
@@ -69,16 +77,18 @@ S (user-defined Schema struct)
 
 ## Installation
 
+Requires Rust **1.100** or newer.
+
 ```toml
 [dependencies]
-radex = "0.1"
+radex = "0.2"
 ```
 
 For `no_std` (heap required):
 
 ```toml
 [dependencies]
-radex = { version = "0.1", default-features = false, features = ["alloc"] }
+radex = { version = "0.2", default-features = false, features = ["alloc"] }
 ```
 
 ## License
