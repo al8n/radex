@@ -348,9 +348,12 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       #[cfg(feature = "watch")]
       notify_fields.push(quote! {
         #(#cfgs)*
-        __radex_notify.run(|| {
-          <#fty as #priv_mod::SchemaTable>::notify_table_changes_since(&self.#fident, &old.#fident);
-        });
+        |__radex_cur, __radex_old| {
+          <#fty as #priv_mod::SchemaTable>::notify_table_changes_since(
+            &__radex_cur.#fident,
+            &__radex_old.#fident,
+          );
+        },
       });
     }
   }
@@ -358,11 +361,12 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   #[cfg(feature = "watch")]
   let watch_impl = quote! {
     #[inline]
-    #[allow(unused_variables, unused_mut)]
+    #[allow(unused_variables)]
     fn notify_changes_since(&self, old: &Self) {
-      let mut __radex_notify = #priv_mod::NotifyFanout::new();
-      #(#notify_fields)*
-      __radex_notify.finish();
+      let __radex_hooks: &[fn(&Self, &Self)] = &[
+        #(#notify_fields)*
+      ];
+      #priv_mod::notify_fanout(self, old, __radex_hooks);
     }
   };
   #[cfg(not(feature = "watch"))]
@@ -644,12 +648,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[cfg(feature = "watch")]
       notify_stmts.push(quote! {
         #(#cfgs)*
-        __radex_notify.run(|| {
+        |__radex_cur, __radex_old| {
           <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::notify_changes_since(
-            &self.#fident,
-            &old.#fident,
+            &__radex_cur.#fident,
+            &__radex_old.#fident,
           );
-        });
+        },
       });
     }
   }
@@ -657,11 +661,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   #[cfg(feature = "watch")]
   let watch_impl = quote! {
     #[inline]
-    #[allow(unused_variables, unused_mut)]
+    #[allow(unused_variables)]
     fn notify_changes_since(&self, old: &Self) {
-      let mut __radex_notify = #priv_mod::NotifyFanout::new();
-      #(#notify_stmts)*
-      __radex_notify.finish();
+      let __radex_hooks: &[fn(&Self, &Self)] = &[
+        #(#notify_stmts)*
+      ];
+      #priv_mod::notify_fanout(self, old, __radex_hooks);
     }
   };
   #[cfg(not(feature = "watch"))]

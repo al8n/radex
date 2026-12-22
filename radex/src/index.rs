@@ -578,9 +578,10 @@ macro_rules! impl_table_index_tuple {
       #[cfg(feature = "watch")]
       #[inline]
       fn notify_changes_since(&self, old: &Self) {
-        let mut fanout = crate::__private::NotifyFanout::new();
-        $(fanout.run(|| self.$idx.notify_changes_since(&old.$idx));)+
-        fanout.finish();
+        let hooks: &[fn(&Self, &Self)] = &[
+          $(|cur, prev| cur.$idx.notify_changes_since(&prev.$idx),)+
+        ];
+        crate::__private::notify_fanout(self, old, hooks);
       }
     }
   };

@@ -1030,7 +1030,6 @@ fn sync_watch_index_empty_epoch_preserved_after_net_empty_commit() {
   assert!(is_ready(&mut multi_all));
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn notify_fanout_notifies_later_tables_and_indexes_after_first_hook_panics() {
   use radex::{Error, TableIndex};
@@ -1128,52 +1127,115 @@ fn notify_fanout_notifies_later_tables_and_indexes_after_first_hook_panics() {
     }
 
     #[derive(Clone, Default, radex::Schema)]
-    struct FanoutSchema {
+    struct SinglePanicSchema {
       first: PanickingTable,
+      entries: Table<EntryRow, EntryId, UniqueIndex<EntryRow, EntryCode>>,
+    }
+
+    #[derive(Clone, Default, radex::Schema)]
+    struct DerivedIdxOnlySchema {
       entries: Table<EntryRow, EntryId, DerivedFanoutIdx>,
     }
 
-    // Sync Radex: first table panics in notify, yet `entries` primary + `code` watches still fire
-    // before deferred callbacks run!
-    let sdb = radex::sync::Radex::<FanoutSchema>::default();
-    let snap0 = sdb.read();
-    let mut w_tbl = snap0.entries.watch("s-1").changed();
-    let mut w_idx = snap0.entries.indexes().code.watch("sc-1").changed();
-    let deferred_saw_fired = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
-    let deferred_flag = Arc::clone(&deferred_saw_fired);
-    let w_check = snap0.entries.indexes().code.watch("sc-1");
-
-    let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      let mut tx = sdb.write();
-      tx.entries.insert(entry("s-1", "sc-1", "g1", &[])).unwrap();
+    // Unsync Radex (runs under both `std` and `no_std + alloc + watch + derive`):
+    // 2a. First derived Schema table panics -> later table's primary + index watches still fire
+    //     and deferred callbacks still run after watch notification.
+    let udb_single = unsync::Radex::<SinglePanicSchema>::default();
+    let usnap_s0 = udb_single.snapshot();
+    let mut uw_s_tbl = usnap_s0.entries.watch("us-1").changed();
+    let mut uw_s_idx = usnap_s0.entries.indexes().watch("usc-1").changed();
+    let u_defer_saw = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let u_defer_flag = Arc::clone(&u_defer_saw);
+    let uw_check = usnap_s0.entries.indexes().watch("usc-1");
+    let ures_s = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = udb_single.write();
+      tx.entries
+        .insert(entry("us-1", "usc-1", "g1", &[]))
+        .unwrap();
       tx.defer(move || {
-        deferred_flag.store(watch_fired(w_check), core::sync::atomic::Ordering::SeqCst);
+        u_defer_flag.store(watch_fired(uw_check), core::sync::atomic::Ordering::SeqCst);
       });
       tx.commit();
     }));
     assert_eq!(
-      sres.unwrap_err().downcast_ref::<&str>(),
+      ures_s.unwrap_err().downcast_ref::<&str>(),
       Some(&"first-table-notify-boom")
     );
-    assert!(is_ready(&mut w_tbl));
-    assert!(is_ready(&mut w_idx));
-    assert!(deferred_saw_fired.load(core::sync::atomic::Ordering::SeqCst));
+    assert!(is_ready(&mut uw_s_tbl));
+    assert!(is_ready(&mut uw_s_idx));
+    assert!(u_defer_saw.load(core::sync::atomic::Ordering::SeqCst));
 
-    // Unsync Radex: same fan-out guarantee across derived Schema & TableIndex.
-    let udb = unsync::Radex::<FanoutSchema>::default();
-    let usnap0 = udb.snapshot();
-    let mut uw_tbl = usnap0.entries.watch("u-1").changed();
-    let mut uw_idx = usnap0.entries.indexes().code.watch("uc-1").changed();
-    let ures = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      let mut tx = udb.write();
-      tx.entries.insert(entry("u-1", "uc-1", "g1", &[])).unwrap();
+    // 2b. First derived TableIndex field panics -> later field's watch still fires on both `std`
+    //     and `no_std + alloc + watch + derive`.
+    let udb_idx = unsync::Radex::<DerivedIdxOnlySchema>::default();
+    let usnap_i0 = udb_idx.snapshot();
+    let mut uw_i_tbl = usnap_i0.entries.watch("ui-1").changed();
+    let mut uw_i_idx = usnap_i0.entries.indexes().code.watch("uic-1").changed();
+    let ures_i = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut tx = udb_idx.write();
+      tx.entries
+        .insert(entry("ui-1", "uic-1", "g1", &[]))
+        .unwrap();
       tx.commit();
     }));
     assert_eq!(
-      ures.unwrap_err().downcast_ref::<&str>(),
-      Some(&"first-table-notify-boom")
+      ures_i.unwrap_err().downcast_ref::<&str>(),
+      Some(&"index-notify-boom")
     );
-    assert!(is_ready(&mut uw_tbl));
-    assert!(is_ready(&mut uw_idx));
+    assert!(is_ready(&mut uw_i_tbl));
+    assert!(is_ready(&mut uw_i_idx));
+
+    // Multi-panic nested Schema + TableIndex fan-out requires `catch_unwind` (`std` feature).
+    #[cfg(feature = "std")]
+    {
+      #[derive(Clone, Default, radex::Schema)]
+      struct FanoutSchema {
+        first: PanickingTable,
+        entries: Table<EntryRow, EntryId, DerivedFanoutIdx>,
+      }
+
+      // Sync Radex: first table panics in notify, yet `entries` primary + `code` watches still fire
+      // before deferred callbacks run!
+      let sdb = radex::sync::Radex::<FanoutSchema>::default();
+      let snap0 = sdb.read();
+      let mut w_tbl = snap0.entries.watch("s-1").changed();
+      let mut w_idx = snap0.entries.indexes().code.watch("sc-1").changed();
+      let deferred_saw_fired = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+      let deferred_flag = Arc::clone(&deferred_saw_fired);
+      let w_check = snap0.entries.indexes().code.watch("sc-1");
+
+      let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut tx = sdb.write();
+        tx.entries.insert(entry("s-1", "sc-1", "g1", &[])).unwrap();
+        tx.defer(move || {
+          deferred_flag.store(watch_fired(w_check), core::sync::atomic::Ordering::SeqCst);
+        });
+        tx.commit();
+      }));
+      assert_eq!(
+        sres.unwrap_err().downcast_ref::<&str>(),
+        Some(&"first-table-notify-boom")
+      );
+      assert!(is_ready(&mut w_tbl));
+      assert!(is_ready(&mut w_idx));
+      assert!(deferred_saw_fired.load(core::sync::atomic::Ordering::SeqCst));
+
+      // Unsync Radex: same multi-panic fan-out guarantee under `std`.
+      let udb = unsync::Radex::<FanoutSchema>::default();
+      let usnap0 = udb.snapshot();
+      let mut uw_tbl = usnap0.entries.watch("u-1").changed();
+      let mut uw_idx = usnap0.entries.indexes().code.watch("uc-1").changed();
+      let ures = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut tx = udb.write();
+        tx.entries.insert(entry("u-1", "uc-1", "g1", &[])).unwrap();
+        tx.commit();
+      }));
+      assert_eq!(
+        ures.unwrap_err().downcast_ref::<&str>(),
+        Some(&"first-table-notify-boom")
+      );
+      assert!(is_ready(&mut uw_tbl));
+      assert!(is_ready(&mut uw_idx));
+    }
   }
 }

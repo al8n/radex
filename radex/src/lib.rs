@@ -71,48 +71,58 @@ pub mod __private {
     schema::{Schema, SchemaTable},
   };
 
-  /// Fan-out helper used by `Table`, `TableIndex` tuples, and derive macros so one panicking
-  /// watch notification hook does not prevent unrelated watches from being notified before the
-  /// first panic resumes.
+  /// Runs every notification hook in `hooks` against `(current, old)` in order, ensuring a panic
+  /// in an earlier hook does not prevent later hooks from running.
+  ///
+  /// - With `std`: catches each panic with `catch_unwind` and resumes the first panic after all
+  ///   hooks finish.
+  /// - Without `std` (`no_std + alloc`): drains remaining hooks through a stack `Drop` guard if an
+  ///   earlier hook unwinds (following standard Rust single-panic semantics).
   #[cfg(feature = "watch")]
-  pub struct NotifyFanout {
+  #[inline]
+  pub fn notify_fanout<T: ?Sized>(current: &T, old: &T, hooks: &[fn(&T, &T)]) {
     #[cfg(feature = "std")]
-    first_panic: Option<crate::PanicPayload>,
-  }
-
-  #[cfg(feature = "watch")]
-  impl Default for NotifyFanout {
-    #[inline]
-    fn default() -> Self {
-      Self::new()
-    }
-  }
-
-  #[cfg(feature = "watch")]
-  impl NotifyFanout {
-    #[inline]
-    pub const fn new() -> Self {
-      Self {
-        #[cfg(feature = "std")]
-        first_panic: None,
+    {
+      let mut first_panic = None;
+      for &hook in hooks {
+        crate::catch_first_panic(&mut first_panic, || hook(current, old));
       }
-    }
-
-    #[inline]
-    pub fn run(&mut self, f: impl FnOnce()) {
-      #[cfg(feature = "std")]
-      crate::catch_first_panic(&mut self.first_panic, f);
-      #[cfg(not(feature = "std"))]
-      f();
-    }
-
-    #[inline]
-    pub fn finish(self) {
-      #[cfg(feature = "std")]
-      if let Some(payload) = self.first_panic {
+      if let Some(payload) = first_panic {
         std::panic::resume_unwind(payload);
       }
     }
+    #[cfg(not(feature = "std"))]
+    {
+      crate::notify_fanout_unwind_guard(current, old, hooks);
+    }
+  }
+}
+
+#[cfg(all(feature = "watch", any(not(feature = "std"), test)))]
+pub(crate) fn notify_fanout_unwind_guard<T: ?Sized>(current: &T, old: &T, hooks: &[fn(&T, &T)]) {
+  struct RemainingGuard<'a, T: ?Sized> {
+    current: &'a T,
+    old: &'a T,
+    rest: &'a [fn(&T, &T)],
+  }
+
+  impl<T: ?Sized> Drop for RemainingGuard<'_, T> {
+    fn drop(&mut self) {
+      while let Some((&hook, tail)) = self.rest.split_first() {
+        self.rest = tail;
+        hook(self.current, self.old);
+      }
+    }
+  }
+
+  let mut guard = RemainingGuard {
+    current,
+    old,
+    rest: hooks,
+  };
+  while let Some((&hook, tail)) = guard.rest.split_first() {
+    guard.rest = tail;
+    hook(guard.current, guard.old);
   }
 }
 
@@ -203,5 +213,40 @@ impl<F> Drop for DeferredLifoGuard<F> {
     while let Some(f) = self.deferred.pop() {
       (self.invoke)(f);
     }
+  }
+}
+
+#[cfg(all(test, feature = "watch"))]
+mod notify_fanout_tests {
+  use core::cell::RefCell;
+
+  use crate::notify_fanout_unwind_guard;
+
+  #[test]
+  fn notify_fanout_unwind_guard_runs_remaining_hooks_in_order_on_panic() {
+    type Log = RefCell<std::vec::Vec<u8>>;
+
+    let log = Log::new(std::vec::Vec::new());
+    let old = Log::new(std::vec::Vec::new());
+    let hooks: &[fn(&Log, &Log)] = &[
+      |cur, _| {
+        cur.borrow_mut().push(0);
+        panic!("first-hook-boom");
+      },
+      |cur, _| cur.borrow_mut().push(1),
+      |cur, _| cur.borrow_mut().push(2),
+    ];
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      notify_fanout_unwind_guard(&log, &old, hooks);
+    }));
+    assert_eq!(
+      res.unwrap_err().downcast_ref::<&str>(),
+      Some(&"first-hook-boom")
+    );
+    assert_eq!(*log.borrow(), std::vec![0, 1, 2]);
+
+    // Empty hook list is a clean no-op.
+    notify_fanout_unwind_guard(&log, &old, &[]);
   }
 }

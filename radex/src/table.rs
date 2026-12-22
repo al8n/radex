@@ -461,10 +461,11 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Table<Row, Pk, Idx> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   pub fn notify_changes_since(&self, old: &Self) {
-    let mut fanout = crate::__private::NotifyFanout::new();
-    fanout.run(|| self.primary.notify_changes_since(&old.primary));
-    fanout.run(|| self.indexes.notify_changes_since(&old.indexes));
-    fanout.finish();
+    let hooks: &[fn(&Self, &Self)] = &[
+      |cur, prev| cur.primary.notify_changes_since(&prev.primary),
+      |cur, prev| cur.indexes.notify_changes_since(&prev.indexes),
+    ];
+    crate::__private::notify_fanout(self, old, hooks);
   }
 }
 
