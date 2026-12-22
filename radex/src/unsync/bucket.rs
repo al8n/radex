@@ -153,6 +153,7 @@ impl<'a, Row, A: Allocator + Clone> IntoIterator for &'a Bucket<Row, A> {
 }
 
 /// Iterator over rows stored in an [`unsync::Bucket`](Bucket).
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct BucketIter<'a, Row, A: Allocator = Global> {
   core: unsync_core::BucketIterCore<'a, Row, A>,
 }
@@ -184,12 +185,38 @@ impl<'a, Row, A: Allocator + Clone> Iterator for BucketIter<'a, Row, A> {
   fn size_hint(&self) -> (usize, Option<usize>) {
     self.core.size_hint()
   }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.core.count()
+  }
+
+  #[inline]
+  fn last(self) -> Option<Self::Item> {
+    self.core.last()
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.core.fold(init, f)
+  }
 }
 
 impl<Row, A: Allocator + Clone> DoubleEndedIterator for BucketIter<'_, Row, A> {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
     self.core.next_back()
+  }
+
+  #[inline]
+  fn rfold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.core.rfold(init, f)
   }
 }
 

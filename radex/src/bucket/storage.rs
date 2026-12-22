@@ -357,6 +357,29 @@ macro_rules! define_bucket_core {
           BucketIterInner::Tree(iter) => iter.size_hint(),
         }
       }
+
+      #[inline]
+      fn count(self) -> usize {
+        self.len()
+      }
+
+      #[inline]
+      fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+      }
+
+      #[inline]
+      fn fold<B, F>(self, init: B, mut f: F) -> B
+      where
+        F: FnMut(B, Self::Item) -> B,
+      {
+        match self.inner {
+          BucketIterInner::Single(Some(row)) => f(init, row),
+          BucketIterInner::Single(None) => init,
+          BucketIterInner::Small(iter) => iter.fold(init, f),
+          BucketIterInner::Tree(iter) => iter.fold(init, f),
+        }
+      }
     }
 
     impl<Row, A: Allocator + Clone> DoubleEndedIterator for BucketIterCore<'_, Row, A> {
@@ -366,6 +389,19 @@ macro_rules! define_bucket_core {
           BucketIterInner::Single(slot) => slot.take(),
           BucketIterInner::Small(iter) => iter.next_back(),
           BucketIterInner::Tree(iter) => iter.next_back(),
+        }
+      }
+
+      #[inline]
+      fn rfold<B, F>(self, init: B, mut f: F) -> B
+      where
+        F: FnMut(B, Self::Item) -> B,
+      {
+        match self.inner {
+          BucketIterInner::Single(Some(row)) => f(init, row),
+          BucketIterInner::Single(None) => init,
+          BucketIterInner::Small(iter) => iter.rfold(init, f),
+          BucketIterInner::Tree(iter) => iter.rfold(init, f),
         }
       }
     }

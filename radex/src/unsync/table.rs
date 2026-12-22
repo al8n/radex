@@ -253,6 +253,18 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx, Glo
   }
 }
 
+impl<'a, Row, Pk: PrimaryKey<Row>, Idx, A: Allocator + Clone> IntoIterator
+  for &'a Table<Row, Pk, Idx, A>
+{
+  type Item = &'a Row;
+  type IntoIter = RowIter<'a, <Pk::Key as RadixKey>::Owned, Row, A>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
 type DirtyParts<'a, Row, Pk, Idx, A> = (
   &'a mut Radix<<<Pk as PrimaryKey<Row>>::Key as RadixKey>::Owned, Row, A>,
   &'a mut <Idx as TableIndex<Row, Pk>>::Txn,
@@ -387,6 +399,18 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>, A: Allocator + Clone>
     match &self.inner {
       TxnInner::Clean(table) => table.first(),
       TxnInner::Dirty { primary, .. } => primary.minimum().map(|(_, row)| row),
+    }
+  }
+
+  /// Returns the row with the largest primary key currently visible in this transaction.
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    if self.invalidated {
+      txn_invalidated();
+    }
+    match &self.inner {
+      TxnInner::Clean(table) => table.last(),
+      TxnInner::Dirty { primary, .. } => primary.maximum().map(|(_, row)| row),
     }
   }
 
@@ -768,5 +792,17 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>, A: Allocator + Clone>
     };
     self.invalidated = false;
     removed_count
+  }
+}
+
+impl<'a, Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>, A: Allocator + Clone> IntoIterator
+  for &'a TableTxn<Row, Pk, Idx, A>
+{
+  type Item = &'a Row;
+  type IntoIter = RowIter<'a, <Pk::Key as RadixKey>::Owned, Row, A>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
   }
 }

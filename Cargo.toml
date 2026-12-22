@@ -12,7 +12,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 arc-swap = "1"
 cheap-clone = { version = "1", default-features = false }
-iradix = { version = "0.4", default-features = false }
+iradix = { version = "0.5", default-features = false }
 proc-macro2 = "1"
 quote = "1"
 radex-derive = { version = "0.2", path = "radex-derive" }

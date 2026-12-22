@@ -169,6 +169,18 @@ impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E, Global> {
   }
 }
 
+impl<'a, Row, E: KeyExtractor<Row>, A: Allocator + Clone> IntoIterator
+  for &'a UniqueIndex<Row, E, A>
+{
+  type Item = &'a Row;
+  type IntoIter = RowIter<'a, <E::Key as RadixKey>::Owned, Row, A>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
 /// Active write transaction handle for an [`unsync::UniqueIndex`](UniqueIndex).
 pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>, A: Allocator = Global> {
   trie: Radix<<E::Key as RadixKey>::Owned, Row, A>,
@@ -679,6 +691,18 @@ impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E, Global> {
   }
 }
 
+impl<'a, Row, E: KeyExtractor<Row>, A: Allocator + Clone> IntoIterator
+  for &'a SecondaryIndex<Row, E, A>
+{
+  type Item = &'a Row;
+  type IntoIter = BucketedIter<'a, <E::Key as RadixKey>::Owned, Row, A>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
 /// Active write transaction handle for an [`unsync::SecondaryIndex`](SecondaryIndex).
 pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>, A: Allocator = Global> {
   trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row, A>, A>,
@@ -1097,6 +1121,18 @@ impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E, Global> {
   #[inline]
   fn default() -> Self {
     Self::new()
+  }
+}
+
+impl<'a, Row, E: MultiKeyExtractor<Row>, A: Allocator + Clone> IntoIterator
+  for &'a MultiIndex<Row, E, A>
+{
+  type Item = &'a Row;
+  type IntoIter = BucketedIter<'a, <E::Key as RadixKey>::Owned, Row, A>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
   }
 }
 
