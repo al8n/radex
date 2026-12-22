@@ -310,7 +310,7 @@ macro_rules! define_bucket_core {
       Tree(TreeIter<'a, Row, A>),
     }
 
-    impl<Row, A: Allocator> Clone for BucketIterInner<'_, Row, A> {
+    impl<Row, A: Allocator + Clone> Clone for BucketIterInner<'_, Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         match self {
@@ -325,7 +325,7 @@ macro_rules! define_bucket_core {
       inner: BucketIterInner<'a, Row, A>,
     }
 
-    impl<Row, A: Allocator> Clone for BucketIterCore<'_, Row, A> {
+    impl<Row, A: Allocator + Clone> Clone for BucketIterCore<'_, Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         Self {
@@ -334,7 +334,7 @@ macro_rules! define_bucket_core {
       }
     }
 
-    impl<'a, Row, A: Allocator> Iterator for BucketIterCore<'a, Row, A> {
+    impl<'a, Row, A: Allocator + Clone> Iterator for BucketIterCore<'a, Row, A> {
       type Item = &'a Row;
 
       #[inline]
@@ -359,7 +359,7 @@ macro_rules! define_bucket_core {
       }
     }
 
-    impl<Row, A: Allocator> DoubleEndedIterator for BucketIterCore<'_, Row, A> {
+    impl<Row, A: Allocator + Clone> DoubleEndedIterator for BucketIterCore<'_, Row, A> {
       #[inline]
       fn next_back(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
@@ -370,8 +370,8 @@ macro_rules! define_bucket_core {
       }
     }
 
-    impl<Row, A: Allocator> ExactSizeIterator for BucketIterCore<'_, Row, A> {}
-    impl<Row, A: Allocator> FusedIterator for BucketIterCore<'_, Row, A> {}
+    impl<Row, A: Allocator + Clone> ExactSizeIterator for BucketIterCore<'_, Row, A> {}
+    impl<Row, A: Allocator + Clone> FusedIterator for BucketIterCore<'_, Row, A> {}
 
     #[cfg(test)]
     impl<Row, A: Allocator> BucketCore<Row, A> {

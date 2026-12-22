@@ -107,7 +107,7 @@ pub struct ExactBucketIter<'a, Row, A: Allocator = Global> {
   reverse: bool,
 }
 
-impl<'a, Row, A: Allocator> ExactBucketIter<'a, Row, A> {
+impl<'a, Row, A: Allocator + Clone> ExactBucketIter<'a, Row, A> {
   #[inline]
   pub(crate) fn new(bucket: Option<&'a Bucket<Row, A>>, reverse: bool) -> Self {
     Self {
@@ -117,7 +117,7 @@ impl<'a, Row, A: Allocator> ExactBucketIter<'a, Row, A> {
   }
 }
 
-impl<Row, A: Allocator> Clone for ExactBucketIter<'_, Row, A> {
+impl<Row, A: Allocator + Clone> Clone for ExactBucketIter<'_, Row, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -127,13 +127,13 @@ impl<Row, A: Allocator> Clone for ExactBucketIter<'_, Row, A> {
   }
 }
 
-impl<Row: fmt::Debug, A: Allocator> fmt::Debug for ExactBucketIter<'_, Row, A> {
+impl<Row: fmt::Debug, A: Allocator + Clone> fmt::Debug for ExactBucketIter<'_, Row, A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_list().entries(self.clone()).finish()
   }
 }
 
-impl<'a, Row, A: Allocator> Iterator for ExactBucketIter<'a, Row, A> {
+impl<'a, Row, A: Allocator + Clone> Iterator for ExactBucketIter<'a, Row, A> {
   type Item = &'a Row;
 
   #[inline]
@@ -155,7 +155,7 @@ impl<'a, Row, A: Allocator> Iterator for ExactBucketIter<'a, Row, A> {
   }
 }
 
-impl<Row, A: Allocator> DoubleEndedIterator for ExactBucketIter<'_, Row, A> {
+impl<Row, A: Allocator + Clone> DoubleEndedIterator for ExactBucketIter<'_, Row, A> {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
     let iter = self.inner.as_mut()?;
@@ -167,14 +167,14 @@ impl<Row, A: Allocator> DoubleEndedIterator for ExactBucketIter<'_, Row, A> {
   }
 }
 
-impl<Row, A: Allocator> ExactSizeIterator for ExactBucketIter<'_, Row, A> {
+impl<Row, A: Allocator + Clone> ExactSizeIterator for ExactBucketIter<'_, Row, A> {
   #[inline]
   fn len(&self) -> usize {
     self.inner.as_ref().map_or(0, ExactSizeIterator::len)
   }
 }
 
-impl<Row, A: Allocator> FusedIterator for ExactBucketIter<'_, Row, A> {}
+impl<Row, A: Allocator + Clone> FusedIterator for ExactBucketIter<'_, Row, A> {}
 
 enum BucketSource<'a, C, Row, A: Allocator> {
   Values(Values<'a, C, Bucket<Row, A>, A>),

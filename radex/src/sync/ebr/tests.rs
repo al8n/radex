@@ -87,8 +87,8 @@ fn concurrent_readers_observe_whole_snapshots() {
             guard.0
           } else {
             let snap = root.snapshot();
-            assert_eq!(snap.1, snap.0.to_string());
-            snap.0
+            assert_eq!((*snap).1, (*snap).0.to_string());
+            (*snap).0
           };
           assert!(seen >= last);
           last = seen;
@@ -103,8 +103,8 @@ fn concurrent_readers_observe_whole_snapshots() {
   start.wait();
   for n in 1..=rounds {
     let (next, prev) = root.publish((n, n.to_string()));
-    assert_eq!(prev.0, n - 1);
-    assert_eq!(next.0, n);
+    assert_eq!((*prev).0, n - 1);
+    assert_eq!((*next).0, n);
   }
   done.store(true, Ordering::Release);
   for handle in handles {

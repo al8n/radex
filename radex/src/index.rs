@@ -1295,24 +1295,6 @@ impl<Row, E: KeyExtractor<Row>, A: Allocator> SecondaryIndex<Row, E, A> {
     self.trie.get(key.as_query_key()).and_then(Bucket::last)
   }
 
-  /// Iterates over all rows matching `key` exactly in ascending primary-key order.
-  #[inline]
-  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
-  where
-    Q: QueryKey<E::Key> + ?Sized,
-  {
-    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
-  }
-
-  /// Iterates over all rows matching `key` exactly in descending primary-key order.
-  #[inline]
-  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
-  where
-    Q: QueryKey<E::Key> + ?Sized,
-  {
-    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
-  }
-
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
@@ -1335,19 +1317,6 @@ impl<Row, E: KeyExtractor<Row>, A: Allocator> SecondaryIndex<Row, E, A> {
   {
     let (bucket, watch) = self.trie.get_watch(key.as_query_key());
     Watched::new(bucket, watch)
-  }
-
-  /// Iterates over all rows matching exact `key` and arms a [`Watch`] against the same immutable
-  /// snapshot in a single trie walk.
-  #[cfg(feature = "watch")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
-  #[inline]
-  pub fn iter_exact_watch<Q>(&self, key: &Q) -> Watched<ExactBucketIter<'_, Row, A>>
-  where
-    Q: QueryKey<E::Key> + ?Sized,
-  {
-    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
-    Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
   /// Arms a [`Watch`] on every key starting with `prefix` (inclusive of exact matches).
@@ -1394,6 +1363,37 @@ impl<Row, E: KeyExtractor<Row>, A: Allocator + Clone> SecondaryIndex<Row, E, A> 
   #[inline]
   pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A> {
     BucketedIter::values_rev(self.trie.values_rev())
+  }
+
+  /// Iterates over all rows matching `key` exactly in ascending primary-key order.
+  #[inline]
+  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
+  }
+
+  /// Iterates over all rows matching `key` exactly in descending primary-key order.
+  #[inline]
+  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
+  }
+
+  /// Iterates over all rows matching exact `key` and arms a [`Watch`] against the same immutable
+  /// snapshot in a single trie walk.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn iter_exact_watch<Q>(&self, key: &Q) -> Watched<ExactBucketIter<'_, Row, A>>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
+    Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
@@ -1829,24 +1829,6 @@ impl<Row, E: MultiKeyExtractor<Row>, A: Allocator> MultiIndex<Row, E, A> {
     self.trie.get(key.as_query_key()).and_then(Bucket::last)
   }
 
-  /// Iterates over all rows indexed under exact `key` in ascending primary-key order.
-  #[inline]
-  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
-  where
-    Q: QueryKey<E::Key> + ?Sized,
-  {
-    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
-  }
-
-  /// Iterates over all rows indexed under exact `key` in descending primary-key order.
-  #[inline]
-  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
-  where
-    Q: QueryKey<E::Key> + ?Sized,
-  {
-    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
-  }
-
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
@@ -1869,19 +1851,6 @@ impl<Row, E: MultiKeyExtractor<Row>, A: Allocator> MultiIndex<Row, E, A> {
   {
     let (bucket, watch) = self.trie.get_watch(key.as_query_key());
     Watched::new(bucket, watch)
-  }
-
-  /// Iterates over all rows indexed under exact `key` and arms a [`Watch`] against the same
-  /// immutable snapshot in a single trie walk.
-  #[cfg(feature = "watch")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
-  #[inline]
-  pub fn iter_exact_watch<Q>(&self, key: &Q) -> Watched<ExactBucketIter<'_, Row, A>>
-  where
-    Q: QueryKey<E::Key> + ?Sized,
-  {
-    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
-    Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
   /// Arms a [`Watch`] on every key starting with `prefix` (inclusive of exact matches).
@@ -1928,6 +1897,37 @@ impl<Row, E: MultiKeyExtractor<Row>, A: Allocator + Clone> MultiIndex<Row, E, A>
   #[inline]
   pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A> {
     BucketedIter::values_rev(self.trie.values_rev())
+  }
+
+  /// Iterates over all rows indexed under exact `key` in ascending primary-key order.
+  #[inline]
+  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
+  }
+
+  /// Iterates over all rows indexed under exact `key` in descending primary-key order.
+  #[inline]
+  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
+  }
+
+  /// Iterates over all rows indexed under exact `key` and arms a [`Watch`] against the same
+  /// immutable snapshot in a single trie walk.
+  #[cfg(feature = "watch")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
+  #[inline]
+  pub fn iter_exact_watch<Q>(&self, key: &Q) -> Watched<ExactBucketIter<'_, Row, A>>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let (bucket, watch) = self.trie.get_watch(key.as_query_key());
+    Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
   /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in

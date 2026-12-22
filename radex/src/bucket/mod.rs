@@ -100,14 +100,6 @@ impl<Row, A: Allocator> Bucket<Row, A> {
     self.core.last()
   }
 
-  /// Returns an iterator over every row stored in this bucket, ordered by primary key.
-  #[inline]
-  pub fn iter(&self) -> BucketIter<'_, Row, A> {
-    BucketIter {
-      core: self.core.iter(),
-    }
-  }
-
   /// Looks up a row inside this bucket by primary key using any compatible [`QueryKey`].
   #[inline]
   pub fn get<Pk, Q>(&self, pk: &Q) -> Option<&Row>
@@ -120,6 +112,13 @@ impl<Row, A: Allocator> Bucket<Row, A> {
 }
 
 impl<Row, A: Allocator + Clone> Bucket<Row, A> {
+  /// Returns an iterator over every row stored in this bucket, ordered by primary key.
+  #[inline]
+  pub fn iter(&self) -> BucketIter<'_, Row, A> {
+    BucketIter {
+      core: self.core.iter(),
+    }
+  }
   /// Inserts or replaces `row` inside this bucket, maintaining primary-key order.
   ///
   /// Takes `self` by value so uniquely owned storage mutates in place without cloning when no
@@ -180,7 +179,7 @@ impl<Row: CheapClone, A: Allocator + Clone> Clone for Bucket<Row, A> {
 
 impl<Row: CheapClone, A: Allocator + Clone> CheapClone for Bucket<Row, A> {}
 
-impl<'a, Row, A: Allocator> IntoIterator for &'a Bucket<Row, A> {
+impl<'a, Row, A: Allocator + Clone> IntoIterator for &'a Bucket<Row, A> {
   type Item = &'a Row;
   type IntoIter = BucketIter<'a, Row, A>;
 
@@ -195,7 +194,7 @@ pub struct BucketIter<'a, Row, A: Allocator = Global> {
   core: sync_core::BucketIterCore<'a, Row, A>,
 }
 
-impl<Row, A: Allocator> Clone for BucketIter<'_, Row, A> {
+impl<Row, A: Allocator + Clone> Clone for BucketIter<'_, Row, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -204,13 +203,13 @@ impl<Row, A: Allocator> Clone for BucketIter<'_, Row, A> {
   }
 }
 
-impl<Row: fmt::Debug, A: Allocator> fmt::Debug for BucketIter<'_, Row, A> {
+impl<Row: fmt::Debug, A: Allocator + Clone> fmt::Debug for BucketIter<'_, Row, A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_list().entries(self.clone()).finish()
   }
 }
 
-impl<'a, Row, A: Allocator> Iterator for BucketIter<'a, Row, A> {
+impl<'a, Row, A: Allocator + Clone> Iterator for BucketIter<'a, Row, A> {
   type Item = &'a Row;
 
   #[inline]
@@ -224,15 +223,15 @@ impl<'a, Row, A: Allocator> Iterator for BucketIter<'a, Row, A> {
   }
 }
 
-impl<Row, A: Allocator> DoubleEndedIterator for BucketIter<'_, Row, A> {
+impl<Row, A: Allocator + Clone> DoubleEndedIterator for BucketIter<'_, Row, A> {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
     self.core.next_back()
   }
 }
 
-impl<Row, A: Allocator> ExactSizeIterator for BucketIter<'_, Row, A> {}
-impl<Row, A: Allocator> FusedIterator for BucketIter<'_, Row, A> {}
+impl<Row, A: Allocator + Clone> ExactSizeIterator for BucketIter<'_, Row, A> {}
+impl<Row, A: Allocator + Clone> FusedIterator for BucketIter<'_, Row, A> {}
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

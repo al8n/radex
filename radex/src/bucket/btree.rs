@@ -542,7 +542,7 @@ macro_rules! define_btree {
     /// bucket with `BTREE_B = 8`, without heap allocation; taller trees spill to `overflow`).
     const TREE_ITER_INLINE_CAP: usize = 6;
 
-    type OverflowStack<'a, Row, A> = Vec<(&'a BTreeNode<Row, A>, usize), &'a A>;
+    type OverflowStack<'a, Row, A> = Vec<(&'a BTreeNode<Row, A>, usize), A>;
 
     struct TreeCursor<'a, Row, A: Allocator> {
       nodes: [&'a BTreeNode<Row, A>; TREE_ITER_INLINE_CAP],
@@ -550,10 +550,10 @@ macro_rules! define_btree {
       len: u8,
       init: bool,
       alloc: &'a A,
-      overflow: Option<Box<OverflowStack<'a, Row, A>, &'a A>>,
+      overflow: Option<Box<OverflowStack<'a, Row, A>, A>>,
     }
 
-    impl<Row, A: Allocator> Clone for TreeCursor<'_, Row, A> {
+    impl<Row, A: Allocator + Clone> Clone for TreeCursor<'_, Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         Self {
@@ -578,21 +578,6 @@ macro_rules! define_btree {
           init: false,
           alloc,
           overflow: None,
-        }
-      }
-
-      #[inline]
-      fn push(&mut self, node: &'a BTreeNode<Row, A>, idx: usize) {
-        let len = usize::from(self.len);
-        if len < TREE_ITER_INLINE_CAP {
-          self.nodes[len] = node;
-          self.indices[len] = idx as u8;
-          self.len += 1;
-        } else {
-          self
-            .overflow
-            .get_or_insert_with(|| Box::new_in(Vec::new_in(self.alloc), self.alloc))
-            .push((node, idx));
         }
       }
 
@@ -653,6 +638,23 @@ macro_rules! define_btree {
       }
     }
 
+    impl<'a, Row, A: Allocator + Clone> TreeCursor<'a, Row, A> {
+      #[inline]
+      fn push(&mut self, node: &'a BTreeNode<Row, A>, idx: usize) {
+        let len = usize::from(self.len);
+        if len < TREE_ITER_INLINE_CAP {
+          self.nodes[len] = node;
+          self.indices[len] = idx as u8;
+          self.len += 1;
+        } else {
+          self
+            .overflow
+            .get_or_insert_with(|| Box::new_in(Vec::new_in(self.alloc.clone()), self.alloc.clone()))
+            .push((node, idx));
+        }
+      }
+    }
+
     pub(super) struct TreeIter<'a, Row, A: Allocator> {
       root: &'a BTreeNode<Row, A>,
       remaining: usize,
@@ -662,7 +664,7 @@ macro_rules! define_btree {
       back: TreeCursor<'a, Row, A>,
     }
 
-    impl<Row, A: Allocator> Clone for TreeIter<'_, Row, A> {
+    impl<Row, A: Allocator + Clone> Clone for TreeIter<'_, Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         Self {
@@ -688,7 +690,9 @@ macro_rules! define_btree {
           back: TreeCursor::new(root, alloc),
         }
       }
+    }
 
+    impl<'a, Row, A: Allocator + Clone> TreeIter<'a, Row, A> {
       #[inline]
       fn descend_left(&mut self, mut node: &'a BTreeNode<Row, A>) {
         while !node.children.is_empty() {
@@ -744,7 +748,7 @@ macro_rules! define_btree {
       }
     }
 
-    impl<'a, Row, A: Allocator> Iterator for TreeIter<'a, Row, A> {
+    impl<'a, Row, A: Allocator + Clone> Iterator for TreeIter<'a, Row, A> {
       type Item = &'a Row;
 
       #[inline]
@@ -765,7 +769,7 @@ macro_rules! define_btree {
       }
     }
 
-    impl<Row, A: Allocator> DoubleEndedIterator for TreeIter<'_, Row, A> {
+    impl<Row, A: Allocator + Clone> DoubleEndedIterator for TreeIter<'_, Row, A> {
       #[inline]
       fn next_back(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
@@ -779,8 +783,8 @@ macro_rules! define_btree {
       }
     }
 
-    impl<Row, A: Allocator> ExactSizeIterator for TreeIter<'_, Row, A> {}
-    impl<Row, A: Allocator> FusedIterator for TreeIter<'_, Row, A> {}
+    impl<Row, A: Allocator + Clone> ExactSizeIterator for TreeIter<'_, Row, A> {}
+    impl<Row, A: Allocator + Clone> FusedIterator for TreeIter<'_, Row, A> {}
 
     #[cfg(test)]
     impl<Row, A: Allocator> BTree<Row, A> {

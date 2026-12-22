@@ -514,6 +514,7 @@ fn sync_and_unsync_tables_and_all_indexes_use_only_custom_allocator() {
 
 #[test]
 fn index_free_remove_where_uses_delete_exact_without_cloning_removed_rows() {
+  #[derive(Debug)]
   struct CountedRow {
     key: &'static [u8],
     clones: Arc<AtomicUsize>,
@@ -667,12 +668,10 @@ fn borrowed_allocator_and_non_clone_read_bounds() {
   assert_eq!(b.first(), Some(&42));
   assert_eq!(b.last(), Some(&42));
   assert_eq!(b.get::<U64Pk, _>(&42u64), Some(&42));
-  assert_eq!(b.iter().copied().collect::<Vec<_>>(), vec![42]);
 
   let ub = unsync::Bucket::single_in(42u64, NoCloneAlloc);
   let _ = ub.allocator();
   assert_eq!(ub.get::<U64Pk, _>(&42u64), Some(&42));
-  assert_eq!(ub.iter().copied().collect::<Vec<_>>(), vec![42]);
 
   let ut = unsync::Table::<Record, RecordId, (), NoCloneAlloc>::new_in(NoCloneAlloc);
   let _ = ut.allocator();
@@ -689,12 +688,9 @@ fn borrowed_allocator_and_non_clone_read_bounds() {
   assert!(us.get_bucket(&1u64).is_none());
   assert!(us.first_exact(&1u64).is_none());
   assert!(us.last_exact(&1u64).is_none());
-  assert_eq!(us.iter_exact(&1u64).len(), 0);
-  assert_eq!(us.iter_exact_rev(&1u64).len(), 0);
 
   let um = unsync::MultiIndex::<Record, ByTags, NoCloneAlloc>::new_in(NoCloneAlloc);
   assert_eq!(um.count_exact(&1u64), 0);
-  assert_eq!(um.iter_exact(&1u64).len(), 0);
 
   #[cfg(not(feature = "watch"))]
   {
@@ -708,11 +704,9 @@ fn borrowed_allocator_and_non_clone_read_bounds() {
 
     let ss = SecondaryIndex::<Record, ByGroup, NoCloneAlloc>::new_in(NoCloneAlloc);
     assert_eq!(ss.count_exact(&1u64), 0);
-    assert_eq!(ss.iter_exact(&1u64).len(), 0);
 
     let sm = MultiIndex::<Record, ByTags, NoCloneAlloc>::new_in(NoCloneAlloc);
     assert_eq!(sm.count_exact(&1u64), 0);
-    assert_eq!(sm.iter_exact(&1u64).len(), 0);
   }
 }
 
