@@ -1,7 +1,7 @@
 macro_rules! define_bucket_core {
   ($ptr:ident) => {
-    use core::{cmp::Ordering, iter::FusedIterator, slice};
-    use std::{vec, vec::Vec};
+    use core::{alloc::Allocator, cmp::Ordering, iter::FusedIterator, slice};
+    use std::vec::Vec;
 
     use cheap_clone::CheapClone;
     use iradix::RadixKey;
@@ -15,34 +15,43 @@ macro_rules! define_bucket_core {
       key::{cmp_radix_pair, eq_radix_pair},
     };
 
-    enum BucketInner<Row> {
+    enum BucketInner<Row, A: Allocator> {
       /// Tier 1 (high-cardinality fast path): 1 row stored inline with zero extra container
       /// allocation.
-      Single(Row),
+      Single(Row, A),
       /// Tier 2 (small multi-row path): 2..=64 rows kept in a cache-local sorted `Vec`, mutated in
       /// place at refcount 1.
-      Small($ptr<Vec<Row>>),
+      Small($ptr<Vec<Row, A>, A>),
       /// Tier 3 (low-cardinality path): >64 rows (hysteresis down to 16) in a watch-less persistent
       /// COW B-tree for `O(log N)` structural-sharing writes under live snapshots.
-      Tree(BTree<Row>),
+      Tree(BTree<Row, A>),
     }
 
-    pub(crate) struct BucketCore<Row> {
-      inner: BucketInner<Row>,
+    pub(crate) struct BucketCore<Row, A: Allocator> {
+      inner: BucketInner<Row, A>,
     }
 
-    impl<Row> BucketCore<Row> {
+    impl<Row, A: Allocator> BucketCore<Row, A> {
       #[inline]
-      pub(crate) const fn single(row: Row) -> Self {
+      pub(crate) const fn single_in(row: Row, alloc: A) -> Self {
         Self {
-          inner: BucketInner::Single(row),
+          inner: BucketInner::Single(row, alloc),
+        }
+      }
+
+      #[inline]
+      pub(crate) fn allocator(&self) -> &A {
+        match &self.inner {
+          BucketInner::Single(_, alloc) => alloc,
+          BucketInner::Small(rows) => $ptr::allocator(rows),
+          BucketInner::Tree(tree) => tree.allocator(),
         }
       }
 
       #[inline]
       pub(crate) fn len(&self) -> usize {
         match &self.inner {
-          BucketInner::Single(_) => 1,
+          BucketInner::Single(_, _) => 1,
           BucketInner::Small(rows) => rows.len(),
           BucketInner::Tree(tree) => tree.len(),
         }
@@ -56,7 +65,7 @@ macro_rules! define_bucket_core {
       #[inline]
       pub(crate) fn first(&self) -> Option<&Row> {
         match &self.inner {
-          BucketInner::Single(row) => Some(row),
+          BucketInner::Single(row, _) => Some(row),
           BucketInner::Small(rows) => rows.first(),
           BucketInner::Tree(tree) => tree.first(),
         }
@@ -65,16 +74,16 @@ macro_rules! define_bucket_core {
       #[inline]
       pub(crate) fn last(&self) -> Option<&Row> {
         match &self.inner {
-          BucketInner::Single(row) => Some(row),
+          BucketInner::Single(row, _) => Some(row),
           BucketInner::Small(rows) => rows.last(),
           BucketInner::Tree(tree) => tree.last(),
         }
       }
 
       #[inline]
-      pub(crate) fn iter(&self) -> BucketIterCore<'_, Row> {
+      pub(crate) fn iter(&self) -> BucketIterCore<'_, Row, A> {
         match &self.inner {
-          BucketInner::Single(row) => BucketIterCore {
+          BucketInner::Single(row, _) => BucketIterCore {
             inner: BucketIterInner::Single(Some(row)),
           },
           BucketInner::Small(rows) => BucketIterCore {
@@ -92,7 +101,7 @@ macro_rules! define_bucket_core {
         K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
       {
         match &self.inner {
-          BucketInner::Single(existing) => {
+          BucketInner::Single(existing, _) => {
             let existing_pk = Pk::extract(existing);
             eq_radix_pair(&*existing_pk, pk).then_some(existing)
           }
@@ -106,7 +115,9 @@ macro_rules! define_bucket_core {
           BucketInner::Tree(tree) => tree.get::<Pk, K>(pk),
         }
       }
+    }
 
+    impl<Row, A: Allocator + Clone> BucketCore<Row, A> {
       pub(crate) fn insert<Pk, K>(self, pk: &K, row: Row) -> Self
       where
         Pk: PrimaryKey<Row>,
@@ -114,19 +125,29 @@ macro_rules! define_bucket_core {
         Row: CheapClone,
       {
         match self.inner {
-          BucketInner::Single(existing) => {
+          BucketInner::Single(existing, alloc) => {
             let ord = {
               let existing_pk = Pk::extract(&existing);
               cmp_radix_pair(&*existing_pk, pk)
             };
             match ord {
-              Ordering::Equal => Self::single(row),
-              Ordering::Less => Self {
-                inner: BucketInner::Small($ptr::new(vec![existing, row])),
-              },
-              Ordering::Greater => Self {
-                inner: BucketInner::Small($ptr::new(vec![row, existing])),
-              },
+              Ordering::Equal => Self::single_in(row, alloc),
+              Ordering::Less => {
+                let mut rows = Vec::with_capacity_in(2, alloc.clone());
+                rows.push(existing);
+                rows.push(row);
+                Self {
+                  inner: BucketInner::Small($ptr::new_in(rows, alloc)),
+                }
+              }
+              Ordering::Greater => {
+                let mut rows = Vec::with_capacity_in(2, alloc.clone());
+                rows.push(row);
+                rows.push(existing);
+                Self {
+                  inner: BucketInner::Small($ptr::new_in(rows, alloc)),
+                }
+              }
             }
           }
           BucketInner::Small(mut rows) => {
@@ -135,23 +156,47 @@ macro_rules! define_bucket_core {
               cmp_radix_pair(&*r_pk, pk)
             }) {
               Ok(idx) => {
-                $ptr::make_mut(&mut rows)[idx] = row;
+                let mut row = Some(row);
+                let vec = $ptr::make_mut_with(&mut rows, |shared, alloc| {
+                  let mut cloned = Vec::with_capacity_in(shared.len(), alloc.clone());
+                  cloned.extend(shared[..idx].iter().map(CheapClone::cheap_clone));
+                  cloned.push(row.take().expect("row not yet taken"));
+                  cloned.extend(shared[idx + 1..].iter().map(CheapClone::cheap_clone));
+                  cloned
+                });
+                if let Some(row) = row {
+                  vec[idx] = row;
+                }
                 Self {
                   inner: BucketInner::Small(rows),
                 }
               }
               Err(idx) => {
                 if rows.len() < SMALL_PROMOTE_THRESHOLD {
-                  $ptr::make_mut(&mut rows).insert(idx, row);
+                  let mut row = Some(row);
+                  let vec = $ptr::make_mut_with(&mut rows, |shared, alloc| {
+                    let mut cloned = Vec::with_capacity_in(shared.len() + 1, alloc.clone());
+                    cloned.extend(shared[..idx].iter().map(CheapClone::cheap_clone));
+                    cloned.push(row.take().expect("row not yet taken"));
+                    cloned.extend(shared[idx..].iter().map(CheapClone::cheap_clone));
+                    cloned
+                  });
+                  if let Some(row) = row {
+                    vec.insert(idx, row);
+                  }
                   Self {
                     inner: BucketInner::Small(rows),
                   }
                 } else {
-                  let mut vec = $ptr::try_unwrap(rows).unwrap_or_else(|shared| {
-                    let mut cloned = Vec::with_capacity(shared.len() + 1);
-                    cloned.extend(shared.iter().map(CheapClone::cheap_clone));
-                    cloned
-                  });
+                  let mut vec = match $ptr::try_unwrap(rows) {
+                    Ok(vec) => vec,
+                    Err(shared) => {
+                      let alloc = $ptr::allocator(&shared).clone();
+                      let mut cloned = Vec::with_capacity_in(shared.len() + 1, alloc);
+                      cloned.extend(shared.iter().map(CheapClone::cheap_clone));
+                      cloned
+                    }
+                  };
                   vec.insert(idx, row);
                   Self {
                     inner: BucketInner::Tree(BTree::from_sorted_vec(vec)),
@@ -173,7 +218,7 @@ macro_rules! define_bucket_core {
         Row: CheapClone,
       {
         match self.inner {
-          BucketInner::Single(existing) => {
+          BucketInner::Single(existing, alloc) => {
             let matches = {
               let existing_pk = Pk::extract(&existing);
               eq_radix_pair(&*existing_pk, pk)
@@ -181,7 +226,7 @@ macro_rules! define_bucket_core {
             if matches {
               None
             } else {
-              Some(Self::single(existing))
+              Some(Self::single_in(existing, alloc))
             }
           }
           BucketInner::Small(mut rows) => {
@@ -197,17 +242,26 @@ macro_rules! define_bucket_core {
               let remaining = match $ptr::try_unwrap(rows) {
                 Ok(mut vec) => {
                   vec.remove(idx);
-                  vec.pop()
+                  vec.pop().map(|row| (row, vec.allocator().clone()))
                 }
                 Err(shared) => 1usize
                   .checked_sub(idx)
                   .and_then(|i| shared.get(i))
-                  .map(CheapClone::cheap_clone),
+                  .map(|row| (row.cheap_clone(), $ptr::allocator(&shared).clone())),
               };
-              return remaining.map(Self::single);
+              return remaining.map(|(row, alloc)| Self::single_in(row, alloc));
             }
-            let vec = $ptr::make_mut(&mut rows);
-            vec.remove(idx);
+            let mut removed = false;
+            let vec = $ptr::make_mut_with(&mut rows, |shared, alloc| {
+              let mut cloned = Vec::with_capacity_in(shared.len() - 1, alloc.clone());
+              cloned.extend(shared[..idx].iter().map(CheapClone::cheap_clone));
+              cloned.extend(shared[idx + 1..].iter().map(CheapClone::cheap_clone));
+              removed = true;
+              cloned
+            });
+            if !removed {
+              vec.remove(idx);
+            }
             Some(Self {
               inner: BucketInner::Small(rows),
             })
@@ -218,10 +272,15 @@ macro_rules! define_bucket_core {
               let mut vec = tree.into_sorted_vec();
               match vec.len() {
                 0 => None,
-                1 => vec.pop().map(Self::single),
-                _ => Some(Self {
-                  inner: BucketInner::Small($ptr::new(vec)),
-                }),
+                1 => vec
+                  .pop()
+                  .map(|row| Self::single_in(row, vec.allocator().clone())),
+                _ => {
+                  let alloc = vec.allocator().clone();
+                  Some(Self {
+                    inner: BucketInner::Small($ptr::new_in(vec, alloc)),
+                  })
+                }
               }
             } else {
               Some(Self {
@@ -233,11 +292,11 @@ macro_rules! define_bucket_core {
       }
     }
 
-    impl<Row: CheapClone> Clone for BucketCore<Row> {
+    impl<Row: CheapClone, A: Allocator + Clone> Clone for BucketCore<Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         let inner = match &self.inner {
-          BucketInner::Single(row) => BucketInner::Single(row.cheap_clone()),
+          BucketInner::Single(row, alloc) => BucketInner::Single(row.cheap_clone(), alloc.clone()),
           BucketInner::Small(rows) => BucketInner::Small($ptr::clone(rows)),
           BucketInner::Tree(tree) => BucketInner::Tree(tree.clone()),
         };
@@ -245,13 +304,13 @@ macro_rules! define_bucket_core {
       }
     }
 
-    enum BucketIterInner<'a, Row> {
+    enum BucketIterInner<'a, Row, A: Allocator> {
       Single(Option<&'a Row>),
       Small(slice::Iter<'a, Row>),
-      Tree(TreeIter<'a, Row>),
+      Tree(TreeIter<'a, Row, A>),
     }
 
-    impl<Row> Clone for BucketIterInner<'_, Row> {
+    impl<Row, A: Allocator> Clone for BucketIterInner<'_, Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         match self {
@@ -262,11 +321,11 @@ macro_rules! define_bucket_core {
       }
     }
 
-    pub(crate) struct BucketIterCore<'a, Row> {
-      inner: BucketIterInner<'a, Row>,
+    pub(crate) struct BucketIterCore<'a, Row, A: Allocator> {
+      inner: BucketIterInner<'a, Row, A>,
     }
 
-    impl<Row> Clone for BucketIterCore<'_, Row> {
+    impl<Row, A: Allocator> Clone for BucketIterCore<'_, Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         Self {
@@ -275,7 +334,7 @@ macro_rules! define_bucket_core {
       }
     }
 
-    impl<'a, Row> Iterator for BucketIterCore<'a, Row> {
+    impl<'a, Row, A: Allocator> Iterator for BucketIterCore<'a, Row, A> {
       type Item = &'a Row;
 
       #[inline]
@@ -300,7 +359,7 @@ macro_rules! define_bucket_core {
       }
     }
 
-    impl<Row> DoubleEndedIterator for BucketIterCore<'_, Row> {
+    impl<Row, A: Allocator> DoubleEndedIterator for BucketIterCore<'_, Row, A> {
       #[inline]
       fn next_back(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
@@ -311,14 +370,14 @@ macro_rules! define_bucket_core {
       }
     }
 
-    impl<Row> ExactSizeIterator for BucketIterCore<'_, Row> {}
-    impl<Row> FusedIterator for BucketIterCore<'_, Row> {}
+    impl<Row, A: Allocator> ExactSizeIterator for BucketIterCore<'_, Row, A> {}
+    impl<Row, A: Allocator> FusedIterator for BucketIterCore<'_, Row, A> {}
 
     #[cfg(test)]
-    impl<Row> BucketCore<Row> {
+    impl<Row, A: Allocator> BucketCore<Row, A> {
       pub(crate) fn tier(&self) -> BucketTier {
         match &self.inner {
-          BucketInner::Single(_) => BucketTier::Single,
+          BucketInner::Single(_, _) => BucketTier::Single,
           BucketInner::Small(_) => BucketTier::Small,
           BucketInner::Tree(_) => BucketTier::Tree,
         }
@@ -329,7 +388,7 @@ macro_rules! define_bucket_core {
         Pk: PrimaryKey<Row>,
       {
         match &self.inner {
-          BucketInner::Single(_) => {}
+          BucketInner::Single(_, _) => {}
           BucketInner::Small(rows) => {
             assert!(
               rows.len() >= 2 && rows.len() <= SMALL_PROMOTE_THRESHOLD,

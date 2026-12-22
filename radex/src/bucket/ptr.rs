@@ -104,6 +104,7 @@ macro_rules! impl_bucket_ptr {
       }
     }
 
+    #[cfg(test)]
     impl<T> $owner<T, Global> {
       /// Allocates `value` in the global allocator.
       #[inline]
@@ -153,12 +154,14 @@ macro_rules! impl_bucket_ptr {
       }
 
       /// Returns `true` if `a` and `b` own the same block.
+      #[cfg(test)]
       #[inline]
       pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
         a.ptr == b.ptr
       }
 
       /// Returns a mutable borrow of the data if `this` is the only owner.
+      #[cfg(test)]
       #[inline]
       pub(crate) fn get_mut(this: &mut Self) -> Option<&mut T> {
         if !Self::is_unique(this) {
@@ -189,6 +192,7 @@ macro_rules! impl_bucket_ptr {
 
       /// Returns a mutable borrow of the data, first replacing `this` with a private clone in
       /// the same allocator if the block is shared.
+      #[cfg(test)]
       #[inline]
       pub(crate) fn make_mut(this: &mut Self) -> &mut T
       where
@@ -198,7 +202,7 @@ macro_rules! impl_bucket_ptr {
         Self::make_mut_with(this, |data, _| data.clone())
       }
 
-      /// Like [`make_mut`](Self::make_mut), but builds the private copy with `clone_fn`, which
+      /// Like `make_mut`, but builds the private copy with `clone_fn`, which
       /// receives the shared data and the allocator the copy will live in.
       ///
       /// If `clone_fn` panics, `this` is left unchanged.
@@ -264,6 +268,7 @@ impl_bucket_ptr!(BucketRc, RcInner, Cell<usize>);
 
 impl<T, A: Allocator> BucketArc<T, A> {
   /// Returns the current number of owners.
+  #[cfg(test)]
   #[inline]
   pub(crate) fn strong_count(this: &Self) -> usize {
     this.strong().load(Ordering::Acquire)
@@ -309,6 +314,7 @@ impl<T, A: Allocator> Drop for BucketArc<T, A> {
 
 impl<T, A: Allocator> BucketRc<T, A> {
   /// Returns the current number of owners.
+  #[cfg(test)]
   #[inline]
   pub(crate) fn strong_count(this: &Self) -> usize {
     this.strong().get()

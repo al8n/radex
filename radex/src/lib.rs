@@ -4,7 +4,7 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 
-#[cfg(not(any(feature = "std", test)))]
+#[cfg(all(not(feature = "std"), feature = "alloc", not(test)))]
 extern crate alloc as std;
 
 #[cfg(any(feature = "std", test))]

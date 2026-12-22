@@ -338,7 +338,7 @@ fn sync_radex_watch_and_watch_set_fire_after_publish() {
   use radex::WatchSet;
 
   let db = radex::sync::Radex::<TradingSchema>::default();
-  let snap0 = db.read();
+  let snap0 = db.snapshot();
   let watched_pk = snap0.orders.get_watch(&1u64);
   assert!(watched_pk.value().is_none());
 

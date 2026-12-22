@@ -15,13 +15,12 @@ bench = false
 
 [features]
 default = ["std"]
-std = ["alloc", "cheap-clone/std", "iradix/std", "dep:sdd"]
+std = ["cheap-clone/std", "iradix/std", "dep:sdd"]
 alloc = ["cheap-clone/alloc", "iradix/alloc"]
 watch = ["iradix/watch", "radex-derive?/watch"]
 future = ["watch", "iradix/future"]
 tokio = ["future", "iradix/tokio"]
 smol = ["future", "iradix/smol"]
-triomphe = ["iradix/triomphe"]
 derive = ["dep:radex-derive"]
 
 [dependencies]

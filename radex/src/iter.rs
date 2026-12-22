@@ -1,19 +1,20 @@
-use core::{fmt, iter::FusedIterator};
+use core::{alloc::Allocator, fmt, iter::FusedIterator};
+use std::alloc::Global;
 
 use iradix::sync::{Descendants, Range, RevDescendants, RevRange, RevValues, Values};
 
 use crate::{Bucket, BucketIter};
 
-enum RowIterInner<'a, C, Row> {
-  Values(Values<'a, C, Row>),
-  RevValues(RevValues<'a, C, Row>),
-  Descendants(Descendants<'a, C, Row>),
+enum RowIterInner<'a, C, Row, A: Allocator> {
+  Values(Values<'a, C, Row, A>),
+  RevValues(RevValues<'a, C, Row, A>),
+  Descendants(Descendants<'a, C, Row, A>),
   RevDescendants {
-    inner: RevDescendants<'a, C, Row>,
+    inner: RevDescendants<'a, C, Row, A>,
     exact: Option<&'a Row>,
   },
-  Range(Range<'a, C, Row>),
-  RevRange(RevRange<'a, C, Row>),
+  Range(Range<'a, C, Row, A>),
+  RevRange(RevRange<'a, C, Row, A>),
 }
 
 /// Iterator over borrowed rows yielded by queries on [`Table`](crate::Table),
@@ -22,27 +23,27 @@ enum RowIterInner<'a, C, Row> {
 /// The cursor borrows only the queried snapshot or transaction and retains no lifetimes from the
 /// query key wrapper passed at construction time.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct RowIter<'a, C, Row> {
-  inner: RowIterInner<'a, C, Row>,
+pub struct RowIter<'a, C, Row, A: Allocator = Global> {
+  inner: RowIterInner<'a, C, Row, A>,
 }
 
-impl<'a, C, Row> RowIter<'a, C, Row> {
+impl<'a, C, Row, A: Allocator> RowIter<'a, C, Row, A> {
   #[inline]
-  pub(crate) const fn values(iter: Values<'a, C, Row>) -> Self {
+  pub(crate) const fn values(iter: Values<'a, C, Row, A>) -> Self {
     Self {
       inner: RowIterInner::Values(iter),
     }
   }
 
   #[inline]
-  pub(crate) const fn values_rev(iter: RevValues<'a, C, Row>) -> Self {
+  pub(crate) const fn values_rev(iter: RevValues<'a, C, Row, A>) -> Self {
     Self {
       inner: RowIterInner::RevValues(iter),
     }
   }
 
   #[inline]
-  pub(crate) const fn descendants(iter: Descendants<'a, C, Row>) -> Self {
+  pub(crate) const fn descendants(iter: Descendants<'a, C, Row, A>) -> Self {
     Self {
       inner: RowIterInner::Descendants(iter),
     }
@@ -50,7 +51,7 @@ impl<'a, C, Row> RowIter<'a, C, Row> {
 
   #[inline]
   pub(crate) const fn descendants_rev(
-    inner: RevDescendants<'a, C, Row>,
+    inner: RevDescendants<'a, C, Row, A>,
     exact: Option<&'a Row>,
   ) -> Self {
     Self {
@@ -59,21 +60,21 @@ impl<'a, C, Row> RowIter<'a, C, Row> {
   }
 
   #[inline]
-  pub(crate) const fn range(iter: Range<'a, C, Row>) -> Self {
+  pub(crate) const fn range(iter: Range<'a, C, Row, A>) -> Self {
     Self {
       inner: RowIterInner::Range(iter),
     }
   }
 
   #[inline]
-  pub(crate) const fn range_rev(iter: RevRange<'a, C, Row>) -> Self {
+  pub(crate) const fn range_rev(iter: RevRange<'a, C, Row, A>) -> Self {
     Self {
       inner: RowIterInner::RevRange(iter),
     }
   }
 }
 
-impl<'a, C, Row> Iterator for RowIter<'a, C, Row>
+impl<'a, C, Row, A: Allocator + Clone> Iterator for RowIter<'a, C, Row, A>
 where
   C: Ord + Clone,
 {
@@ -92,7 +93,7 @@ where
   }
 }
 
-impl<C, Row> FusedIterator for RowIter<'_, C, Row> where C: Ord + Clone {}
+impl<C, Row, A: Allocator + Clone> FusedIterator for RowIter<'_, C, Row, A> where C: Ord + Clone {}
 
 /// Iterator over borrowed rows matching an exact key in a
 /// [`SecondaryIndex`](crate::SecondaryIndex) or [`MultiIndex`](crate::MultiIndex).
@@ -100,14 +101,14 @@ impl<C, Row> FusedIterator for RowIter<'_, C, Row> where C: Ord + Clone {}
 /// The cursor borrows only the queried bucket (if present) and retains neither query lifetimes nor
 /// index key-component types, keeping `Send`/`Sync` auto-traits independent of the index key.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct ExactBucketIter<'a, Row> {
-  inner: Option<BucketIter<'a, Row>>,
+pub struct ExactBucketIter<'a, Row, A: Allocator = Global> {
+  inner: Option<BucketIter<'a, Row, A>>,
   reverse: bool,
 }
 
-impl<'a, Row> ExactBucketIter<'a, Row> {
+impl<'a, Row, A: Allocator> ExactBucketIter<'a, Row, A> {
   #[inline]
-  pub(crate) fn new(bucket: Option<&'a Bucket<Row>>, reverse: bool) -> Self {
+  pub(crate) fn new(bucket: Option<&'a Bucket<Row, A>>, reverse: bool) -> Self {
     Self {
       inner: bucket.map(Bucket::iter),
       reverse,
@@ -115,7 +116,7 @@ impl<'a, Row> ExactBucketIter<'a, Row> {
   }
 }
 
-impl<Row> Clone for ExactBucketIter<'_, Row> {
+impl<Row, A: Allocator> Clone for ExactBucketIter<'_, Row, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -125,13 +126,13 @@ impl<Row> Clone for ExactBucketIter<'_, Row> {
   }
 }
 
-impl<Row: fmt::Debug> fmt::Debug for ExactBucketIter<'_, Row> {
+impl<Row: fmt::Debug, A: Allocator> fmt::Debug for ExactBucketIter<'_, Row, A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_list().entries(self.clone()).finish()
   }
 }
 
-impl<'a, Row> Iterator for ExactBucketIter<'a, Row> {
+impl<'a, Row, A: Allocator> Iterator for ExactBucketIter<'a, Row, A> {
   type Item = &'a Row;
 
   #[inline]
@@ -153,7 +154,7 @@ impl<'a, Row> Iterator for ExactBucketIter<'a, Row> {
   }
 }
 
-impl<Row> DoubleEndedIterator for ExactBucketIter<'_, Row> {
+impl<Row, A: Allocator> DoubleEndedIterator for ExactBucketIter<'_, Row, A> {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
     let iter = self.inner.as_mut()?;
@@ -165,33 +166,33 @@ impl<Row> DoubleEndedIterator for ExactBucketIter<'_, Row> {
   }
 }
 
-impl<Row> ExactSizeIterator for ExactBucketIter<'_, Row> {
+impl<Row, A: Allocator> ExactSizeIterator for ExactBucketIter<'_, Row, A> {
   #[inline]
   fn len(&self) -> usize {
     self.inner.as_ref().map_or(0, ExactSizeIterator::len)
   }
 }
 
-impl<Row> FusedIterator for ExactBucketIter<'_, Row> {}
+impl<Row, A: Allocator> FusedIterator for ExactBucketIter<'_, Row, A> {}
 
-enum BucketSource<'a, C, Row> {
-  Values(Values<'a, C, Bucket<Row>>),
-  RevValues(RevValues<'a, C, Bucket<Row>>),
-  Descendants(Descendants<'a, C, Bucket<Row>>),
+enum BucketSource<'a, C, Row, A: Allocator> {
+  Values(Values<'a, C, Bucket<Row, A>, A>),
+  RevValues(RevValues<'a, C, Bucket<Row, A>, A>),
+  Descendants(Descendants<'a, C, Bucket<Row, A>, A>),
   RevDescendants {
-    inner: RevDescendants<'a, C, Bucket<Row>>,
-    exact: Option<&'a Bucket<Row>>,
+    inner: RevDescendants<'a, C, Bucket<Row, A>, A>,
+    exact: Option<&'a Bucket<Row, A>>,
   },
-  Range(Range<'a, C, Bucket<Row>>),
-  RevRange(RevRange<'a, C, Bucket<Row>>),
+  Range(Range<'a, C, Bucket<Row, A>, A>),
+  RevRange(RevRange<'a, C, Bucket<Row, A>, A>),
 }
 
-impl<'a, C, Row> BucketSource<'a, C, Row>
+impl<'a, C, Row, A: Allocator + Clone> BucketSource<'a, C, Row, A>
 where
   C: Ord + Clone,
 {
   #[inline]
-  fn next_bucket(&mut self) -> Option<&'a Bucket<Row>> {
+  fn next_bucket(&mut self) -> Option<&'a Bucket<Row, A>> {
     match self {
       Self::Values(iter) => iter.next(),
       Self::RevValues(iter) => iter.next(),
@@ -209,15 +210,15 @@ where
 /// The cursor borrows only the queried snapshot and retains no lifetimes from the query key
 /// wrapper passed at construction time.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct BucketedIter<'a, C, Row> {
-  source: BucketSource<'a, C, Row>,
-  current: Option<BucketIter<'a, Row>>,
+pub struct BucketedIter<'a, C, Row, A: Allocator = Global> {
+  source: BucketSource<'a, C, Row, A>,
+  current: Option<BucketIter<'a, Row, A>>,
   reverse: bool,
 }
 
-impl<'a, C, Row> BucketedIter<'a, C, Row> {
+impl<'a, C, Row, A: Allocator> BucketedIter<'a, C, Row, A> {
   #[inline]
-  pub(crate) const fn values(iter: Values<'a, C, Bucket<Row>>) -> Self {
+  pub(crate) const fn values(iter: Values<'a, C, Bucket<Row, A>, A>) -> Self {
     Self {
       source: BucketSource::Values(iter),
       current: None,
@@ -226,7 +227,7 @@ impl<'a, C, Row> BucketedIter<'a, C, Row> {
   }
 
   #[inline]
-  pub(crate) const fn values_rev(iter: RevValues<'a, C, Bucket<Row>>) -> Self {
+  pub(crate) const fn values_rev(iter: RevValues<'a, C, Bucket<Row, A>, A>) -> Self {
     Self {
       source: BucketSource::RevValues(iter),
       current: None,
@@ -235,7 +236,7 @@ impl<'a, C, Row> BucketedIter<'a, C, Row> {
   }
 
   #[inline]
-  pub(crate) const fn descendants(iter: Descendants<'a, C, Bucket<Row>>) -> Self {
+  pub(crate) const fn descendants(iter: Descendants<'a, C, Bucket<Row, A>, A>) -> Self {
     Self {
       source: BucketSource::Descendants(iter),
       current: None,
@@ -245,8 +246,8 @@ impl<'a, C, Row> BucketedIter<'a, C, Row> {
 
   #[inline]
   pub(crate) const fn descendants_rev(
-    inner: RevDescendants<'a, C, Bucket<Row>>,
-    exact: Option<&'a Bucket<Row>>,
+    inner: RevDescendants<'a, C, Bucket<Row, A>, A>,
+    exact: Option<&'a Bucket<Row, A>>,
   ) -> Self {
     Self {
       source: BucketSource::RevDescendants { inner, exact },
@@ -256,7 +257,7 @@ impl<'a, C, Row> BucketedIter<'a, C, Row> {
   }
 
   #[inline]
-  pub(crate) const fn range(iter: Range<'a, C, Bucket<Row>>) -> Self {
+  pub(crate) const fn range(iter: Range<'a, C, Bucket<Row, A>, A>) -> Self {
     Self {
       source: BucketSource::Range(iter),
       current: None,
@@ -265,7 +266,7 @@ impl<'a, C, Row> BucketedIter<'a, C, Row> {
   }
 
   #[inline]
-  pub(crate) const fn range_rev(iter: RevRange<'a, C, Bucket<Row>>) -> Self {
+  pub(crate) const fn range_rev(iter: RevRange<'a, C, Bucket<Row, A>, A>) -> Self {
     Self {
       source: BucketSource::RevRange(iter),
       current: None,
@@ -274,7 +275,7 @@ impl<'a, C, Row> BucketedIter<'a, C, Row> {
   }
 }
 
-impl<'a, C, Row> Iterator for BucketedIter<'a, C, Row>
+impl<'a, C, Row, A: Allocator + Clone> Iterator for BucketedIter<'a, C, Row, A>
 where
   C: Ord + Clone,
 {
@@ -300,4 +301,5 @@ where
   }
 }
 
-impl<C, Row> FusedIterator for BucketedIter<'_, C, Row> where C: Ord + Clone {}
+impl<C, Row, A: Allocator + Clone> FusedIterator for BucketedIter<'_, C, Row, A> where C: Ord + Clone
+{}

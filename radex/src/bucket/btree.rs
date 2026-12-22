@@ -1,7 +1,7 @@
 macro_rules! define_btree {
   ($ptr:ident) => {
-    use core::{iter::FusedIterator, mem, slice};
-    use std::{boxed::Box, vec, vec::Vec};
+    use core::{alloc::Allocator, iter::FusedIterator, mem, slice};
+    use std::{boxed::Box, vec::Vec};
 
     use cheap_clone::CheapClone;
     use iradix::RadixKey;
@@ -16,39 +16,40 @@ macro_rules! define_btree {
     const BTREE_MIN_KEYS: usize = BTREE_B - 1;
     const BTREE_MAX_KEYS: usize = 2 * BTREE_B - 1;
 
-    pub(super) struct BTreeNode<Row> {
-      rows: Vec<Row>,
-      children: Vec<$ptr<Self>>,
+    pub(super) struct BTreeNode<Row, A: Allocator> {
+      rows: Vec<Row, A>,
+      children: Vec<$ptr<Self, A>, A>,
     }
 
-    impl<Row: CheapClone> Clone for BTreeNode<Row> {
-      fn clone(&self) -> Self {
-        Self {
-          rows: self.rows.iter().map(CheapClone::cheap_clone).collect(),
-          children: self.children.iter().map($ptr::clone).collect(),
-        }
+    impl<Row: CheapClone, A: Allocator + Clone> BTreeNode<Row, A> {
+      fn clone_in(&self, alloc: &A) -> Self {
+        let mut rows = Vec::with_capacity_in(self.rows.len(), alloc.clone());
+        rows.extend(self.rows.iter().map(CheapClone::cheap_clone));
+        let mut children = Vec::with_capacity_in(self.children.len(), alloc.clone());
+        children.extend(self.children.iter().map($ptr::clone));
+        Self { rows, children }
       }
     }
 
-    enum InsertOutcome<Row> {
+    enum InsertOutcome<Row, A: Allocator> {
       Replaced,
       Inserted,
       Split {
         median: Row,
-        right: $ptr<BTreeNode<Row>>,
+        right: $ptr<BTreeNode<Row, A>, A>,
       },
     }
 
     /// Watch-less persistent copy-on-write B-tree storing rows sorted by primary key.
     ///
     /// Used as Tier 3 of [`BucketCore`](super::BucketCore) so low-cardinality secondary and multi
-    /// indexes maintain `O(log N)` structural-sharing COW writes even under long-lived snapshots.
-    pub(super) struct BTree<Row> {
-      root: $ptr<BTreeNode<Row>>,
+    /// indexes maintain `O(log N)` structural-sharing writes under live snapshots.
+    pub(super) struct BTree<Row, A: Allocator> {
+      root: $ptr<BTreeNode<Row, A>, A>,
       len: usize,
     }
 
-    impl<Row> Clone for BTree<Row> {
+    impl<Row, A: Allocator> Clone for BTree<Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         Self {
@@ -58,54 +59,113 @@ macro_rules! define_btree {
       }
     }
 
-    impl<Row> BTree<Row> {
+    impl<Row, A: Allocator> BTree<Row, A> {
+      #[inline]
+      pub(super) fn allocator(&self) -> &A {
+        $ptr::allocator(&self.root)
+      }
+
       #[inline]
       pub(super) const fn len(&self) -> usize {
         self.len
       }
 
-      /// Bulk-loads a non-empty, strictly sorted `Vec<Row>` into a balanced B-tree in `O(N)` time
-      /// with zero key comparisons.
-      pub(super) fn from_sorted_vec(rows: Vec<Row>) -> Self {
+      #[inline]
+      pub(super) fn first(&self) -> Option<&Row> {
+        let mut node: &BTreeNode<Row, A> = &self.root;
+        while let Some(child) = node.children.first() {
+          node = child;
+        }
+        node.rows.first()
+      }
+
+      #[inline]
+      pub(super) fn last(&self) -> Option<&Row> {
+        let mut node: &BTreeNode<Row, A> = &self.root;
+        while let Some(child) = node.children.last() {
+          node = child;
+        }
+        node.rows.last()
+      }
+
+      pub(super) fn get<Pk, K>(&self, pk: &K) -> Option<&Row>
+      where
+        Pk: PrimaryKey<Row>,
+        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
+      {
+        let mut node: &BTreeNode<Row, A> = &self.root;
+        loop {
+          match node.rows.binary_search_by(|r| {
+            let r_pk = Pk::extract(r);
+            cmp_radix_pair(&*r_pk, pk)
+          }) {
+            Ok(idx) => return Some(&node.rows[idx]),
+            Err(idx) => {
+              if node.children.is_empty() {
+                return None;
+              }
+              node = &node.children[idx];
+            }
+          }
+        }
+      }
+
+      #[inline]
+      pub(super) fn iter(&self) -> TreeIter<'_, Row, A> {
+        TreeIter::new(&self.root, self.len, self.allocator())
+      }
+    }
+
+    impl<Row, A: Allocator + Clone> BTree<Row, A> {
+      /// Bulk-loads a non-empty, strictly sorted `Vec<Row, A>` into a balanced B-tree in `O(N)`
+      /// time with zero key comparisons.
+      pub(super) fn from_sorted_vec(rows: Vec<Row, A>) -> Self {
         let total_len = rows.len();
         debug_assert!(total_len > 0);
+        let alloc = rows.allocator().clone();
         if total_len <= BTREE_MAX_KEYS {
           return Self {
-            root: $ptr::new(BTreeNode {
-              rows,
-              children: Vec::new(),
-            }),
+            root: $ptr::new_in(
+              BTreeNode {
+                rows,
+                children: Vec::new_in(alloc.clone()),
+              },
+              alloc,
+            ),
             len: total_len,
           };
         }
 
-        let (mut separators, mut children) = build_leaf_level::<Row>(rows);
+        let (mut separators, mut children) = build_leaf_level::<Row, A>(rows, &alloc);
         while separators.len() > BTREE_MAX_KEYS {
-          (separators, children) = build_internal_level::<Row>(separators, children);
+          (separators, children) = build_internal_level::<Row, A>(separators, children, &alloc);
         }
 
         Self {
-          root: $ptr::new(BTreeNode {
-            rows: separators,
-            children,
-          }),
+          root: $ptr::new_in(
+            BTreeNode {
+              rows: separators,
+              children,
+            },
+            alloc,
+          ),
           len: total_len,
         }
       }
 
-      /// Drains all rows in ascending primary-key order into a flat `Vec<Row>` (used when demoting
-      /// a small tree back to `Small`). Moves elements without cloning when nodes are uniquely
-      /// owned.
-      pub(super) fn into_sorted_vec(self) -> Vec<Row>
+      /// Drains all rows in ascending primary-key order into a flat `Vec<Row, A>` (used when
+      /// demoting a small tree back to `Small`). Moves elements without cloning when nodes are
+      /// uniquely owned.
+      pub(super) fn into_sorted_vec(self) -> Vec<Row, A>
       where
         Row: CheapClone,
       {
-        let mut out = Vec::with_capacity(self.len);
+        let mut out = Vec::with_capacity_in(self.len, self.allocator().clone());
         Self::drain_node(self.root, &mut out);
         out
       }
 
-      fn drain_node(node_ptr: $ptr<BTreeNode<Row>>, out: &mut Vec<Row>)
+      fn drain_node(node_ptr: $ptr<BTreeNode<Row, A>, A>, out: &mut Vec<Row, A>)
       where
         Row: CheapClone,
       {
@@ -130,7 +190,7 @@ macro_rules! define_btree {
         }
       }
 
-      fn collect_node_ref(node: &BTreeNode<Row>, out: &mut Vec<Row>)
+      fn collect_node_ref(node: &BTreeNode<Row, A>, out: &mut Vec<Row, A>)
       where
         Row: CheapClone,
       {
@@ -147,46 +207,6 @@ macro_rules! define_btree {
         }
       }
 
-      #[inline]
-      pub(super) fn first(&self) -> Option<&Row> {
-        let mut node: &BTreeNode<Row> = &self.root;
-        while let Some(child) = node.children.first() {
-          node = child;
-        }
-        node.rows.first()
-      }
-
-      #[inline]
-      pub(super) fn last(&self) -> Option<&Row> {
-        let mut node: &BTreeNode<Row> = &self.root;
-        while let Some(child) = node.children.last() {
-          node = child;
-        }
-        node.rows.last()
-      }
-
-      pub(super) fn get<Pk, K>(&self, pk: &K) -> Option<&Row>
-      where
-        Pk: PrimaryKey<Row>,
-        K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
-      {
-        let mut node: &BTreeNode<Row> = &self.root;
-        loop {
-          match node.rows.binary_search_by(|r| {
-            let r_pk = Pk::extract(r);
-            cmp_radix_pair(&*r_pk, pk)
-          }) {
-            Ok(idx) => return Some(&node.rows[idx]),
-            Err(idx) => {
-              if node.children.is_empty() {
-                return None;
-              }
-              node = &node.children[idx];
-            }
-          }
-        }
-      }
-
       pub(super) fn insert<Pk, K>(mut self, pk: &K, row: Row) -> Self
       where
         Pk: PrimaryKey<Row>,
@@ -199,27 +219,32 @@ macro_rules! define_btree {
             self.len += 1;
             self
           }
-          InsertOutcome::Split { median, right } => Self {
-            root: $ptr::new(BTreeNode {
-              rows: vec![median],
-              children: vec![self.root, right],
-            }),
-            len: self.len + 1,
-          },
+          InsertOutcome::Split { median, right } => {
+            let alloc = self.allocator().clone();
+            let mut rows = Vec::with_capacity_in(1, alloc.clone());
+            rows.push(median);
+            let mut children = Vec::with_capacity_in(2, alloc.clone());
+            children.push(self.root);
+            children.push(right);
+            Self {
+              root: $ptr::new_in(BTreeNode { rows, children }, alloc),
+              len: self.len + 1,
+            }
+          }
         }
       }
 
       fn insert_rec<Pk, K>(
-        node_ptr: &mut $ptr<BTreeNode<Row>>,
+        node_ptr: &mut $ptr<BTreeNode<Row, A>, A>,
         pk: &K,
         row: Row,
-      ) -> InsertOutcome<Row>
+      ) -> InsertOutcome<Row, A>
       where
         Pk: PrimaryKey<Row>,
         K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
-        let node = $ptr::make_mut(node_ptr);
+        let node = $ptr::make_mut_with(node_ptr, BTreeNode::clone_in);
         match node.rows.binary_search_by(|r| {
           let r_pk = Pk::extract(r);
           cmp_radix_pair(&*r_pk, pk)
@@ -236,12 +261,16 @@ macro_rules! define_btree {
               }
               let right_rows = node.rows.split_off(BTREE_B);
               let median = node.rows.pop().expect("split node has left half");
+              let alloc = node.rows.allocator().clone();
               return InsertOutcome::Split {
                 median,
-                right: $ptr::new(BTreeNode {
-                  rows: right_rows,
-                  children: Vec::new(),
-                }),
+                right: $ptr::new_in(
+                  BTreeNode {
+                    rows: right_rows,
+                    children: Vec::new_in(alloc.clone()),
+                  },
+                  alloc,
+                ),
               };
             }
 
@@ -257,12 +286,16 @@ macro_rules! define_btree {
                 let right_rows = node.rows.split_off(BTREE_B);
                 let promoted = node.rows.pop().expect("split internal node has left half");
                 let right_children = node.children.split_off(BTREE_B);
+                let alloc = node.rows.allocator().clone();
                 InsertOutcome::Split {
                   median: promoted,
-                  right: $ptr::new(BTreeNode {
-                    rows: right_rows,
-                    children: right_children,
-                  }),
+                  right: $ptr::new_in(
+                    BTreeNode {
+                      rows: right_rows,
+                      children: right_children,
+                    },
+                    alloc,
+                  ),
                 }
               }
             }
@@ -296,13 +329,13 @@ macro_rules! define_btree {
         Some(self)
       }
 
-      fn remove_rec<Pk, K>(node_ptr: &mut $ptr<BTreeNode<Row>>, pk: &K) -> bool
+      fn remove_rec<Pk, K>(node_ptr: &mut $ptr<BTreeNode<Row, A>, A>, pk: &K) -> bool
       where
         Pk: PrimaryKey<Row>,
         K: RadixKey<Owned = <Pk::Key as RadixKey>::Owned> + ?Sized,
         Row: CheapClone,
       {
-        let node = $ptr::make_mut(node_ptr);
+        let node = $ptr::make_mut_with(node_ptr, BTreeNode::clone_in);
         match node.rows.binary_search_by(|r| {
           let r_pk = Pk::extract(r);
           cmp_radix_pair(&*r_pk, pk)
@@ -332,11 +365,11 @@ macro_rules! define_btree {
         }
       }
 
-      fn remove_max(node_ptr: &mut $ptr<BTreeNode<Row>>) -> Row
+      fn remove_max(node_ptr: &mut $ptr<BTreeNode<Row, A>, A>) -> Row
       where
         Row: CheapClone,
       {
-        let node = $ptr::make_mut(node_ptr);
+        let node = $ptr::make_mut_with(node_ptr, BTreeNode::clone_in);
         if node.children.is_empty() {
           return node.rows.pop().expect("non-empty leaf");
         }
@@ -351,20 +384,20 @@ macro_rules! define_btree {
       /// Repairs an underfull child (`rows.len() == BTREE_MIN_KEYS - 1`) by borrowing from an
       /// immediate sibling with surplus rows, or merging two adjacent siblings with their
       /// separator.
-      fn rebalance_child(parent: &mut BTreeNode<Row>, child_idx: usize)
+      fn rebalance_child(parent: &mut BTreeNode<Row, A>, child_idx: usize)
       where
         Row: CheapClone,
       {
-        // Case 1: borrow from left sibling.
         if child_idx > 0 && parent.children[child_idx - 1].rows.len() > BTREE_MIN_KEYS {
           let (borrowed_row, borrowed_child) = {
-            let left = $ptr::make_mut(&mut parent.children[child_idx - 1]);
+            let left =
+              $ptr::make_mut_with(&mut parent.children[child_idx - 1], BTreeNode::clone_in);
             let row = left.rows.pop().expect("left sibling has surplus rows");
             let child = left.children.pop();
             (row, child)
           };
           let sep = mem::replace(&mut parent.rows[child_idx - 1], borrowed_row);
-          let child = $ptr::make_mut(&mut parent.children[child_idx]);
+          let child = $ptr::make_mut_with(&mut parent.children[child_idx], BTreeNode::clone_in);
           child.rows.insert(0, sep);
           if let Some(c) = borrowed_child {
             child.children.insert(0, c);
@@ -372,12 +405,12 @@ macro_rules! define_btree {
           return;
         }
 
-        // Case 2: borrow from right sibling.
         if child_idx + 1 < parent.children.len()
           && parent.children[child_idx + 1].rows.len() > BTREE_MIN_KEYS
         {
           let (borrowed_row, borrowed_child) = {
-            let right = $ptr::make_mut(&mut parent.children[child_idx + 1]);
+            let right =
+              $ptr::make_mut_with(&mut parent.children[child_idx + 1], BTreeNode::clone_in);
             let row = right.rows.remove(0);
             let child = if right.children.is_empty() {
               None
@@ -387,7 +420,7 @@ macro_rules! define_btree {
             (row, child)
           };
           let sep = mem::replace(&mut parent.rows[child_idx], borrowed_row);
-          let child = $ptr::make_mut(&mut parent.children[child_idx]);
+          let child = $ptr::make_mut_with(&mut parent.children[child_idx], BTreeNode::clone_in);
           child.rows.push(sep);
           if let Some(c) = borrowed_child {
             child.children.push(c);
@@ -395,7 +428,6 @@ macro_rules! define_btree {
           return;
         }
 
-        // Case 3: merge with an adjacent sibling.
         let (left_idx, right_idx) = if child_idx > 0 {
           (child_idx - 1, child_idx)
         } else {
@@ -403,7 +435,7 @@ macro_rules! define_btree {
         };
         let sep = parent.rows.remove(left_idx);
         let right_ptr = parent.children.remove(right_idx);
-        let left = $ptr::make_mut(&mut parent.children[left_idx]);
+        let left = $ptr::make_mut_with(&mut parent.children[left_idx], BTreeNode::clone_in);
         left.rows.push(sep);
         match $ptr::try_unwrap(right_ptr) {
           Ok(right) => {
@@ -420,11 +452,6 @@ macro_rules! define_btree {
           }
         }
       }
-
-      #[inline]
-      pub(super) fn iter(&self) -> TreeIter<'_, Row> {
-        TreeIter::new(&self.root, self.len)
-      }
     }
 
     /// Chooses the number of child nodes `k` when bulk-loading `n > BTREE_MAX_KEYS` sorted entries
@@ -437,9 +464,12 @@ macro_rules! define_btree {
       (m / (BTREE_MIN_KEYS + 4)).clamp(min_k, max_k)
     }
 
-    type LevelOutput<Row> = (Vec<Row>, Vec<$ptr<BTreeNode<Row>>>);
+    type LevelOutput<Row, A> = (Vec<Row, A>, Vec<$ptr<BTreeNode<Row, A>, A>, A>);
 
-    fn build_leaf_level<Row>(rows: Vec<Row>) -> LevelOutput<Row> {
+    fn build_leaf_level<Row, A: Allocator + Clone>(
+      rows: Vec<Row, A>,
+      alloc: &A,
+    ) -> LevelOutput<Row, A> {
       let n = rows.len();
       let k = choose_chunk_count(n);
       let leaf_total = n - (k - 1);
@@ -447,17 +477,20 @@ macro_rules! define_btree {
       let rem = leaf_total % k;
 
       let mut iter = rows.into_iter();
-      let mut separators = Vec::with_capacity(k - 1);
-      let mut nodes = Vec::with_capacity(k);
+      let mut separators = Vec::with_capacity_in(k - 1, alloc.clone());
+      let mut nodes = Vec::with_capacity_in(k, alloc.clone());
 
       for i in 0..k {
         let sz = base + usize::from(i < rem);
-        let mut leaf_rows = Vec::with_capacity(sz);
+        let mut leaf_rows = Vec::with_capacity_in(sz, alloc.clone());
         leaf_rows.extend(iter.by_ref().take(sz));
-        nodes.push($ptr::new(BTreeNode {
-          rows: leaf_rows,
-          children: Vec::new(),
-        }));
+        nodes.push($ptr::new_in(
+          BTreeNode {
+            rows: leaf_rows,
+            children: Vec::new_in(alloc.clone()),
+          },
+          alloc.clone(),
+        ));
         if i + 1 < k {
           separators.push(iter.next().expect("bulk-load separator"));
         }
@@ -466,10 +499,11 @@ macro_rules! define_btree {
       (separators, nodes)
     }
 
-    fn build_internal_level<Row>(
-      rows: Vec<Row>,
-      children: Vec<$ptr<BTreeNode<Row>>>,
-    ) -> LevelOutput<Row> {
+    fn build_internal_level<Row, A: Allocator + Clone>(
+      rows: Vec<Row, A>,
+      children: Vec<$ptr<BTreeNode<Row, A>, A>, A>,
+      alloc: &A,
+    ) -> LevelOutput<Row, A> {
       let n = rows.len();
       debug_assert_eq!(children.len(), n + 1);
       let k = choose_chunk_count(n);
@@ -479,19 +513,22 @@ macro_rules! define_btree {
 
       let mut row_iter = rows.into_iter();
       let mut child_iter = children.into_iter();
-      let mut next_separators = Vec::with_capacity(k - 1);
-      let mut next_nodes = Vec::with_capacity(k);
+      let mut next_separators = Vec::with_capacity_in(k - 1, alloc.clone());
+      let mut next_nodes = Vec::with_capacity_in(k, alloc.clone());
 
       for i in 0..k {
         let sz = base + usize::from(i < rem);
-        let mut node_rows = Vec::with_capacity(sz);
+        let mut node_rows = Vec::with_capacity_in(sz, alloc.clone());
         node_rows.extend(row_iter.by_ref().take(sz));
-        let mut node_children = Vec::with_capacity(sz + 1);
+        let mut node_children = Vec::with_capacity_in(sz + 1, alloc.clone());
         node_children.extend(child_iter.by_ref().take(sz + 1));
-        next_nodes.push($ptr::new(BTreeNode {
-          rows: node_rows,
-          children: node_children,
-        }));
+        next_nodes.push($ptr::new_in(
+          BTreeNode {
+            rows: node_rows,
+            children: node_children,
+          },
+          alloc.clone(),
+        ));
         if i + 1 < k {
           next_separators.push(row_iter.next().expect("bulk-load internal separator"));
         }
@@ -505,15 +542,18 @@ macro_rules! define_btree {
     /// bucket with `BTREE_B = 8`, without heap allocation; taller trees spill to `overflow`).
     const TREE_ITER_INLINE_CAP: usize = 6;
 
-    struct TreeCursor<'a, Row> {
-      nodes: [&'a BTreeNode<Row>; TREE_ITER_INLINE_CAP],
+    type OverflowStack<'a, Row, A> = Vec<(&'a BTreeNode<Row, A>, usize), &'a A>;
+
+    struct TreeCursor<'a, Row, A: Allocator> {
+      nodes: [&'a BTreeNode<Row, A>; TREE_ITER_INLINE_CAP],
       indices: [u8; TREE_ITER_INLINE_CAP],
       len: u8,
       init: bool,
-      overflow: Option<Box<Vec<(&'a BTreeNode<Row>, usize)>>>,
+      alloc: &'a A,
+      overflow: Option<Box<OverflowStack<'a, Row, A>, &'a A>>,
     }
 
-    impl<Row> Clone for TreeCursor<'_, Row> {
+    impl<Row, A: Allocator> Clone for TreeCursor<'_, Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         Self {
@@ -521,26 +561,28 @@ macro_rules! define_btree {
           indices: self.indices,
           len: self.len,
           init: self.init,
+          alloc: self.alloc,
           overflow: self.overflow.clone(),
         }
       }
     }
 
-    impl<'a, Row> TreeCursor<'a, Row> {
+    impl<'a, Row, A: Allocator> TreeCursor<'a, Row, A> {
       #[inline]
-      const fn new(root: &'a BTreeNode<Row>) -> Self {
+      const fn new(root: &'a BTreeNode<Row, A>, alloc: &'a A) -> Self {
         const { assert!(BTREE_MAX_KEYS <= u8::MAX as usize) };
         Self {
           nodes: [root; TREE_ITER_INLINE_CAP],
           indices: [0; TREE_ITER_INLINE_CAP],
           len: 0,
           init: false,
+          alloc,
           overflow: None,
         }
       }
 
       #[inline]
-      fn push(&mut self, node: &'a BTreeNode<Row>, idx: usize) {
+      fn push(&mut self, node: &'a BTreeNode<Row, A>, idx: usize) {
         let len = usize::from(self.len);
         if len < TREE_ITER_INLINE_CAP {
           self.nodes[len] = node;
@@ -549,13 +591,13 @@ macro_rules! define_btree {
         } else {
           self
             .overflow
-            .get_or_insert_with(|| Box::new(Vec::new()))
+            .get_or_insert_with(|| Box::new_in(Vec::new_in(self.alloc), self.alloc))
             .push((node, idx));
         }
       }
 
       #[inline]
-      fn next_forward(&mut self) -> Option<(&'a BTreeNode<Row>, usize)> {
+      fn next_forward(&mut self) -> Option<(&'a BTreeNode<Row, A>, usize)> {
         loop {
           if let Some(overflow) = self.overflow.as_mut()
             && let Some((node, idx)) = overflow.last_mut()
@@ -583,7 +625,7 @@ macro_rules! define_btree {
       }
 
       #[inline]
-      fn next_backward(&mut self) -> Option<(&'a BTreeNode<Row>, usize)> {
+      fn next_backward(&mut self) -> Option<(&'a BTreeNode<Row, A>, usize)> {
         loop {
           if let Some(overflow) = self.overflow.as_mut()
             && let Some((node, idx)) = overflow.last_mut()
@@ -611,16 +653,16 @@ macro_rules! define_btree {
       }
     }
 
-    pub(super) struct TreeIter<'a, Row> {
-      root: &'a BTreeNode<Row>,
+    pub(super) struct TreeIter<'a, Row, A: Allocator> {
+      root: &'a BTreeNode<Row, A>,
       remaining: usize,
       front_leaf: slice::Iter<'a, Row>,
       back_leaf: slice::Iter<'a, Row>,
-      front: TreeCursor<'a, Row>,
-      back: TreeCursor<'a, Row>,
+      front: TreeCursor<'a, Row, A>,
+      back: TreeCursor<'a, Row, A>,
     }
 
-    impl<Row> Clone for TreeIter<'_, Row> {
+    impl<Row, A: Allocator> Clone for TreeIter<'_, Row, A> {
       #[inline]
       fn clone(&self) -> Self {
         Self {
@@ -634,21 +676,21 @@ macro_rules! define_btree {
       }
     }
 
-    impl<'a, Row> TreeIter<'a, Row> {
+    impl<'a, Row, A: Allocator> TreeIter<'a, Row, A> {
       #[inline]
-      fn new(root: &'a BTreeNode<Row>, len: usize) -> Self {
+      fn new(root: &'a BTreeNode<Row, A>, len: usize, alloc: &'a A) -> Self {
         Self {
           root,
           remaining: len,
           front_leaf: [].iter(),
           back_leaf: [].iter(),
-          front: TreeCursor::new(root),
-          back: TreeCursor::new(root),
+          front: TreeCursor::new(root, alloc),
+          back: TreeCursor::new(root, alloc),
         }
       }
 
       #[inline]
-      fn descend_left(&mut self, mut node: &'a BTreeNode<Row>) {
+      fn descend_left(&mut self, mut node: &'a BTreeNode<Row, A>) {
         while !node.children.is_empty() {
           self.front.push(node, 0);
           node = &node.children[0];
@@ -657,7 +699,7 @@ macro_rules! define_btree {
       }
 
       #[inline]
-      fn descend_right(&mut self, mut node: &'a BTreeNode<Row>) {
+      fn descend_right(&mut self, mut node: &'a BTreeNode<Row, A>) {
         while !node.children.is_empty() {
           self.back.push(node, node.rows.len());
           node = node.children.last().expect("internal node has children");
@@ -702,7 +744,7 @@ macro_rules! define_btree {
       }
     }
 
-    impl<'a, Row> Iterator for TreeIter<'a, Row> {
+    impl<'a, Row, A: Allocator> Iterator for TreeIter<'a, Row, A> {
       type Item = &'a Row;
 
       #[inline]
@@ -723,7 +765,7 @@ macro_rules! define_btree {
       }
     }
 
-    impl<Row> DoubleEndedIterator for TreeIter<'_, Row> {
+    impl<Row, A: Allocator> DoubleEndedIterator for TreeIter<'_, Row, A> {
       #[inline]
       fn next_back(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
@@ -737,22 +779,22 @@ macro_rules! define_btree {
       }
     }
 
-    impl<Row> ExactSizeIterator for TreeIter<'_, Row> {}
-    impl<Row> FusedIterator for TreeIter<'_, Row> {}
+    impl<Row, A: Allocator> ExactSizeIterator for TreeIter<'_, Row, A> {}
+    impl<Row, A: Allocator> FusedIterator for TreeIter<'_, Row, A> {}
 
     #[cfg(test)]
-    impl<Row> BTree<Row> {
-      pub(super) fn root_ptr(&self) -> &$ptr<BTreeNode<Row>> {
+    impl<Row, A: Allocator> BTree<Row, A> {
+      pub(super) fn root_ptr(&self) -> &$ptr<BTreeNode<Row, A>, A> {
         &self.root
       }
 
-      pub(super) fn root_children(&self) -> &[$ptr<BTreeNode<Row>>] {
+      pub(super) fn root_children(&self) -> &[$ptr<BTreeNode<Row, A>, A>] {
         &self.root.children
       }
 
       pub(super) fn height(&self) -> usize {
         let mut h = 1;
-        let mut node: &BTreeNode<Row> = &self.root;
+        let mut node: &BTreeNode<Row, A> = &self.root;
         while let Some(child) = node.children.first() {
           h += 1;
           node = child;
@@ -764,8 +806,8 @@ macro_rules! define_btree {
       where
         Pk: PrimaryKey<Row>,
       {
-        fn check<Row, Pk: PrimaryKey<Row>>(
-          node: &BTreeNode<Row>,
+        fn check<Row, Pk: PrimaryKey<Row>, A: Allocator>(
+          node: &BTreeNode<Row, A>,
           is_root: bool,
           depth: usize,
           leaf_depth: &mut Option<usize>,
@@ -808,9 +850,9 @@ macro_rules! define_btree {
               "internal node must have rows.len() + 1 children"
             );
             for (idx, child) in node.children.iter().enumerate() {
-              check::<Row, Pk>(child, false, depth + 1, leaf_depth, count);
+              check::<Row, Pk, A>(child, false, depth + 1, leaf_depth, count);
               if idx < node.rows.len() {
-                let mut right_most: &BTreeNode<Row> = child;
+                let mut right_most: &BTreeNode<Row, A> = child;
                 while let Some(c) = right_most.children.last() {
                   right_most = c;
                 }
@@ -823,7 +865,7 @@ macro_rules! define_btree {
                 );
               }
               if idx > 0 {
-                let mut left_most: &BTreeNode<Row> = child;
+                let mut left_most: &BTreeNode<Row, A> = child;
                 while let Some(c) = left_most.children.first() {
                   left_most = c;
                 }
@@ -841,7 +883,7 @@ macro_rules! define_btree {
 
         let mut leaf_depth = None;
         let mut count = 0;
-        check::<Row, Pk>(&self.root, true, 0, &mut leaf_depth, &mut count);
+        check::<Row, Pk, A>(&self.root, true, 0, &mut leaf_depth, &mut count);
         assert_eq!(count, self.len, "cached len must match node count");
       }
     }

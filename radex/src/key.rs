@@ -1,4 +1,4 @@
-use core::{borrow::Borrow, cmp::Ordering, ops::Deref};
+use core::{alloc::Allocator, borrow::Borrow, cmp::Ordering, ops::Deref};
 use std::vec::Vec;
 
 use iradix::RadixKey;
@@ -114,25 +114,31 @@ const MAX_RETAINED_SCRATCH_BYTES: usize = 4096;
 /// Clears `buf` and releases its heap allocation if its capacity exceeds
 /// `MAX_RETAINED_SCRATCH_BYTES`.
 #[inline]
-pub(crate) fn trim_scratch<T>(buf: &mut Vec<T>) {
+pub(crate) fn trim_scratch<T, A: Allocator>(buf: &mut Vec<T, A>) {
   buf.clear();
   let elem_size = core::mem::size_of::<T>();
   if elem_size > 0 && buf.capacity() > MAX_RETAINED_SCRATCH_BYTES / elem_size {
-    *buf = Vec::new();
+    buf.shrink_to_fit();
   }
 }
 
 /// Clears `buf` and appends all owned components of `key` with a single bounded capacity
 /// reservation so keys with a conservative `size_hint().0` (such as `str::chars`) allocate once.
 #[inline]
-pub(crate) fn fill_owned_key<K: RadixKey + ?Sized>(buf: &mut Vec<K::Owned>, key: &K) {
+pub(crate) fn fill_owned_key<K: RadixKey + ?Sized, A: Allocator>(
+  buf: &mut Vec<K::Owned, A>,
+  key: &K,
+) {
   buf.clear();
   append_owned_key(buf, key);
 }
 
 /// Appends all owned components of `key` into `buf` with a single bounded capacity reservation.
 #[inline]
-pub(crate) fn append_owned_key<K: RadixKey + ?Sized>(buf: &mut Vec<K::Owned>, key: &K) {
+pub(crate) fn append_owned_key<K: RadixKey + ?Sized, A: Allocator>(
+  buf: &mut Vec<K::Owned, A>,
+  key: &K,
+) {
   let iter = key.components();
   let (lo, hi) = iter.size_hint();
   let cap = hi.map_or(lo, |upper| upper.min(lo.saturating_mul(4).max(64)));
