@@ -1,5 +1,5 @@
 use core::{
-  cell::UnsafeCell,
+  cell::{Cell, UnsafeCell},
   marker::PhantomData,
   panic::{RefUnwindSafe, UnwindSafe},
   sync::atomic::{AtomicBool, Ordering},
@@ -152,14 +152,17 @@ fn unwind_safety_matches_arc_and_shared_ref() {
     fn notify_changes_since(&self, _old: &Self) {}
   }
 
-  struct NonRefStateSchema(OnlyUnwind);
+  assert_unwind_safe::<Cell<u8>>();
+  assert_not_impl!(Cell<u8>: RefUnwindSafe);
+
+  struct NonRefStateSchema(Cell<u8>);
   impl Schema for NonRefStateSchema {
-    type Txn = bool;
+    type Txn = u8;
     fn begin(&self) -> Self::Txn {
-      self.0.get().is_null()
+      self.0.get()
     }
     fn commit(txn: Self::Txn) -> Self {
-      Self(UnsafeCell::new(u8::from(txn)))
+      Self(Cell::new(txn))
     }
     #[cfg(feature = "watch")]
     fn notify_changes_since(&self, _old: &Self) {}
@@ -179,7 +182,7 @@ fn unwind_safety_matches_arc_and_shared_ref() {
   }
 
   let _ = RefSafeSchema::commit(RefSafeSchema(PhantomData).begin());
-  let _ = NonRefStateSchema::commit(NonRefStateSchema(UnsafeCell::new(0)).begin());
+  let _ = NonRefStateSchema::commit(NonRefStateSchema(Cell::new(0)).begin());
   let _ = NonRefTxnSchema::commit(NonRefTxnSchema.begin());
 
   assert_ref_unwind_safe::<Txn<'static, RefSafeSchema>>();
