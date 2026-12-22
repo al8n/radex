@@ -57,10 +57,12 @@ pub(crate) struct BucketRc<T, A: Allocator = Global> {
 }
 
 // The count is the only state mutated through a shared owner, and a panic cannot leave it torn.
-impl<T: RefUnwindSafe, A: Allocator + UnwindSafe> UnwindSafe for BucketArc<T, A> {}
-impl<T: RefUnwindSafe, A: Allocator + UnwindSafe> RefUnwindSafe for BucketArc<T, A> {}
-impl<T: RefUnwindSafe, A: Allocator + UnwindSafe> UnwindSafe for BucketRc<T, A> {}
-impl<T: RefUnwindSafe, A: Allocator + UnwindSafe> RefUnwindSafe for BucketRc<T, A> {}
+// Match `Arc<T, A>` and `Rc<T, A>`: shared owners expose `&T` and `&A`, and the last owner drops
+// `A` by value.
+impl<T: RefUnwindSafe, A: Allocator + UnwindSafe + RefUnwindSafe> UnwindSafe for BucketArc<T, A> {}
+impl<T: RefUnwindSafe, A: Allocator + RefUnwindSafe> RefUnwindSafe for BucketArc<T, A> {}
+impl<T: RefUnwindSafe, A: Allocator + UnwindSafe + RefUnwindSafe> UnwindSafe for BucketRc<T, A> {}
+impl<T: RefUnwindSafe, A: Allocator + RefUnwindSafe> RefUnwindSafe for BucketRc<T, A> {}
 
 // A panic cannot unwind across this ABI, so this aborts even in alloc-only builds.
 #[cold]

@@ -1,5 +1,7 @@
 use core::{
   alloc::{AllocError, Allocator, Layout},
+  cell::UnsafeCell,
+  marker::PhantomData,
   panic::{RefUnwindSafe, UnwindSafe},
   ptr::NonNull,
   sync::atomic::{AtomicUsize, Ordering},
@@ -15,6 +17,39 @@ use std::{
 use cheap_clone::CheapClone;
 
 use super::{BucketArc, BucketRc};
+
+macro_rules! assert_not_impl {
+  ($ty:ty: $trait:path) => {{
+    trait AmbiguousIfImpl<A> {
+      fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+    impl<T: ?Sized + $trait> AmbiguousIfImpl<u8> for T {}
+    <$ty as AmbiguousIfImpl<_>>::check();
+  }};
+}
+
+/// Interior-mutable (`UnwindSafe + !RefUnwindSafe`) allocator mirroring a `RefCell` arena.
+struct CellAlloc(UnsafeCell<u8>);
+
+// SAFETY: Delegates every allocation and deallocation unchanged to `Global`.
+unsafe impl Allocator for CellAlloc {
+  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    let _ = self.0.get();
+    Global.allocate(layout)
+  }
+
+  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: The caller returns a live block allocated by `Global` with this layout.
+    unsafe { Global.deallocate(ptr, layout) };
+  }
+}
+
+type OnlyRef = PhantomData<&'static mut ()>;
+type OnlyUnwind = UnsafeCell<u8>;
+type Neither = (OnlyRef, OnlyUnwind);
+type RefOnlyAlloc = &'static mut Global;
+type NeitherAlloc = &'static mut CellAlloc;
 
 #[derive(Default)]
 struct Stats {
@@ -221,9 +256,46 @@ macro_rules! owner_tests {
 
       #[test]
       fn unwind_safety_matches_std() {
-        fn assert_unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
+        fn assert_unwind_safe<T: UnwindSafe>() {}
+        fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
+
+        // Exercise `CellAlloc` so the test-only witness stays live.
+        let cell = $owner::new_in(1u8, CellAlloc(UnsafeCell::new(0)));
+        assert_eq!(*cell, 1);
+
+        // Witness self-checks.
+        assert_unwind_safe::<OnlyUnwind>();
+        assert_not_impl!(OnlyUnwind: RefUnwindSafe);
+        assert_ref_unwind_safe::<OnlyRef>();
+        assert_not_impl!(OnlyRef: UnwindSafe);
+        assert_not_impl!(Neither: UnwindSafe);
+        assert_not_impl!(Neither: RefUnwindSafe);
+        assert_unwind_safe::<CellAlloc>();
+        assert_not_impl!(CellAlloc: RefUnwindSafe);
+        assert_ref_unwind_safe::<RefOnlyAlloc>();
+        assert_not_impl!(RefOnlyAlloc: UnwindSafe);
+        assert_not_impl!(NeitherAlloc: UnwindSafe);
+        assert_not_impl!(NeitherAlloc: RefUnwindSafe);
+
+        // Vary `T` with `Global` (`UnwindSafe + RefUnwindSafe`).
         assert_unwind_safe::<$owner<u8>>();
+        assert_ref_unwind_safe::<$owner<u8>>();
+        assert_unwind_safe::<$owner<OnlyRef>>();
+        assert_ref_unwind_safe::<$owner<OnlyRef>>();
+        assert_not_impl!($owner<OnlyUnwind>: UnwindSafe);
+        assert_not_impl!($owner<OnlyUnwind>: RefUnwindSafe);
+        assert_not_impl!($owner<Neither>: UnwindSafe);
+        assert_not_impl!($owner<Neither>: RefUnwindSafe);
+
+        // Vary `A` with `u8` (`UnwindSafe + RefUnwindSafe`).
         assert_unwind_safe::<$owner<Vec<u8>, Counting>>();
+        assert_ref_unwind_safe::<$owner<Vec<u8>, Counting>>();
+        assert_not_impl!($owner<u8, CellAlloc>: UnwindSafe);
+        assert_not_impl!($owner<u8, CellAlloc>: RefUnwindSafe);
+        assert_not_impl!($owner<u8, RefOnlyAlloc>: UnwindSafe);
+        assert_ref_unwind_safe::<$owner<u8, RefOnlyAlloc>>();
+        assert_not_impl!($owner<u8, NeitherAlloc>: UnwindSafe);
+        assert_not_impl!($owner<u8, NeitherAlloc>: RefUnwindSafe);
       }
     }
   };
@@ -231,6 +303,35 @@ macro_rules! owner_tests {
 
 owner_tests!(arc, BucketArc);
 owner_tests!(rc, BucketRc);
+
+#[test]
+fn bucket_unwind_safety_propagates_from_ptr() {
+  fn assert_unwind_safe<T: UnwindSafe>() {}
+  fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
+
+  macro_rules! check_bucket {
+    ($bucket:ident) => {
+      assert_unwind_safe::<$bucket<u8>>();
+      assert_ref_unwind_safe::<$bucket<u8>>();
+      assert_unwind_safe::<$bucket<u8, Counting>>();
+      assert_ref_unwind_safe::<$bucket<u8, Counting>>();
+      assert_not_impl!($bucket<u8, CellAlloc>: UnwindSafe);
+      assert_not_impl!($bucket<u8, CellAlloc>: RefUnwindSafe);
+      assert_not_impl!($bucket<u8, RefOnlyAlloc>: UnwindSafe);
+      assert_ref_unwind_safe::<$bucket<u8, RefOnlyAlloc>>();
+      assert_not_impl!($bucket<u8, NeitherAlloc>: UnwindSafe);
+      assert_not_impl!($bucket<u8, NeitherAlloc>: RefUnwindSafe);
+      assert_not_impl!($bucket<OnlyUnwind>: UnwindSafe);
+      assert_not_impl!($bucket<OnlyUnwind>: RefUnwindSafe);
+      assert_not_impl!($bucket<OnlyRef>: UnwindSafe);
+      assert_ref_unwind_safe::<$bucket<OnlyRef>>();
+    };
+  }
+
+  use crate::{Bucket as SyncBucket, unsync::Bucket as UnsyncBucket};
+  check_bucket!(SyncBucket);
+  check_bucket!(UnsyncBucket);
+}
 
 #[test]
 fn arc_is_send_and_sync() {

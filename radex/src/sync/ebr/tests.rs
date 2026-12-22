@@ -1,4 +1,9 @@
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+  cell::UnsafeCell,
+  marker::PhantomData,
+  panic::{RefUnwindSafe, UnwindSafe},
+  sync::atomic::{AtomicBool, Ordering},
+};
 use std::{
   string::{String, ToString},
   sync::{Arc, Barrier},
@@ -6,7 +11,22 @@ use std::{
   vec::Vec,
 };
 
-use super::{ReadGuard, Root, Snapshot};
+use super::{
+  super::{Radex, Txn},
+  ReadGuard, Root, Snapshot,
+};
+use crate::Schema;
+
+macro_rules! assert_not_impl {
+  ($ty:ty: $trait:path) => {{
+    trait AmbiguousIfImpl<A> {
+      fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+    impl<T: ?Sized + $trait> AmbiguousIfImpl<u8> for T {}
+    <$ty as AmbiguousIfImpl<_>>::check();
+  }};
+}
 
 #[test]
 fn read_guard_pins_replaced_snapshot() {
@@ -61,6 +81,113 @@ fn snapshot_is_send_and_sync() {
   fn assert_send_sync<T: Send + Sync>() {}
   assert_send_sync::<Snapshot<String>>();
   assert_send_sync::<Root<String>>();
+  assert_not_impl!(ReadGuard<'static, String>: Send);
+  assert_not_impl!(ReadGuard<'static, String>: Sync);
+}
+
+#[test]
+fn unwind_safety_matches_arc_and_shared_ref() {
+  fn assert_unwind_safe<T: UnwindSafe>() {}
+  fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
+
+  // `&mut ()` is `!UnwindSafe + RefUnwindSafe`; `UnsafeCell` is `UnwindSafe + !RefUnwindSafe`.
+  type OnlyRef = PhantomData<&'static mut ()>;
+  type OnlyUnwind = UnsafeCell<u8>;
+  type Neither = (OnlyRef, OnlyUnwind);
+
+  assert_unwind_safe::<String>();
+  assert_ref_unwind_safe::<String>();
+  assert_unwind_safe::<OnlyUnwind>();
+  assert_not_impl!(OnlyUnwind: RefUnwindSafe);
+  assert_ref_unwind_safe::<OnlyRef>();
+  assert_not_impl!(OnlyRef: UnwindSafe);
+  assert_not_impl!(Neither: UnwindSafe);
+  assert_not_impl!(Neither: RefUnwindSafe);
+
+  macro_rules! assert_both_unwind_safe {
+    ($s:ty) => {
+      assert_unwind_safe::<Root<$s>>();
+      assert_ref_unwind_safe::<Root<$s>>();
+      assert_unwind_safe::<Radex<$s>>();
+      assert_ref_unwind_safe::<Radex<$s>>();
+      assert_unwind_safe::<&'static Radex<$s>>();
+      assert_ref_unwind_safe::<&'static Radex<$s>>();
+      assert_unwind_safe::<ReadGuard<'static, $s>>();
+      assert_ref_unwind_safe::<ReadGuard<'static, $s>>();
+      assert_unwind_safe::<Snapshot<$s>>();
+      assert_ref_unwind_safe::<Snapshot<$s>>();
+    };
+  }
+
+  macro_rules! assert_neither_unwind_safe {
+    ($s:ty) => {
+      assert_not_impl!(Root<$s>: UnwindSafe);
+      assert_not_impl!(Root<$s>: RefUnwindSafe);
+      assert_not_impl!(Radex<$s>: UnwindSafe);
+      assert_not_impl!(Radex<$s>: RefUnwindSafe);
+      assert_not_impl!(&'static Radex<$s>: UnwindSafe);
+      assert_not_impl!(&'static Radex<$s>: RefUnwindSafe);
+      assert_not_impl!(ReadGuard<'static, $s>: UnwindSafe);
+      assert_not_impl!(ReadGuard<'static, $s>: RefUnwindSafe);
+      assert_not_impl!(Snapshot<$s>: UnwindSafe);
+      assert_not_impl!(Snapshot<$s>: RefUnwindSafe);
+    };
+  }
+
+  assert_both_unwind_safe!(String);
+  assert_both_unwind_safe!(OnlyRef);
+  assert_neither_unwind_safe!(OnlyUnwind);
+  assert_neither_unwind_safe!(Neither);
+
+  struct RefSafeSchema(OnlyRef);
+  impl Schema for RefSafeSchema {
+    type Txn = OnlyRef;
+    fn begin(&self) -> Self::Txn {
+      self.0
+    }
+    fn commit(txn: Self::Txn) -> Self {
+      Self(txn)
+    }
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  struct NonRefStateSchema(OnlyUnwind);
+  impl Schema for NonRefStateSchema {
+    type Txn = bool;
+    fn begin(&self) -> Self::Txn {
+      self.0.get().is_null()
+    }
+    fn commit(txn: Self::Txn) -> Self {
+      Self(UnsafeCell::new(u8::from(txn)))
+    }
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  struct NonRefTxnSchema;
+  impl Schema for NonRefTxnSchema {
+    type Txn = OnlyUnwind;
+    fn begin(&self) -> Self::Txn {
+      UnsafeCell::new(0)
+    }
+    fn commit(_txn: Self::Txn) -> Self {
+      Self
+    }
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  let _ = RefSafeSchema::commit(RefSafeSchema(PhantomData).begin());
+  let _ = NonRefStateSchema::commit(NonRefStateSchema(UnsafeCell::new(0)).begin());
+  let _ = NonRefTxnSchema::commit(NonRefTxnSchema.begin());
+
+  assert_ref_unwind_safe::<Txn<'static, RefSafeSchema>>();
+  assert_not_impl!(Txn<'static, RefSafeSchema>: UnwindSafe);
+  assert_not_impl!(Txn<'static, NonRefStateSchema>: UnwindSafe);
+  assert_not_impl!(Txn<'static, NonRefStateSchema>: RefUnwindSafe);
+  assert_not_impl!(Txn<'static, NonRefTxnSchema>: UnwindSafe);
+  assert_not_impl!(Txn<'static, NonRefTxnSchema>: RefUnwindSafe);
 }
 
 #[test]

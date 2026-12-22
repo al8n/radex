@@ -2,7 +2,14 @@
 //!
 //! Every use of `sdd` lives in this module, and no `sdd` type appears in a public signature.
 
-use core::{fmt, marker::PhantomData, ops::Deref, ptr::NonNull, sync::atomic::Ordering};
+use core::{
+  fmt,
+  marker::PhantomData,
+  ops::Deref,
+  panic::{RefUnwindSafe, UnwindSafe},
+  ptr::NonNull,
+  sync::atomic::Ordering,
+};
 
 use cheap_clone::CheapClone;
 use sdd::{AtomicShared, Guard, Shared, Tag};
@@ -18,6 +25,12 @@ const NULL_ROOT: &str = "radex: published snapshot root is never null";
 pub(super) struct Root<S> {
   cell: AtomicShared<S>,
 }
+
+// Published snapshots are immutable behind shared references, so `Root<S>` follows `Arc<S>`'s
+// unwind-safety bounds rather than `sdd::AtomicShared<S>`'s `UnwindSafe` and unconditional
+// `RefUnwindSafe` defaults.
+impl<S: RefUnwindSafe> UnwindSafe for Root<S> {}
+impl<S: RefUnwindSafe> RefUnwindSafe for Root<S> {}
 
 impl<S: Send + 'static> Root<S> {
   /// Creates a root publishing `initial`.
@@ -108,6 +121,11 @@ pub struct ReadGuard<'a, S> {
   _db: PhantomData<&'a Radex<S>>,
 }
 
+// `ReadGuard` holds a shared borrow of one published snapshot and pins the thread-local epoch
+// collector, matching `&'a S`'s unwind-safety bounds.
+impl<S: RefUnwindSafe> UnwindSafe for ReadGuard<'_, S> {}
+impl<S: RefUnwindSafe> RefUnwindSafe for ReadGuard<'_, S> {}
+
 impl<S> Deref for ReadGuard<'_, S> {
   type Target = S;
 
@@ -142,6 +160,10 @@ impl<S: fmt::Debug> fmt::Debug for ReadGuard<'_, S> {
 /// threads, or held across `.await` points. Dropping the last handle hands the snapshot to the
 /// epoch collector, which destroys it once no reader can still observe it.
 pub struct Snapshot<S>(Shared<S>);
+
+// `Snapshot` is a shared reference-counted handle exposing only `&S`, matching `Arc<S>`.
+impl<S: RefUnwindSafe> UnwindSafe for Snapshot<S> {}
+impl<S: RefUnwindSafe> RefUnwindSafe for Snapshot<S> {}
 
 impl<S> Deref for Snapshot<S> {
   type Target = S;
