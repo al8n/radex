@@ -70,7 +70,8 @@ trap cleanup EXIT
 git -C "$head_tree" worktree add --detach "$base_tree" "$base_rev"
 created_worktree=1
 
-# Criterion bench targets declared by package `radex`, excluding the Callgrind `icount` harness.
+# Criterion regression bench targets declared by package `radex`, excluding the Callgrind
+# `icount` harness and the standalone `sdd_vs_arc_swap` head-to-head comparison bench.
 benches() {
   cargo metadata --no-deps --format-version 1 --manifest-path "$1/Cargo.toml" \
     | python3 -c '
@@ -79,7 +80,7 @@ for package in json.load(sys.stdin)["packages"]:
     if package.get("name") != "radex":
         continue
     for target in package["targets"]:
-        if "bench" in target["kind"] and target["name"] != "icount":
+        if "bench" in target["kind"] and target["name"] not in ("icount", "sdd_vs_arc_swap"):
             print(target["name"])
 ' | sort
 }

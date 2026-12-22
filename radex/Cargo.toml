@@ -44,6 +44,11 @@ harness = false
 required-features = ["std"]
 
 [[bench]]
+name = "sdd_vs_arc_swap"
+harness = false
+required-features = ["std"]
+
+[[bench]]
 name = "icount"
 harness = false
 required-features = ["std"]

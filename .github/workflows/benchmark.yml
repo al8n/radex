@@ -193,6 +193,69 @@ jobs:
           fi
           cat "$wall_table" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Run sdd vs arc-swap head-to-head benchmark
+        if: ${{ env.AB_FILTER == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdd_crit="$RUNNER_TEMP/ab/sdd-vs-arc-swap-criterion"
+          sdd_table="$RUNNER_TEMP/ab/sdd-vs-arc-swap.md"
+          rm -rf "$sdd_crit"
+          mkdir -p "$sdd_crit"
+          host_triple="$(rustc -vV | awk '/^host:/ && !found {print $2; found=1}')"
+          target_rustflags_var="CARGO_TARGET_$(printf '%s' "$host_triple" | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS"
+          env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+            "${target_rustflags_var}=-C llvm-args=-align-all-functions=6 -C symbol-mangling-version=v0" \
+            CRITERION_HOME="$sdd_crit" \
+            cargo bench -p radex --target "$host_triple" --bench sdd_vs_arc_swap -- --quick --save-baseline head
+          python3 - "$sdd_crit" "${{ matrix.label }}" "$AB_HOST" <<'PY' | tee "$sdd_table"
+          import json, os, sys
+
+          crit_home, label, host = sys.argv[1], sys.argv[2], sys.argv[3]
+          rows = {}
+          for root, _, files in os.walk(crit_home):
+              if os.path.basename(root) == "head" and "estimates.json" in files:
+                  rel = os.path.relpath(os.path.dirname(root), crit_home)
+                  with open(os.path.join(root, "estimates.json"), encoding="utf-8") as fh:
+                      est = json.load(fh)
+                  rows[rel] = est["median"]["point_estimate"]
+
+          def fmt_ns(ns):
+              if ns >= 1e6:
+                  return f"{ns / 1e6:.2f} ms"
+              if ns >= 1e3:
+                  return f"{ns / 1e3:.2f} us"
+              return f"{ns:.2f} ns"
+
+          def fmt_ratio(sdd_ns, other_ns):
+              if sdd_ns is None or other_ns is None or sdd_ns == 0:
+                  return "-"
+              ratio = other_ns / sdd_ns
+              if ratio >= 1.0:
+                  return f"{ratio:.2f}x faster"
+              return f"{1.0 / ratio:.2f}x slower"
+
+          print(f"\n### sdd vs arc-swap head-to-head ({label} — {host})\n")
+          print("| Benchmark | Median | vs `arc_swap_guard` | vs `arc_swap_load_full` |")
+          print("| --- | ---: | ---: | ---: |")
+          for name in sorted(rows):
+              parts = name.split("/")
+              vs_guard = "-"
+              vs_full = "-"
+              if len(parts) >= 2 and parts[1].startswith("sdd_"):
+                  suffix = "/" + "/".join(parts[2:]) if len(parts) > 2 else ""
+                  g_key = f"{parts[0]}/arc_swap_guard{suffix}"
+                  f_key = f"{parts[0]}/arc_swap_load_full{suffix}"
+                  vs_guard = fmt_ratio(rows[name], rows.get(g_key))
+                  vs_full = fmt_ratio(rows[name], rows.get(f_key))
+              print(f"| `{name}` | {fmt_ns(rows[name])} | {vs_guard} | {vs_full} |")
+          PY
+          if ! grep -q '^|' "$sdd_table"; then
+            echo "::error::sdd_vs_arc_swap summary table is empty"
+            exit 1
+          fi
+          cat "$sdd_table" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload A/B benchmark results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -200,6 +263,7 @@ jobs:
           name: ab-bench-${{ matrix.label }}
           path: |
             ${{ runner.temp }}/ab/wall-table.md
+            ${{ runner.temp }}/ab/sdd-vs-arc-swap.md
             ${{ runner.temp }}/ab/criterion/
           retention-days: 30
 
