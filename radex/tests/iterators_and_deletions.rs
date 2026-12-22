@@ -1257,3 +1257,806 @@ fn index_free_remove_where_coalesces_fixed_width_subtrees_with_zero_clones() {
   assert_eq!(usnap.len(), 5);
   assert_eq!(clones.get(), 0);
 }
+
+#[test]
+fn borrowed_key_and_forwarding_radix_keys_sync_and_unsync() {
+  use alloc::rc::Rc;
+  use core::ops::Deref;
+
+  use radex::{BorrowedKey, BorrowedKeyIter};
+
+  // Exercise re-exported `BorrowedKey` & `BorrowedKeyIter` helpers directly.
+  let bk: &BorrowedKey<&str, String> = BorrowedKey::new(&["api", "v1", "users"]);
+  assert_eq!(bk.as_slice(), &["api", "v1", "users"]);
+  assert_eq!(bk.len(), 3);
+  assert!(!bk.is_empty());
+  let mut bk_iter: BorrowedKeyIter<'_, &str> =
+    <BorrowedKey<&str, String> as RadixKey>::components(bk);
+  assert_eq!(bk_iter.as_slice(), &["api", "v1", "users"]);
+  assert_eq!(bk_iter.len(), 3);
+  assert_eq!(bk_iter.next(), Some("api"));
+  assert_eq!(bk_iter.next_back(), Some("users"));
+  assert_eq!(bk_iter.as_slice(), &["v1"]);
+
+  // Local zero-copy `QueryKey<[C]>` bridge over `iradix::BorrowedKey<B, C>`.
+  struct BorrowedSlice<'a, B, C>(&'a BorrowedKey<B, C>);
+
+  impl<B, C> QueryKey<[C]> for BorrowedSlice<'_, B, C>
+  where
+    B: Deref,
+    B::Target: Ord,
+    C: Borrow<B::Target> + for<'b> From<&'b B::Target> + Ord + Clone,
+  {
+    type Key = BorrowedKey<B, C>;
+
+    fn as_query_key(&self) -> &Self::Key {
+      self.0
+    }
+  }
+
+  #[derive(Debug, PartialEq, Eq)]
+  struct Route {
+    path: Vec<String>,
+    owner: Box<str>,
+    service: Arc<str>,
+    zone: Rc<str>,
+    tier: Cow<'static, str>,
+    method: &'static str,
+  }
+
+  type RouteRow = Rc<Route>;
+
+  struct RoutePath;
+  impl PrimaryKey<RouteRow> for RoutePath {
+    type Key = [String];
+    type Ref<'a> = &'a [String];
+    fn extract(row: &RouteRow) -> Self::Ref<'_> {
+      row.path.as_slice()
+    }
+  }
+
+  // Forwarding `RadixKey` impls from `iradix 0.5`: Box<str>, Arc<str>, Rc<str>, Cow<'_, str>, &str.
+  struct ByOwner;
+  impl KeyExtractor<RouteRow> for ByOwner {
+    const NAME: &'static str = "routes.owner";
+    type Key = Box<str>;
+    type Ref<'a> = &'a Box<str>;
+    fn extract(row: &RouteRow) -> Option<Self::Ref<'_>> {
+      Some(&row.owner)
+    }
+  }
+
+  struct ByService;
+  impl KeyExtractor<RouteRow> for ByService {
+    const NAME: &'static str = "routes.service";
+    type Key = Arc<str>;
+    type Ref<'a> = &'a Arc<str>;
+    fn extract(row: &RouteRow) -> Option<Self::Ref<'_>> {
+      Some(&row.service)
+    }
+  }
+
+  struct ByZone;
+  impl KeyExtractor<RouteRow> for ByZone {
+    const NAME: &'static str = "routes.zone";
+    type Key = Rc<str>;
+    type Ref<'a> = &'a Rc<str>;
+    fn extract(row: &RouteRow) -> Option<Self::Ref<'_>> {
+      Some(&row.zone)
+    }
+  }
+
+  struct ByTier;
+  impl KeyExtractor<RouteRow> for ByTier {
+    const NAME: &'static str = "routes.tier";
+    type Key = Cow<'static, str>;
+    type Ref<'a> = &'a Cow<'static, str>;
+    fn extract(row: &RouteRow) -> Option<Self::Ref<'_>> {
+      Some(&row.tier)
+    }
+  }
+
+  struct ByMethod;
+  impl MultiKeyExtractor<RouteRow> for ByMethod {
+    const NAME: &'static str = "routes.method";
+    type Key = &'static str;
+    type Ref<'a> = &'a &'static str;
+    type Iter<'a> = core::iter::Once<&'a &'static str>;
+    fn extract(row: &RouteRow) -> Self::Iter<'_> {
+      core::iter::once(&row.method)
+    }
+  }
+
+  let mk = |segs: &[&str],
+            owner: &str,
+            svc: &str,
+            zone: &str,
+            tier: &'static str,
+            method: &'static str| {
+    Rc::new(Route {
+      path: segs.iter().map(|s| String::from(*s)).collect(),
+      owner: Box::from(owner),
+      service: Arc::from(svc),
+      zone: Rc::from(zone),
+      tier: Cow::Borrowed(tier),
+      method,
+    })
+  };
+
+  macro_rules! check_routes {
+    ($table_ty:ty) => {{
+      let tbl = <$table_ty>::new();
+      let mut tx = tbl.txn();
+      tx.insert(mk(&["api", "v1"], "team-a", "edge", "us-east", "gold", "GET"))
+        .unwrap();
+      tx.insert(mk(
+        &["api", "v1", "users"],
+        "team-b",
+        "identity",
+        "us-east",
+        "gold",
+        "POST",
+      ))
+      .unwrap();
+      tx.insert(mk(
+        &["api", "v2", "orders"],
+        "team-c",
+        "commerce",
+        "eu-west",
+        "silver",
+        "GET",
+      ))
+      .unwrap();
+      let snap = tx.commit();
+
+      // Zero-allocation `BorrowedKey` queries directly on `primary()` plus `iradix 0.5` `iter()`/`keys()`.
+      assert_eq!(
+        snap
+          .primary()
+          .get(BorrowedKey::new(&["api", "v1", "users"]))
+          .unwrap()
+          .owner
+          .as_ref(),
+        "team-b"
+      );
+      assert_eq!(
+        snap
+          .primary()
+          .get_ancestor(BorrowedKey::new(&["api", "v1", "posts"]))
+          .unwrap()
+          .owner
+          .as_ref(),
+        "team-a"
+      );
+      assert_eq!(
+        snap
+          .primary()
+          .walk_prefix(BorrowedKey::new(&["api", "v1"]))
+          .count(),
+        2
+      );
+      let raw_keys: Vec<Vec<String>> = snap.primary().keys().collect();
+      assert_eq!(raw_keys.len(), 3);
+      assert_eq!(raw_keys[0], alloc::vec![String::from("api"), String::from("v1")]);
+      let raw_entries: Vec<(Vec<String>, &str)> = snap
+        .primary()
+        .iter()
+        .map(|(k, r)| (k, r.owner.as_ref()))
+        .collect();
+      assert_eq!(raw_entries.len(), 3);
+      let mut for_in_owners = Vec::new();
+      for (_k, r) in snap.primary() {
+        for_in_owners.push(r.owner.as_ref());
+      }
+      assert_eq!(for_in_owners, alloc::vec!["team-a", "team-b", "team-c"]);
+
+      // Zero-allocation `BorrowedKey` queries through `QueryKey<[String]>`.
+      assert_eq!(
+        snap
+          .get(&BorrowedSlice(BorrowedKey::new(&["api", "v2", "orders"])))
+          .unwrap()
+          .owner
+          .as_ref(),
+        "team-c"
+      );
+      assert_eq!(
+        snap
+          .longest_prefix(&BorrowedSlice(BorrowedKey::new(&["api", "v1", "unknown"])))
+          .unwrap()
+          .owner
+          .as_ref(),
+        "team-a"
+      );
+      assert_eq!(
+        snap
+          .iter_prefix(&BorrowedSlice(BorrowedKey::new(&["api", "v1"])))
+          .count(),
+        2
+      );
+
+      // Forwarding `RadixKey` index lookups (`Box<str>`, `Arc<str>`, `Rc<str>`, `Cow<str>`, `&str`).
+      let (by_owner, by_svc, by_zone, by_tier, by_method) = snap.indexes();
+      assert_eq!(by_owner.get(&Box::<str>::from("team-b")).unwrap().service.as_ref(), "identity");
+      assert_eq!(by_owner.trie().get("team-b").unwrap().service.as_ref(), "identity");
+      assert_eq!(by_svc.count_exact(&Arc::<str>::from("commerce")), 1);
+      assert_eq!(by_zone.count_exact(&Rc::<str>::from("us-east")), 2);
+      assert_eq!(by_tier.count_exact(&Cow::Borrowed("gold")), 2);
+      assert_eq!(by_method.count_exact(&"GET"), 2);
+
+      // Zero-allocation deletion via `BorrowedKey` + `QueryKey<[String]>`.
+      let mut tx2 = snap.txn();
+      assert_eq!(
+        tx2.remove_prefix(&BorrowedSlice(BorrowedKey::new(&["api", "v1"]))),
+        2
+      );
+      assert!(
+        tx2
+          .remove(&BorrowedSlice(BorrowedKey::new(&["api", "v2", "orders"])))
+          .is_some()
+      );
+      assert!(tx2.commit().is_empty());
+    }};
+  }
+
+  type SyncRouteIdx = (
+    UniqueIndex<RouteRow, ByOwner>,
+    SecondaryIndex<RouteRow, ByService>,
+    SecondaryIndex<RouteRow, ByZone>,
+    SecondaryIndex<RouteRow, ByTier>,
+    MultiIndex<RouteRow, ByMethod>,
+  );
+  type UnsyncRouteIdx = (
+    unsync::UniqueIndex<RouteRow, ByOwner>,
+    unsync::SecondaryIndex<RouteRow, ByService>,
+    unsync::SecondaryIndex<RouteRow, ByZone>,
+    unsync::SecondaryIndex<RouteRow, ByTier>,
+    unsync::MultiIndex<RouteRow, ByMethod>,
+  );
+
+  check_routes!(Table<RouteRow, RoutePath, SyncRouteIdx>);
+  check_routes!(unsync::Table<RouteRow, RoutePath, UnsyncRouteIdx>);
+}
+
+#[test]
+fn row_iter_and_bucketed_iter_clone_debug_size_hint_count_last_fold() {
+  use alloc::format;
+
+  use radex::{Bucket, BucketedIter, RowIter};
+
+  // Minimal-bound compile-time probes: `Clone` needs neither `Row: Clone` nor `C: Ord`, and
+  // `Debug` does not require `C: Debug` or `Row: Clone`.
+  #[derive(Clone)]
+  struct NoOrd;
+  struct NoClone;
+  #[derive(Debug)]
+  struct NoCloneDebug;
+  #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+  struct NoDebugOrd;
+
+  fn assert_row_iter_clone<'a, C: Clone, R>(it: &RowIter<'a, C, R>) -> RowIter<'a, C, R> {
+    it.clone()
+  }
+  fn assert_unsync_row_iter_clone<'a, C: Clone, R>(
+    it: &unsync::RowIter<'a, C, R>,
+  ) -> unsync::RowIter<'a, C, R> {
+    it.clone()
+  }
+  fn assert_bucketed_iter_clone<'a, C: Clone, R>(
+    it: &BucketedIter<'a, C, R>,
+  ) -> BucketedIter<'a, C, R> {
+    it.clone()
+  }
+  fn assert_unsync_bucketed_iter_clone<'a, C: Clone, R>(
+    it: &unsync::BucketedIter<'a, C, R>,
+  ) -> unsync::BucketedIter<'a, C, R> {
+    it.clone()
+  }
+  fn assert_row_iter_debug<'a, C: Ord + Clone, R: core::fmt::Debug>(it: &RowIter<'a, C, R>) {
+    let _ = format!("{it:?}");
+  }
+  fn assert_unsync_row_iter_debug<'a, C: Ord + Clone, R: core::fmt::Debug>(
+    it: &unsync::RowIter<'a, C, R>,
+  ) {
+    let _ = format!("{it:?}");
+  }
+  fn assert_bucketed_iter_debug<'a, C: Ord + Clone, R: core::fmt::Debug>(
+    it: &BucketedIter<'a, C, R>,
+  ) {
+    let _ = format!("{it:?}");
+  }
+  fn assert_unsync_bucketed_iter_debug<'a, C: Ord + Clone, R: core::fmt::Debug>(
+    it: &unsync::BucketedIter<'a, C, R>,
+  ) {
+    let _ = format!("{it:?}");
+  }
+  let _ = assert_row_iter_clone::<NoOrd, NoClone>;
+  let _ = assert_unsync_row_iter_clone::<NoOrd, NoClone>;
+  let _ = assert_bucketed_iter_clone::<NoOrd, NoClone>;
+  let _ = assert_unsync_bucketed_iter_clone::<NoOrd, NoClone>;
+  let _ = assert_row_iter_debug::<NoDebugOrd, NoCloneDebug>;
+  let _ = assert_unsync_row_iter_debug::<NoDebugOrd, NoCloneDebug>;
+  let _ = assert_bucketed_iter_debug::<NoDebugOrd, NoCloneDebug>;
+  let _ = assert_unsync_bucketed_iter_debug::<NoDebugOrd, NoCloneDebug>;
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  struct NumItem {
+    id: &'static str,
+    group: &'static str,
+    seq: u32,
+  }
+  impl CheapClone for NumItem {}
+
+  struct NumId;
+  impl PrimaryKey<NumItem> for NumId {
+    type Key = str;
+    type Ref<'a> = &'a str;
+    fn extract(row: &NumItem) -> Self::Ref<'_> {
+      row.id
+    }
+  }
+
+  struct NumGroup;
+  impl KeyExtractor<NumItem> for NumGroup {
+    const NAME: &'static str = "num.group";
+    type Key = str;
+    type Ref<'a> = &'a str;
+    fn extract(row: &NumItem) -> Option<Self::Ref<'_>> {
+      Some(row.group)
+    }
+  }
+
+  macro_rules! assert_row_cursor_contract {
+    ($make_iter:expr, $expected:expr, $exact_hint:expr) => {{
+      let expected: Vec<u32> = $expected;
+      let mut it = $make_iter;
+
+      let (lo, hi) = it.size_hint();
+      assert!(
+        lo <= expected.len(),
+        "lower bound {lo} > {}",
+        expected.len()
+      );
+      if let Some(h) = hi {
+        assert!(expected.len() <= h, "upper bound {h} < {}", expected.len());
+      }
+      if $exact_hint {
+        assert_eq!((lo, hi), (expected.len(), Some(expected.len())));
+      }
+
+      // Debug does not consume or mutate `it`.
+      let dbg_str = format!("{it:?}");
+      let expected_rows: Vec<&NumItem> = it.clone().collect();
+      assert_eq!(dbg_str, format!("{expected_rows:?}"));
+
+      assert_eq!(it.clone().count(), expected.len());
+      assert_eq!(it.clone().last().map(|r| r.seq), expected.last().copied());
+      let folded: Vec<u32> = it.clone().fold(Vec::new(), |mut acc, r| {
+        acc.push(r.seq);
+        acc
+      });
+      assert_eq!(folded, expected);
+
+      // Mid-iteration checks (after stepping once).
+      if let Some(&first_seq) = expected.first() {
+        assert_eq!(it.next().map(|r| r.seq), Some(first_seq));
+        let tail = &expected[1..];
+        let (tlo, thi) = it.size_hint();
+        assert!(tlo <= tail.len());
+        if let Some(h) = thi {
+          assert!(tail.len() <= h);
+        }
+        if $exact_hint {
+          assert_eq!((tlo, thi), (tail.len(), Some(tail.len())));
+        }
+        assert_eq!(it.clone().count(), tail.len());
+        assert_eq!(it.clone().last().map(|r| r.seq), tail.last().copied());
+        let tail_folded: Vec<u32> = it.clone().fold(Vec::new(), |mut acc, r| {
+          acc.push(r.seq);
+          acc
+        });
+        assert_eq!(tail_folded, tail);
+        let tail_collected: Vec<u32> = it.by_ref().map(|r| r.seq).collect();
+        assert_eq!(tail_collected, tail);
+      } else {
+        assert!(it.next().is_none());
+      }
+
+      // Exhausted & fused invariants.
+      assert_eq!(it.size_hint(), (0, Some(0)));
+      assert_eq!(it.clone().count(), 0);
+      assert_eq!(it.clone().last(), None);
+      assert_eq!(it.clone().fold(7u32, |acc, r| acc + r.seq), 7);
+      assert_eq!(format!("{it:?}"), "[]");
+      assert!(it.next().is_none());
+    }};
+  }
+
+  macro_rules! check_sync_and_unsync_iterators {
+    ($table_ty:ty) => {{
+      let tbl = <$table_ty>::new();
+      let mut tx = tbl.txn();
+      // Include prefix "a" with strict descendants "a1" / "a2", plus "b" and "c" across
+      // single-row and multi-row secondary buckets.
+      let rows = [
+        NumItem {
+          id: "a",
+          group: "g",
+          seq: 1,
+        },
+        NumItem {
+          id: "a1",
+          group: "g",
+          seq: 2,
+        },
+        NumItem {
+          id: "a2",
+          group: "g1",
+          seq: 3,
+        },
+        NumItem {
+          id: "b",
+          group: "g1",
+          seq: 4,
+        },
+        NumItem {
+          id: "c",
+          group: "g2",
+          seq: 5,
+        },
+      ];
+      for r in rows {
+        tx.insert(r).unwrap();
+      }
+      let snap = tx.commit();
+
+      // All 6 `RowIter` variants (Values, RevValues, Descendants, RevDescendants with & without
+      // exact match, Range, RevRange).
+      assert_row_cursor_contract!(snap.iter(), alloc::vec![1, 2, 3, 4, 5], true);
+      assert_row_cursor_contract!(snap.iter_rev(), alloc::vec![5, 4, 3, 2, 1], true);
+      assert_row_cursor_contract!(snap.iter_prefix("a"), alloc::vec![1, 2, 3], false);
+      assert_row_cursor_contract!(snap.iter_prefix_rev("a"), alloc::vec![3, 2, 1], false);
+      assert_row_cursor_contract!(snap.iter_prefix_rev("a0"), alloc::vec![], false);
+      assert_row_cursor_contract!(snap.iter_prefix_rev("b"), alloc::vec![4], false);
+      assert_row_cursor_contract!(snap.iter_lower_bound("a2"), alloc::vec![3, 4, 5], false);
+      assert_row_cursor_contract!(
+        snap.iter_reverse_lower_bound("a2"),
+        alloc::vec![3, 2, 1],
+        false
+      );
+
+      // RevDescendants with NO exact match at prefix (e.g. prefix "a" after removing exact "a").
+      let mut tx_no_exact = snap.txn();
+      assert!(tx_no_exact.remove("a").is_some());
+      let snap_no_exact = tx_no_exact.commit();
+      assert_row_cursor_contract!(snap_no_exact.iter_prefix_rev("a"), alloc::vec![3, 2], false);
+
+      // All 6 `BucketedIter` variants on SecondaryIndex (including `RevDescendants` with & without
+      // exact match).
+      let sec = snap.indexes();
+      assert_row_cursor_contract!(sec.iter(), alloc::vec![1, 2, 3, 4, 5], false);
+      assert_row_cursor_contract!(sec.iter_rev(), alloc::vec![5, 4, 3, 2, 1], false);
+      assert_row_cursor_contract!(sec.iter_prefix("g"), alloc::vec![1, 2, 3, 4, 5], false);
+      assert_row_cursor_contract!(sec.iter_prefix_rev("g"), alloc::vec![5, 4, 3, 2, 1], false);
+      assert_row_cursor_contract!(sec.iter_prefix_rev("g1"), alloc::vec![4, 3], false);
+      assert_row_cursor_contract!(sec.iter_prefix_rev("z"), alloc::vec![], false);
+      assert_row_cursor_contract!(sec.iter_lower_bound("g1"), alloc::vec![3, 4, 5], false);
+      assert_row_cursor_contract!(
+        sec.iter_reverse_lower_bound("g1"),
+        alloc::vec![4, 3, 2, 1],
+        false
+      );
+
+      // Remove "a1" too so bucket "g" disappears while "g1" and "g2" survive as strict descendants.
+      let mut tx_g = snap_no_exact.txn();
+      assert!(tx_g.remove("a1").is_some());
+      let snap_g = tx_g.commit();
+      assert_row_cursor_contract!(
+        snap_g.indexes().iter_prefix_rev("g"),
+        alloc::vec![5, 4, 3],
+        false
+      );
+
+      // Single-bucket `BucketedIter` advanced into its FINAL bucket (`source` exhausted while
+      // `self.current` still has items) for both forward and reverse `size_hint`, `last`, `count`,
+      // and `fold`.
+      let mut single_b_fwd = sec.iter_prefix("g1");
+      assert_eq!(single_b_fwd.next().map(|r| r.seq), Some(3));
+      assert_eq!(single_b_fwd.size_hint(), (1, Some(1)));
+      assert_eq!(single_b_fwd.clone().count(), 1);
+      assert_eq!(single_b_fwd.clone().last().map(|r| r.seq), Some(4));
+      assert_eq!(
+        single_b_fwd.clone().fold(Vec::new(), |mut v, r| {
+          v.push(r.seq);
+          v
+        }),
+        alloc::vec![4]
+      );
+
+      let mut single_b_rev = sec.iter_prefix_rev("g1");
+      assert_eq!(single_b_rev.next().map(|r| r.seq), Some(4));
+      assert_eq!(single_b_rev.size_hint(), (1, Some(1)));
+      assert_eq!(single_b_rev.clone().count(), 1);
+      assert_eq!(single_b_rev.clone().last().map(|r| r.seq), Some(3));
+      assert_eq!(
+        single_b_rev.clone().fold(Vec::new(), |mut v, r| {
+          v.push(r.seq);
+          v
+        }),
+        alloc::vec![3]
+      );
+
+      // `ExactBucketIter` `count`, `last`, `fold`, `rfold` for Single, Small, and empty buckets
+      // (forward and reverse).
+      for (key, asc) in [
+        ("g2", alloc::vec![5]),
+        ("g1", alloc::vec![3, 4]),
+        ("missing", alloc::vec![]),
+      ] {
+        let mut desc = asc.clone();
+        desc.reverse();
+
+        let ef = sec.iter_exact(key);
+        assert_eq!(ef.clone().count(), asc.len());
+        assert_eq!(ef.clone().last().map(|r| r.seq), asc.last().copied());
+        assert_eq!(
+          ef.clone().fold(Vec::new(), |mut v, r| {
+            v.push(r.seq);
+            v
+          }),
+          asc
+        );
+        assert_eq!(
+          ef.rfold(Vec::new(), |mut v, r| {
+            v.push(r.seq);
+            v
+          }),
+          desc
+        );
+
+        let er = sec.iter_exact_rev(key);
+        assert_eq!(er.clone().count(), desc.len());
+        assert_eq!(er.clone().last().map(|r| r.seq), desc.last().copied());
+        assert_eq!(
+          er.clone().fold(Vec::new(), |mut v, r| {
+            v.push(r.seq);
+            v
+          }),
+          desc
+        );
+        assert_eq!(
+          er.rfold(Vec::new(), |mut v, r| {
+            v.push(r.seq);
+            v
+          }),
+          asc
+        );
+      }
+    }};
+  }
+
+  check_sync_and_unsync_iterators!(Table<NumItem, NumId, SecondaryIndex<NumItem, NumGroup>>);
+  check_sync_and_unsync_iterators!(
+    unsync::Table<NumItem, NumId, unsync::SecondaryIndex<NumItem, NumGroup>>
+  );
+
+  // `BucketIter` `count`, `last`, `fold`, `rfold` across Single (including exhausted), Small, and
+  // Tree tiers on both `sync::Bucket` and `unsync::Bucket`.
+  struct U64Pk;
+  impl PrimaryKey<u64> for U64Pk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &u64) -> Self::Ref<'_> {
+      row
+    }
+  }
+
+  macro_rules! check_bucket_iter_methods {
+    ($bucket_ty:ty) => {{
+      // Single tier (fresh & exhausted).
+      let single = <$bucket_ty>::single(10u64);
+      let mut sit = single.iter();
+      assert_eq!(sit.clone().count(), 1);
+      assert_eq!(sit.clone().last(), Some(&10));
+      assert_eq!(sit.clone().fold(0, |a, &x| a + x), 10);
+      assert_eq!(sit.clone().rfold(0, |a, &x| a + x), 10);
+      assert_eq!(sit.next(), Some(&10));
+      assert_eq!(sit.clone().count(), 0);
+      assert_eq!(sit.clone().last(), None);
+      assert_eq!(sit.clone().fold(5, |a, &x| a + x), 5);
+      assert_eq!(sit.rfold(5, |a, &x| a + x), 5);
+
+      // Small tier.
+      let mut small = <$bucket_ty>::single(1u64);
+      small = small.insert::<U64Pk, _>(&2u64, 2);
+      small = small.insert::<U64Pk, _>(&3u64, 3);
+      assert_eq!(small.iter().count(), 3);
+      assert_eq!(small.iter().last(), Some(&3));
+      assert_eq!(
+        small.iter().fold(Vec::new(), |mut v, &x| {
+          v.push(x);
+          v
+        }),
+        alloc::vec![1, 2, 3]
+      );
+      assert_eq!(
+        small.iter().rfold(Vec::new(), |mut v, &x| {
+          v.push(x);
+          v
+        }),
+        alloc::vec![3, 2, 1]
+      );
+
+      // Tree tier (> 64 rows).
+      let mut tree = <$bucket_ty>::single(1u64);
+      for k in 2..=70u64 {
+        tree = tree.insert::<U64Pk, _>(&k, k);
+      }
+      assert_eq!(tree.iter().count(), 70);
+      assert_eq!(tree.iter().last(), Some(&70));
+      let tree_fwd: Vec<u64> = tree.iter().fold(Vec::new(), |mut v, &x| {
+        v.push(x);
+        v
+      });
+      let tree_rev: Vec<u64> = tree.iter().rfold(Vec::new(), |mut v, &x| {
+        v.push(x);
+        v
+      });
+      assert_eq!(tree_fwd, (1..=70u64).collect::<Vec<_>>());
+      assert_eq!(tree_rev, (1..=70u64).rev().collect::<Vec<_>>());
+    }};
+  }
+
+  check_bucket_iter_methods!(Bucket<u64>);
+  check_bucket_iter_methods!(unsync::Bucket<u64>);
+}
+
+#[test]
+fn into_iterator_and_table_txn_last_sync_and_unsync() {
+  macro_rules! check_into_iter_and_txn_last {
+    ($table_ty:ty) => {{
+      let empty = <$table_ty>::new();
+      let mut tx = empty.txn();
+      assert!(tx.last().is_none());
+
+      tx.insert(item("b", "cb", "g1", &["t2", "t1"])).unwrap();
+      assert_eq!(tx.last().unwrap().id, "b");
+      tx.insert(item("d", "cd", "g2", &["t2"])).unwrap();
+      assert_eq!(tx.last().unwrap().id, "d");
+      tx.insert(item("a", "ca", "g1", &["t1"])).unwrap();
+      assert_eq!(tx.last().unwrap().id, "d");
+
+      // `for row in &tx` uses `IntoIterator for &TableTxn`.
+      let mut txn_ids = Vec::new();
+      for row in &tx {
+        txn_ids.push(row.id.as_str());
+      }
+      assert_eq!(txn_ids, alloc::vec!["a", "b", "d"]);
+
+      // Removing max updates `tx.last()`.
+      assert!(tx.remove("d").is_some());
+      assert_eq!(tx.last().unwrap().id, "b");
+
+      let snap = tx.commit();
+
+      // Clean `tx.last()` delegates to `table.last()`.
+      let clean_tx = snap.txn();
+      assert_eq!(clean_tx.last().unwrap().id, "b");
+      assert!(!clean_tx.is_dirty());
+
+      // `IntoIterator` on `&Table`, `&UniqueIndex`, `&SecondaryIndex`, `&MultiIndex`.
+      let mut tbl_ids = Vec::new();
+      for row in &snap {
+        tbl_ids.push(row.id.as_str());
+      }
+      assert_eq!(tbl_ids, alloc::vec!["a", "b"]);
+
+      let (uniq, sec, multi) = snap.indexes();
+      let mut uniq_ids = Vec::new();
+      for row in uniq {
+        uniq_ids.push(row.id.as_str());
+      }
+      assert_eq!(uniq_ids, alloc::vec!["a", "b"]);
+
+      let mut sec_ids = Vec::new();
+      for row in sec {
+        sec_ids.push(row.id.as_str());
+      }
+      assert_eq!(sec_ids, alloc::vec!["a", "b"]);
+
+      let mut multi_ids = Vec::new();
+      for row in multi {
+        multi_ids.push(row.id.as_str());
+      }
+      assert_eq!(multi_ids, alloc::vec!["a", "b", "b"]);
+
+      // Clearing empties `tx.last()`.
+      let mut clear_tx = snap.txn();
+      assert_eq!(clear_tx.clear(), 2);
+      assert!(clear_tx.last().is_none());
+    }};
+  }
+
+  type UnsyncItemIndexes = (
+    unsync::UniqueIndex<ItemRow, ByCode>,
+    unsync::SecondaryIndex<ItemRow, ByGroup>,
+    unsync::MultiIndex<ItemRow, ByTags>,
+  );
+
+  check_into_iter_and_txn_last!(Table<ItemRow, ItemId, ItemIndexes>);
+  check_into_iter_and_txn_last!(unsync::Table<ItemRow, ItemId, UnsyncItemIndexes>);
+
+  // Invalidated `TableTxn::last()` panics on both `sync` and `unsync`.
+  #[derive(Clone, Copy)]
+  struct PanicPkRow(u64);
+  impl CheapClone for PanicPkRow {}
+
+  struct PanicPk;
+  impl PrimaryKey<PanicPkRow> for PanicPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &PanicPkRow) -> Self::Ref<'_> {
+      &row.0
+    }
+  }
+
+  struct BoomIdx;
+  impl radex::TableIndex<PanicPkRow, PanicPk> for BoomIdx {
+    type Txn = ();
+    fn begin(&self) -> Self::Txn {}
+    fn validate_insert(
+      _txn: &Self::Txn,
+      _pk: &[u8],
+      _row: &PanicPkRow,
+    ) -> Result<(), radex::Error> {
+      Ok(())
+    }
+    fn validate_update(
+      _txn: &Self::Txn,
+      _pk: &[u8],
+      _old: &PanicPkRow,
+      _new: &PanicPkRow,
+    ) -> Result<(), radex::Error> {
+      Ok(())
+    }
+    fn apply_insert(_txn: &mut Self::Txn, _pk: &[u8], _row: &PanicPkRow) {
+      panic!("apply-boom");
+    }
+    fn apply_update(_txn: &mut Self::Txn, _pk: &[u8], _old: &PanicPkRow, _new: &PanicPkRow) {}
+    fn remove(_txn: &mut Self::Txn, _pk: &[u8], _old: &PanicPkRow) {}
+    fn commit(_txn: Self::Txn) -> Self {
+      Self
+    }
+    #[cfg(feature = "watch")]
+    fn notify_changes_since(&self, _old: &Self) {}
+  }
+
+  let sboom = Table::<PanicPkRow, PanicPk, BoomIdx>::with_indexes(BoomIdx);
+  let mut sbtx = sboom.txn();
+  assert!(
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = sbtx.insert(PanicPkRow(1));
+    }))
+    .is_err()
+  );
+  assert!(
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = sbtx.last();
+    }))
+    .is_err()
+  );
+
+  let uboom = unsync::Table::<PanicPkRow, PanicPk, BoomIdx>::with_indexes(BoomIdx);
+  let mut ubtx = uboom.txn();
+  assert!(
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = ubtx.insert(PanicPkRow(1));
+    }))
+    .is_err()
+  );
+  assert!(
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = ubtx.last();
+    }))
+    .is_err()
+  );
+}

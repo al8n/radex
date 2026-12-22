@@ -839,3 +839,161 @@ fn derive_schema_and_table_index_with_custom_allocator() {
     assert!(sync_alloc.alloc_calls() > 0);
   }
 }
+
+#[test]
+fn iradix_05_iter_clone_txn_last_and_borrowed_key_use_only_custom_allocator() {
+  use radex::BorrowedKey;
+
+  macro_rules! check_iter_allocs {
+    ($table_ty:ty, $uniq_ty:ty, $sec_ty:ty, $multi_ty:ty) => {{
+      let alloc = CountingAlloc::default();
+      assert_zero_global_allocs(|| {
+        let idx = (
+          <$uniq_ty>::new_in(alloc.clone()),
+          <$sec_ty>::new_in(alloc.clone()),
+          <$multi_ty>::new_in(alloc.clone()),
+        );
+        let table = <$table_ty>::with_indexes_in(idx, alloc.clone());
+        let mut tx = table.txn();
+        for id in 1..=12u64 {
+          tx.insert(Record {
+            id,
+            code: 100 + id,
+            group: id % 3,
+            tag_base: 500,
+            tag_count: 4,
+          })
+          .unwrap();
+        }
+        assert_eq!(tx.last().unwrap().id, 12);
+        let mut tx_sum = 0u64;
+        for row in &tx {
+          tx_sum += row.id;
+        }
+        assert_eq!(tx_sum, 78);
+
+        let snap = tx.commit();
+        let row_it = snap.iter();
+        let row_it_clone = row_it.clone();
+        assert_eq!(row_it.count(), 12);
+        assert_eq!(row_it_clone.last().unwrap().id, 12);
+
+        let (uniq, sec, multi) = snap.indexes();
+        let uniq_it = uniq.iter_lower_bound(&105u64);
+        let uniq_clone = uniq_it.clone();
+        assert_eq!(uniq_it.count(), 8);
+        assert_eq!(uniq_clone.last().unwrap().id, 12);
+
+        let sec_it = sec.iter();
+        let sec_clone = sec_it.clone();
+        assert_eq!(sec_it.count(), 12);
+        assert_eq!(sec_clone.last().unwrap().group, 2);
+
+        let multi_it = multi.iter();
+        let multi_clone = multi_it.clone();
+        assert_eq!(multi_it.count(), 24);
+        assert!(multi_clone.last().is_some());
+
+        let mut for_in_sum = 0u64;
+        for row in &snap {
+          for_in_sum += row.id;
+        }
+        assert_eq!(for_in_sum, 78);
+      });
+      alloc.assert_empty();
+    }};
+  }
+
+  check_iter_allocs!(
+    Table<
+      Record,
+      RecordId,
+      (
+        UniqueIndex<Record, ByCode, CountingAlloc>,
+        SecondaryIndex<Record, ByGroup, CountingAlloc>,
+        MultiIndex<Record, ByTags, CountingAlloc>,
+      ),
+      CountingAlloc,
+    >,
+    UniqueIndex<Record, ByCode, CountingAlloc>,
+    SecondaryIndex<Record, ByGroup, CountingAlloc>,
+    MultiIndex<Record, ByTags, CountingAlloc>
+  );
+  check_iter_allocs!(
+    unsync::Table<
+      Record,
+      RecordId,
+      (
+        unsync::UniqueIndex<Record, ByCode, CountingAlloc>,
+        unsync::SecondaryIndex<Record, ByGroup, CountingAlloc>,
+        unsync::MultiIndex<Record, ByTags, CountingAlloc>,
+      ),
+      CountingAlloc,
+    >,
+    unsync::UniqueIndex<Record, ByCode, CountingAlloc>,
+    unsync::SecondaryIndex<Record, ByGroup, CountingAlloc>,
+    unsync::MultiIndex<Record, ByTags, CountingAlloc>
+  );
+
+  // `BorrowedKey` lookups and prefix walks over `[String]` keys perform zero global allocations.
+  #[derive(Clone)]
+  struct SegRow {
+    path: Vec<String>,
+    val: u32,
+  }
+  impl CheapClone for SegRow {}
+
+  struct SegPk;
+  impl PrimaryKey<SegRow> for SegPk {
+    type Key = [String];
+    type Ref<'a> = &'a [String];
+    fn extract(row: &SegRow) -> Self::Ref<'_> {
+      row.path.as_slice()
+    }
+  }
+
+  let alloc = CountingAlloc::default();
+  let table = Table::<SegRow, SegPk, (), CountingAlloc>::new_in(alloc.clone());
+  let mut tx = table.txn();
+  tx.insert(SegRow {
+    path: vec!["api".into(), "v1".into()],
+    val: 1,
+  })
+  .unwrap();
+  tx.insert(SegRow {
+    path: vec!["api".into(), "v1".into(), "users".into()],
+    val: 2,
+  })
+  .unwrap();
+  let snap = tx.commit();
+
+  assert_zero_global_allocs(|| {
+    assert_eq!(
+      snap
+        .primary()
+        .get(BorrowedKey::new(&["api", "v1", "users"]))
+        .unwrap()
+        .val,
+      2
+    );
+    assert_eq!(
+      snap
+        .primary()
+        .get_ancestor(BorrowedKey::new(&["api", "v1", "posts"]))
+        .unwrap()
+        .val,
+      1
+    );
+    assert_eq!(
+      snap
+        .primary()
+        .descendants_inclusive(BorrowedKey::new(&["api", "v1"]))
+        .count(),
+      2
+    );
+  });
+
+  drop(snap);
+  drop(table);
+  alloc.assert_empty();
+}
