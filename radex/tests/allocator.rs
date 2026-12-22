@@ -936,7 +936,7 @@ fn iradix_05_iter_clone_txn_last_and_borrowed_key_use_only_custom_allocator() {
   );
 
   // `BorrowedKey` lookups and prefix walks over `[String]` keys perform zero global allocations.
-  #[derive(Clone)]
+  #[derive(Debug, Clone)]
   struct SegRow {
     path: Vec<String>,
     val: u32,

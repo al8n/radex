@@ -1551,21 +1551,19 @@ fn row_iter_and_bucketed_iter_clone_debug_size_hint_count_last_fold() {
   ) -> unsync::BucketedIter<'a, C, R> {
     it.clone()
   }
-  fn assert_row_iter_debug<'a, C: Ord + Clone, R: core::fmt::Debug>(it: &RowIter<'a, C, R>) {
+  fn assert_row_iter_debug<C: Ord + Clone, R: core::fmt::Debug>(it: &RowIter<'_, C, R>) {
     let _ = format!("{it:?}");
   }
-  fn assert_unsync_row_iter_debug<'a, C: Ord + Clone, R: core::fmt::Debug>(
-    it: &unsync::RowIter<'a, C, R>,
+  fn assert_unsync_row_iter_debug<C: Ord + Clone, R: core::fmt::Debug>(
+    it: &unsync::RowIter<'_, C, R>,
   ) {
     let _ = format!("{it:?}");
   }
-  fn assert_bucketed_iter_debug<'a, C: Ord + Clone, R: core::fmt::Debug>(
-    it: &BucketedIter<'a, C, R>,
-  ) {
+  fn assert_bucketed_iter_debug<C: Ord + Clone, R: core::fmt::Debug>(it: &BucketedIter<'_, C, R>) {
     let _ = format!("{it:?}");
   }
-  fn assert_unsync_bucketed_iter_debug<'a, C: Ord + Clone, R: core::fmt::Debug>(
-    it: &unsync::BucketedIter<'a, C, R>,
+  fn assert_unsync_bucketed_iter_debug<C: Ord + Clone, R: core::fmt::Debug>(
+    it: &unsync::BucketedIter<'_, C, R>,
   ) {
     let _ = format!("{it:?}");
   }
@@ -1999,6 +1997,7 @@ fn into_iterator_and_table_txn_last_sync_and_unsync() {
     }
   }
 
+  #[derive(Clone)]
   struct BoomIdx;
   impl radex::TableIndex<PanicPkRow, PanicPk> for BoomIdx {
     type Txn = ();
