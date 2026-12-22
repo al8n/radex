@@ -1,22 +1,163 @@
-//! Deterministic single-threaded instruction and branch counting harness for Valgrind Callgrind
-//! (`ci/ab_icount.py`).
+//! Deterministic instruction-count and zero-noise allocation benchmark driver for `radex`.
 //!
-//! Each row executes a fixed-work `radex` operation starting from an immutable fixture snapshot so
-//! running at `n`, `2n`, and `3n` iterations yields strictly linear `Ir`, `Bct`, and `Jmp` totals.
+//! Exercises snapshot reads, prefix and secondary-index queries, multi-index transactions, unique
+//! validation rejection, and low-cardinality churn for `ci/bench/icount_run.py` under Valgrind
+//! Callgrind (two-point `k1`/`k2` iteration differencing) and for exact zero-noise allocation
+//! counting.
 
 #[cfg(not(miri))]
-mod icount_impl {
-  use std::{hint::black_box, process, sync::Arc};
+mod driver {
+  use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    env,
+    hint::black_box,
+    process,
+    sync::{
+      Arc,
+      atomic::{AtomicBool, Ordering},
+    },
+  };
 
   use radex::{
     CheapClone, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema, SecondaryIndex,
     Table, TableTxn, UniqueIndex, sync::Radex, unsync,
   };
 
-  const WARMUP_ITERS: u64 = 8;
+  const WARMUP_ITERS: usize = 8;
   const REGIONS: [&str; 4] = ["us-east-1", "us-west-2", "eu-west-1", "eu-central-1"];
   const PROTOS: [&str; 4] = ["grpc", "http2", "http3", "quic"];
   const TIERS: [&str; 4] = ["edge", "core", "batch", "archive"];
+
+  /// Disables thread-local bookkeeping outside `--alloc` measurement windows so Callgrind runs pay
+  /// only a single relaxed atomic load on allocations and never touch TLS.
+  static COUNTING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+  thread_local! {
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+    static LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+    static PEAK_BYTES: Cell<usize> = const { Cell::new(0) };
+  }
+
+  struct CountingAllocator;
+
+  // SAFETY: Every method forwards directly to `std::alloc::System` with identical arguments,
+  // upholding `GlobalAlloc`'s contract exactly as `System` does. Bookkeeping runs only while
+  // `COUNTING_ACTIVE` is true and accesses `const`-initialized `Cell` thread-locals via `try_with`,
+  // never allocating or re-entering the global allocator.
+  unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+      // SAFETY: Caller upholds `GlobalAlloc::alloc`'s contract, forwarded verbatim to `System`.
+      let ptr = unsafe { System.alloc(layout) };
+      if !ptr.is_null() && COUNTING_ACTIVE.load(Ordering::Relaxed) {
+        record_alloc(layout.size());
+      }
+      ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+      // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed`'s contract, forwarded verbatim to
+      // `System`.
+      let ptr = unsafe { System.alloc_zeroed(layout) };
+      if !ptr.is_null() && COUNTING_ACTIVE.load(Ordering::Relaxed) {
+        record_alloc(layout.size());
+      }
+      ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+      // SAFETY: Caller upholds `GlobalAlloc::realloc`'s contract (`ptr` originated from `System`
+      // with `layout`), forwarded verbatim to `System`.
+      let out = unsafe { System.realloc(ptr, layout, new_size) };
+      if !out.is_null() && COUNTING_ACTIVE.load(Ordering::Relaxed) {
+        record_realloc(layout.size(), new_size);
+      }
+      out
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+      if COUNTING_ACTIVE.load(Ordering::Relaxed) {
+        record_dealloc(layout.size());
+      }
+      // SAFETY: Caller upholds `GlobalAlloc::dealloc`'s contract (`ptr` originated from `System`
+      // with `layout`), forwarded verbatim to `System`.
+      unsafe { System.dealloc(ptr, layout) }
+    }
+  }
+
+  #[global_allocator]
+  static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+  fn record_alloc(size: usize) {
+    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
+    let _ = ALLOC_BYTES.try_with(|b| b.set(b.get().saturating_add(size)));
+    let _ = LIVE_BYTES.try_with(|live| {
+      let now = live.get().saturating_add(size);
+      live.set(now);
+      let _ = PEAK_BYTES.try_with(|peak| {
+        if now > peak.get() {
+          peak.set(now);
+        }
+      });
+    });
+  }
+
+  fn record_realloc(old_size: usize, new_size: usize) {
+    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
+    let _ = ALLOC_BYTES.try_with(|b| b.set(b.get().saturating_add(new_size)));
+    let _ = LIVE_BYTES.try_with(|live| {
+      let now = if new_size >= old_size {
+        live.get().saturating_add(new_size - old_size)
+      } else {
+        live.get().saturating_sub(old_size - new_size)
+      };
+      live.set(now);
+      let _ = PEAK_BYTES.try_with(|peak| {
+        if now > peak.get() {
+          peak.set(now);
+        }
+      });
+    });
+  }
+
+  fn record_dealloc(size: usize) {
+    let _ = LIVE_BYTES.try_with(|live| live.set(live.get().saturating_sub(size)));
+  }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  struct AllocStats {
+    alloc_count: usize,
+    alloc_bytes: usize,
+    peak_bytes: usize,
+  }
+
+  struct CountingGuard;
+
+  impl Drop for CountingGuard {
+    fn drop(&mut self) {
+      COUNTING_ACTIVE.store(false, Ordering::Relaxed);
+    }
+  }
+
+  fn measure_alloc(body: impl FnOnce() -> u64) -> (u64, AllocStats) {
+    ALLOC_COUNT.with(|c| c.set(0));
+    ALLOC_BYTES.with(|b| b.set(0));
+    LIVE_BYTES.with(|l| l.set(0));
+    PEAK_BYTES.with(|p| p.set(0));
+
+    COUNTING_ACTIVE.store(true, Ordering::Relaxed);
+    let guard = CountingGuard;
+    let checksum = black_box(body());
+    drop(guard);
+
+    let stats = AllocStats {
+      alloc_count: ALLOC_COUNT.with(Cell::get),
+      alloc_bytes: ALLOC_BYTES.with(Cell::get),
+      peak_bytes: PEAK_BYTES.with(Cell::get),
+    };
+    (checksum, stats)
+  }
 
   struct SplitMix64 {
     state: u64,
@@ -442,203 +583,475 @@ mod icount_impl {
     black_box(len)
   }
 
-  const ROWS: &[&str] = &[
-    "snapshot_read_get",
-    "unsync_snapshot_get",
-    "query_primary_prefix",
-    "query_secondary_exact",
-    "query_secondary_prefix",
-    "txn_insert_primary",
-    "txn_insert_multi_index",
-    "clean_validation_reject",
-    "low_cardinality_churn_256",
+  /// Immutable per-case state built once before any warmup, measurement window, or counted loop.
+  enum Fixture {
+    Snapshot {
+      db: Radex<PrimaryOnlySchema>,
+      keys: [u64; 16],
+    },
+    UnsyncSnapshot {
+      db: unsync::Radex<PrimaryOnlySchema>,
+      keys: [u64; 16],
+    },
+    Services(ServiceSchema),
+    TxnPrimary {
+      base: PrimaryOnlySchema,
+      batch: [Order; 8],
+    },
+    TxnMulti {
+      base: ServiceSchema,
+      inserts: Vec<ServiceRow>,
+      updates: Vec<ServiceRow>,
+    },
+    Reject {
+      base: ServiceSchema,
+      dup: ServiceRow,
+    },
+    Churn(ChurnSchema),
+  }
+
+  fn random_keys(seed: u64) -> [u64; 16] {
+    let mut rng = SplitMix64::new(seed);
+    let mut keys = [0u64; 16];
+    for slot in &mut keys {
+      *slot = rng.next_u64() % 1_024;
+    }
+    keys
+  }
+
+  fn build_snapshot_read_get() -> Fixture {
+    Fixture::Snapshot {
+      db: Radex::new(build_primary_schema(1_024)),
+      keys: random_keys(0x1C00_0001),
+    }
+  }
+
+  fn build_unsync_snapshot_get() -> Fixture {
+    Fixture::UnsyncSnapshot {
+      db: unsync::Radex::new(build_primary_schema(1_024)),
+      keys: random_keys(0x1C00_0002),
+    }
+  }
+
+  fn build_services_1024() -> Fixture {
+    Fixture::Services(build_service_schema(1_024))
+  }
+
+  fn build_txn_insert_primary() -> Fixture {
+    Fixture::TxnPrimary {
+      base: build_primary_schema(256),
+      batch: core::array::from_fn(|i| Order {
+        id: 256 + i as u64,
+        bucket: "hot",
+        price: (i as u64).wrapping_mul(13),
+      }),
+    }
+  }
+
+  fn build_txn_insert_multi_index() -> Fixture {
+    Fixture::TxnMulti {
+      base: build_service_schema(256),
+      inserts: (256..260).map(|i| make_service_row(i, 1)).collect(),
+      updates: (0..4)
+        .map(|i| make_updated_service_row(i * 16, 2))
+        .collect(),
+    }
+  }
+
+  fn build_clean_validation_reject() -> Fixture {
+    Fixture::Reject {
+      base: build_service_schema(256),
+      dup: Arc::new(Service {
+        key: "svc/us-east-1/team-00/id-999999".to_owned(),
+        email: "team-00/user-000000@example.com".to_owned(),
+        region: "us-east-1".to_owned(),
+        tags: vec!["proto:grpc".to_owned(), "tier:edge".to_owned()],
+        generation: 1,
+      }),
+    }
+  }
+
+  fn build_low_cardinality_churn() -> Fixture {
+    Fixture::Churn(build_churn_schema(256))
+  }
+
+  fn run_snapshot_read_get(f: &Fixture) -> u64 {
+    let Fixture::Snapshot { db, keys } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_snapshot_read_get(db, keys)
+  }
+
+  fn run_unsync_snapshot_get(f: &Fixture) -> u64 {
+    let Fixture::UnsyncSnapshot { db, keys } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_unsync_snapshot_get(db, keys)
+  }
+
+  fn run_query_primary_prefix(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_query_primary_prefix(snap)
+  }
+
+  fn run_query_secondary_exact(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_query_secondary_exact(snap)
+  }
+
+  fn run_query_secondary_prefix(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_query_secondary_prefix(snap)
+  }
+
+  fn run_txn_insert_primary(f: &Fixture) -> u64 {
+    let Fixture::TxnPrimary { base, batch } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_txn_insert_primary(base, batch)
+  }
+
+  fn run_txn_insert_multi_index(f: &Fixture) -> u64 {
+    let Fixture::TxnMulti {
+      base,
+      inserts,
+      updates,
+    } = f
+    else {
+      unreachable!("fixture matches case");
+    };
+    step_txn_insert_multi_index(base, inserts, updates)
+  }
+
+  fn run_clean_validation_reject(f: &Fixture) -> u64 {
+    let Fixture::Reject { base, dup } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_clean_validation_reject(base, dup)
+  }
+
+  fn run_low_cardinality_churn(f: &Fixture) -> u64 {
+    let Fixture::Churn(base) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_low_cardinality_churn_256(base)
+  }
+
+  struct Case {
+    name: &'static str,
+    expect_zero_alloc: bool,
+    build: fn() -> Fixture,
+    run: fn(&Fixture) -> u64,
+  }
+
+  const CASES: &[Case] = &[
+    Case {
+      name: "snapshot_read_get",
+      expect_zero_alloc: true,
+      build: build_snapshot_read_get,
+      run: run_snapshot_read_get,
+    },
+    Case {
+      name: "unsync_snapshot_get",
+      expect_zero_alloc: true,
+      build: build_unsync_snapshot_get,
+      run: run_unsync_snapshot_get,
+    },
+    Case {
+      name: "query_primary_prefix",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_query_primary_prefix,
+    },
+    Case {
+      name: "query_secondary_exact",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_query_secondary_exact,
+    },
+    Case {
+      name: "query_secondary_prefix",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_query_secondary_prefix,
+    },
+    Case {
+      name: "txn_insert_primary",
+      expect_zero_alloc: false,
+      build: build_txn_insert_primary,
+      run: run_txn_insert_primary,
+    },
+    Case {
+      name: "txn_insert_multi_index",
+      expect_zero_alloc: false,
+      build: build_txn_insert_multi_index,
+      run: run_txn_insert_multi_index,
+    },
+    Case {
+      name: "clean_validation_reject",
+      expect_zero_alloc: false,
+      build: build_clean_validation_reject,
+      run: run_clean_validation_reject,
+    },
+    Case {
+      name: "low_cardinality_churn_256",
+      expect_zero_alloc: false,
+      build: build_low_cardinality_churn,
+      run: run_low_cardinality_churn,
+    },
   ];
 
-  fn run_loop(iters: u64, mut f: impl FnMut() -> u64) -> u64 {
-    // Fixed warm-up before the measured loop warms TLS (e.g. thread-local EBR state) and
-    // allocator tcache identically across `n`, `2n`, and `3n` runs so the constant offset cancels.
+  fn find_case(name: &str) -> &'static Case {
+    CASES.iter().find(|c| c.name == name).unwrap_or_else(|| {
+      eprintln!("unknown icount case: `{name}`");
+      process::exit(2);
+    })
+  }
+
+  fn check_cases() {
+    for case in CASES {
+      let fixture = (case.build)();
+      let first = (case.run)(black_box(&fixture));
+      let second = (case.run)(black_box(&fixture));
+      if first == 0 || first != second {
+        eprintln!(
+          "icount check failed for `{}`: checksums ({first:#x}, {second:#x}) must be deterministic and non-zero",
+          case.name
+        );
+        process::exit(1);
+      }
+    }
+    println!("icount check ok ({} cases)", CASES.len());
+  }
+
+  fn check_alloc_cases() {
+    // Prime thread-local storage once before opening any measurement window.
+    let _ = measure_alloc(|| 0);
+    let mut observed_alloc = false;
+
+    for case in CASES {
+      let fixture = (case.build)();
+      for _ in 0..WARMUP_ITERS {
+        black_box((case.run)(black_box(&fixture)));
+      }
+      let (sum1, stats1) = measure_alloc(|| (case.run)(black_box(&fixture)));
+      let (sum2, stats2) = measure_alloc(|| (case.run)(black_box(&fixture)));
+      if sum1 == 0 || sum1 != sum2 {
+        eprintln!(
+          "icount alloc check failed for `{}`: checksum ({sum1:#x}, {sum2:#x}) must be deterministic and non-zero",
+          case.name
+        );
+        process::exit(1);
+      }
+      if stats1 != stats2 {
+        eprintln!(
+          "icount alloc check failed for `{}`: non-deterministic allocations ({stats1:?} vs {stats2:?})",
+          case.name
+        );
+        process::exit(1);
+      }
+      if stats1.peak_bytes > stats1.alloc_bytes {
+        eprintln!(
+          "icount alloc check failed for `{}`: peak_bytes ({}) > alloc_bytes ({})",
+          case.name, stats1.peak_bytes, stats1.alloc_bytes
+        );
+        process::exit(1);
+      }
+      if case.expect_zero_alloc
+        && (stats1.alloc_count != 0 || stats1.alloc_bytes != 0 || stats1.peak_bytes != 0)
+      {
+        eprintln!(
+          "icount alloc check failed for `{}`: expected 0 allocations, got {stats1:?}",
+          case.name
+        );
+        process::exit(1);
+      }
+      if stats1.alloc_count > 0 {
+        observed_alloc = true;
+      }
+    }
+    if !observed_alloc {
+      eprintln!("icount alloc check failed: no benchmark case recorded any heap allocation");
+      process::exit(1);
+    }
+    println!("icount alloc check ok ({} cases)", CASES.len());
+  }
+
+  fn emit_alloc_json(selected: Option<&str>) {
+    let _ = measure_alloc(|| 0);
+
+    let targets: Vec<&'static Case> = match selected {
+      Some(name) => vec![find_case(name)],
+      None => CASES.iter().collect(),
+    };
+
+    println!("{{");
+    println!("  \"cases\": {{");
+    for (idx, case) in targets.iter().enumerate() {
+      let fixture = (case.build)();
+      for _ in 0..WARMUP_ITERS {
+        black_box((case.run)(black_box(&fixture)));
+      }
+      let (_, stats) = measure_alloc(|| (case.run)(black_box(&fixture)));
+      let comma = if idx + 1 < targets.len() { "," } else { "" };
+      println!(
+        "    \"{}\": {{\"alloc_count\": {}, \"alloc_bytes\": {}, \"peak_bytes\": {}}}{comma}",
+        case.name, stats.alloc_count, stats.alloc_bytes, stats.peak_bytes
+      );
+    }
+    println!("  }}");
+    println!("}}");
+  }
+
+  fn run_counted(name: &str, iters: usize) {
+    let case = find_case(name);
+    let fixture = (case.build)();
     for _ in 0..WARMUP_ITERS {
-      black_box(f());
+      black_box((case.run)(black_box(&fixture)));
     }
     let mut checksum = 0u64;
     for _ in 0..iters {
-      checksum = checksum.wrapping_add(black_box(f()));
+      checksum = checksum.wrapping_add(black_box((case.run)(black_box(&fixture))));
     }
-    black_box(checksum)
-  }
-
-  fn run_row(row_name: &str, iters: u64) -> Option<u64> {
-    let checksum = match row_name {
-      "snapshot_read_get" => {
-        let db = Radex::new(build_primary_schema(1_024));
-        let mut rng = SplitMix64::new(0x1C00_0001);
-        let mut keys = [0u64; 16];
-        for slot in &mut keys {
-          *slot = rng.next_u64() % 1_024;
-        }
-        run_loop(iters, || step_snapshot_read_get(&db, &keys))
-      }
-      "unsync_snapshot_get" => {
-        let db = unsync::Radex::new(build_primary_schema(1_024));
-        let mut rng = SplitMix64::new(0x1C00_0002);
-        let mut keys = [0u64; 16];
-        for slot in &mut keys {
-          *slot = rng.next_u64() % 1_024;
-        }
-        run_loop(iters, || step_unsync_snapshot_get(&db, &keys))
-      }
-      "query_primary_prefix" => {
-        let snap = build_service_schema(1_024);
-        run_loop(iters, || step_query_primary_prefix(&snap))
-      }
-      "query_secondary_exact" => {
-        let snap = build_service_schema(1_024);
-        run_loop(iters, || step_query_secondary_exact(&snap))
-      }
-      "query_secondary_prefix" => {
-        let snap = build_service_schema(1_024);
-        run_loop(iters, || step_query_secondary_prefix(&snap))
-      }
-      "txn_insert_primary" => {
-        let base = build_primary_schema(256);
-        let batch: [Order; 8] = core::array::from_fn(|i| Order {
-          id: 256 + i as u64,
-          bucket: "hot",
-          price: (i as u64).wrapping_mul(13),
-        });
-        run_loop(iters, || step_txn_insert_primary(&base, &batch))
-      }
-      "txn_insert_multi_index" => {
-        let base = build_service_schema(256);
-        let inserts: Vec<ServiceRow> = (256..260).map(|i| make_service_row(i, 1)).collect();
-        let updates: Vec<ServiceRow> = (0..4)
-          .map(|i| make_updated_service_row(i * 16, 2))
-          .collect();
-        run_loop(iters, || {
-          step_txn_insert_multi_index(&base, &inserts, &updates)
-        })
-      }
-      "clean_validation_reject" => {
-        let base = build_service_schema(256);
-        let dup = Arc::new(Service {
-          key: "svc/us-east-1/team-00/id-999999".to_owned(),
-          email: "team-00/user-000000@example.com".to_owned(),
-          region: "us-east-1".to_owned(),
-          tags: vec!["proto:grpc".to_owned(), "tier:edge".to_owned()],
-          generation: 1,
-        });
-        run_loop(iters, || step_clean_validation_reject(&base, &dup))
-      }
-      "low_cardinality_churn_256" => {
-        let base = build_churn_schema(256);
-        run_loop(iters, || step_low_cardinality_churn_256(&base))
-      }
-      _ => return None,
-    };
-    Some(checksum)
+    black_box(checksum);
+    // Fixed-width formatting keeps stdout length identical across k1 and k2 runs.
+    println!("{name} {iters:08} {checksum:016x}");
   }
 
   fn usage() -> ! {
-    eprintln!("usage: icount --list | --test | --only <row> --iterations <n>");
+    eprintln!(
+      "usage: icount --list | --check | --alloc [--check | <case>] | <case> <iters> | --only <case> --iterations <iters>"
+    );
     process::exit(2);
   }
 
-  pub fn run() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    // `cargo test --all-targets` runs `harness = false` bench binaries with empty args
-    // (or forwards user test flags such as `--test`). Run a 1-iteration smoke check.
-    if args.is_empty() || args.iter().any(|arg| arg == "--test") {
-      for &row in ROWS {
-        let checksum = run_row(row, 1).expect("known icount row");
-        black_box(checksum);
-      }
+  pub(super) fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+      check_cases();
       return;
     }
 
     let mut list = false;
+    let mut check = false;
+    let mut alloc = false;
     let mut only: Option<String> = None;
-    let mut iterations: Option<u64> = None;
-    let mut saw_bench = false;
+    let mut iterations: Option<usize> = None;
+    let mut positional: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-      match args[i].as_str() {
+    let mut idx = 0;
+    while idx < args.len() {
+      match args[idx].as_str() {
         "--list" => {
           list = true;
-          i += 1;
+          idx += 1;
+        }
+        "--check" | "--test" => {
+          check = true;
+          idx += 1;
+        }
+        "--alloc" => {
+          alloc = true;
+          idx += 1;
         }
         "--only" => {
-          i += 1;
-          if i >= args.len() {
+          idx += 1;
+          if idx >= args.len() {
             usage();
           }
-          only = Some(args[i].clone());
-          i += 1;
+          only = Some(args[idx].clone());
+          idx += 1;
         }
         "--iterations" => {
-          i += 1;
-          if i >= args.len() {
+          idx += 1;
+          if idx >= args.len() {
             usage();
           }
-          let Ok(n) = args[i].parse() else {
-            usage();
-          };
-          iterations = Some(n);
-          i += 1;
+          iterations = Some(args[idx].parse::<usize>().unwrap_or_else(|_| usage()));
+          idx += 1;
         }
         "--bench" => {
-          saw_bench = true;
-          i += 1;
+          idx += 1;
         }
-        _ if saw_bench => {
-          // Ignore trailing Criterion flags when invoked via plain `cargo bench`.
-          i += 1;
+        flag if flag.starts_with('-') => usage(),
+        value => {
+          positional.push(value.to_owned());
+          idx += 1;
         }
-        _ => usage(),
       }
-    }
-
-    if saw_bench && !list && only.is_none() {
-      println!("icount: skipping under generic `cargo bench`; invoke via `ci/ab_icount.py`");
-      return;
-    }
-
-    if usize::from(list) + usize::from(only.is_some()) != 1 {
-      usage();
     }
 
     if list {
-      if iterations.is_some() {
+      if check || alloc || only.is_some() || iterations.is_some() || !positional.is_empty() {
         usage();
       }
-      for &row in ROWS {
-        println!("{row}");
+      for case in CASES {
+        println!("{}", case.name);
       }
       return;
     }
 
-    let Some(row_name) = only else {
-      usage();
-    };
-    let Some(iters) = iterations else {
-      usage();
-    };
-    if iters == 0 {
-      usage();
+    if alloc {
+      if iterations.is_some() {
+        usage();
+      }
+      if check {
+        if only.is_some() || !positional.is_empty() {
+          usage();
+        }
+        check_alloc_cases();
+        return;
+      }
+      let selected = match (only.as_deref(), positional.as_slice()) {
+        (Some(name), []) => Some(name),
+        (None, [name]) => Some(name.as_str()),
+        (None, []) => None,
+        _ => usage(),
+      };
+      emit_alloc_json(selected);
+      return;
     }
 
-    let Some(checksum) = run_row(&row_name, iters) else {
-      eprintln!("unknown row `{row_name}`");
-      process::exit(1);
+    if check {
+      if only.is_some() || iterations.is_some() || !positional.is_empty() {
+        usage();
+      }
+      check_cases();
+      return;
+    }
+
+    if only.is_none() && iterations.is_none() && positional.is_empty() {
+      check_cases();
+      return;
+    }
+
+    let (case_name, iters) = match (only, iterations, positional.as_slice()) {
+      (Some(name), Some(n), []) => (name, n),
+      (None, None, [name, n_str]) => {
+        let n = n_str.parse::<usize>().unwrap_or_else(|_| usage());
+        (name.clone(), n)
+      }
+      _ => usage(),
     };
-    println!("{row_name} {iters} {checksum}");
+
+    if iters == 0 {
+      eprintln!("iterations must be positive");
+      process::exit(2);
+    }
+
+    run_counted(&case_name, iters);
   }
 }
 
 #[cfg(not(miri))]
 fn main() {
-  icount_impl::run();
+  driver::main();
 }
 
 #[cfg(miri)]
