@@ -1,4 +1,5 @@
-use core::{fmt, iter::FusedIterator};
+use core::{alloc::Allocator, fmt, iter::FusedIterator};
+use std::alloc::Global;
 
 use cheap_clone::CheapClone;
 use iradix::RadixKey;
@@ -16,47 +17,63 @@ pub(crate) const TREE_DEMOTE_THRESHOLD: usize = 16;
 
 #[macro_use]
 mod btree;
+mod ptr;
 #[macro_use]
 mod storage;
 
 pub(crate) mod sync_core {
   mod btree {
-    use std::sync::Arc;
-    define_btree!(Arc);
+    use crate::bucket::ptr::BucketArc;
+    define_btree!(BucketArc);
   }
-  use std::sync::Arc;
-  define_bucket_core!(Arc);
+  use crate::bucket::ptr::BucketArc;
+  define_bucket_core!(BucketArc);
 }
 
 pub(crate) mod unsync_core {
   mod btree {
-    use std::rc::Rc;
-    define_btree!(Rc);
+    use crate::bucket::ptr::BucketRc;
+    define_btree!(BucketRc);
   }
-  use std::rc::Rc;
-  define_bucket_core!(Rc);
+  use crate::bucket::ptr::BucketRc;
+  define_bucket_core!(BucketRc);
 }
 
 /// Zero-encoding, `O(1)`-clone container for rows sharing the same key in a non-unique
 /// [`SecondaryIndex`](crate::SecondaryIndex) or [`MultiIndex`](crate::MultiIndex).
 ///
-/// Internally uses a three-tier layout to stay fast across both high-cardinality and
-/// low-cardinality indexes:
+/// Internally uses a three-tier layout backed by the chosen allocator `A` (defaulting to
+/// `Global`):
 /// 1. **Single** (`1` row): stored inline with zero extra container allocation.
-/// 2. **Small** (`2..=64` rows): cache-local sorted `Arc<Vec<Row>>` mutated in place at refcount 1.
+/// 2. **Small** (`2..=64` rows): cache-local sorted `Vec<Row, A>` behind an atomic strong-only
+///    owner, mutated in place at refcount 1.
 /// 3. **Tree** (`> 64` rows, hysteresis demotion at `<= 16`): watch-less persistent COW B-tree
 ///    providing `O(log N)` structural-sharing writes under live snapshots.
-pub struct Bucket<Row> {
-  core: sync_core::BucketCore<Row>,
+pub struct Bucket<Row, A: Allocator = Global> {
+  core: sync_core::BucketCore<Row, A>,
 }
 
-impl<Row> Bucket<Row> {
-  /// Creates a single-row bucket with zero extra container allocation.
+impl<Row> Bucket<Row, Global> {
+  /// Creates a single-row bucket using the global allocator with zero extra container allocation.
   #[inline]
   pub const fn single(row: Row) -> Self {
+    Self::single_in(row, Global)
+  }
+}
+
+impl<Row, A: Allocator> Bucket<Row, A> {
+  /// Creates a single-row bucket backed by `alloc` with zero extra container allocation.
+  #[inline]
+  pub const fn single_in(row: Row, alloc: A) -> Self {
     Self {
-      core: sync_core::BucketCore::single(row),
+      core: sync_core::BucketCore::single_in(row, alloc),
     }
+  }
+
+  /// Returns a reference to the allocator used by this bucket.
+  #[inline]
+  pub fn allocator(&self) -> &A {
+    self.core.allocator()
   }
 
   /// Returns the number of rows stored in this bucket in `O(1)` time.
@@ -83,14 +100,6 @@ impl<Row> Bucket<Row> {
     self.core.last()
   }
 
-  /// Returns an iterator over every row stored in this bucket, ordered by primary key.
-  #[inline]
-  pub fn iter(&self) -> BucketIter<'_, Row> {
-    BucketIter {
-      core: self.core.iter(),
-    }
-  }
-
   /// Looks up a row inside this bucket by primary key using any compatible [`QueryKey`].
   #[inline]
   pub fn get<Pk, Q>(&self, pk: &Q) -> Option<&Row>
@@ -100,11 +109,20 @@ impl<Row> Bucket<Row> {
   {
     self.core.get::<Pk, _>(pk.as_query_key())
   }
+}
 
+impl<Row, A: Allocator + Clone> Bucket<Row, A> {
+  /// Returns an iterator over every row stored in this bucket, ordered by primary key.
+  #[inline]
+  pub fn iter(&self) -> BucketIter<'_, Row, A> {
+    BucketIter {
+      core: self.core.iter(),
+    }
+  }
   /// Inserts or replaces `row` inside this bucket, maintaining primary-key order.
   ///
-  /// Takes `self` by value so `Arc::make_mut` mutates in place without cloning when no older
-  /// snapshot shares the backing storage.
+  /// Takes `self` by value so uniquely owned storage mutates in place without cloning when no
+  /// older snapshot shares the backing allocation.
   #[inline]
   pub fn insert<Pk, Q>(self, pk: &Q, row: Row) -> Self
   where
@@ -150,7 +168,7 @@ impl<Row> Bucket<Row> {
   }
 }
 
-impl<Row: CheapClone> Clone for Bucket<Row> {
+impl<Row: CheapClone, A: Allocator + Clone> Clone for Bucket<Row, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -159,11 +177,11 @@ impl<Row: CheapClone> Clone for Bucket<Row> {
   }
 }
 
-impl<Row: CheapClone> CheapClone for Bucket<Row> {}
+impl<Row: CheapClone, A: Allocator + Clone> CheapClone for Bucket<Row, A> {}
 
-impl<'a, Row> IntoIterator for &'a Bucket<Row> {
+impl<'a, Row, A: Allocator + Clone> IntoIterator for &'a Bucket<Row, A> {
   type Item = &'a Row;
-  type IntoIter = BucketIter<'a, Row>;
+  type IntoIter = BucketIter<'a, Row, A>;
 
   #[inline]
   fn into_iter(self) -> Self::IntoIter {
@@ -172,11 +190,12 @@ impl<'a, Row> IntoIterator for &'a Bucket<Row> {
 }
 
 /// Iterator over rows stored in a [`Bucket`].
-pub struct BucketIter<'a, Row> {
-  core: sync_core::BucketIterCore<'a, Row>,
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct BucketIter<'a, Row, A: Allocator = Global> {
+  core: sync_core::BucketIterCore<'a, Row, A>,
 }
 
-impl<Row> Clone for BucketIter<'_, Row> {
+impl<Row, A: Allocator + Clone> Clone for BucketIter<'_, Row, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -185,13 +204,13 @@ impl<Row> Clone for BucketIter<'_, Row> {
   }
 }
 
-impl<Row: fmt::Debug> fmt::Debug for BucketIter<'_, Row> {
+impl<Row: fmt::Debug, A: Allocator + Clone> fmt::Debug for BucketIter<'_, Row, A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_list().entries(self.clone()).finish()
   }
 }
 
-impl<'a, Row> Iterator for BucketIter<'a, Row> {
+impl<'a, Row, A: Allocator + Clone> Iterator for BucketIter<'a, Row, A> {
   type Item = &'a Row;
 
   #[inline]
@@ -203,17 +222,43 @@ impl<'a, Row> Iterator for BucketIter<'a, Row> {
   fn size_hint(&self) -> (usize, Option<usize>) {
     self.core.size_hint()
   }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.core.count()
+  }
+
+  #[inline]
+  fn last(self) -> Option<Self::Item> {
+    self.core.last()
+  }
+
+  #[inline]
+  fn fold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.core.fold(init, f)
+  }
 }
 
-impl<Row> DoubleEndedIterator for BucketIter<'_, Row> {
+impl<Row, A: Allocator + Clone> DoubleEndedIterator for BucketIter<'_, Row, A> {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
     self.core.next_back()
   }
+
+  #[inline]
+  fn rfold<B, F>(self, init: B, f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.core.rfold(init, f)
+  }
 }
 
-impl<Row> ExactSizeIterator for BucketIter<'_, Row> {}
-impl<Row> FusedIterator for BucketIter<'_, Row> {}
+impl<Row, A: Allocator + Clone> ExactSizeIterator for BucketIter<'_, Row, A> {}
+impl<Row, A: Allocator + Clone> FusedIterator for BucketIter<'_, Row, A> {}
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,7 +269,7 @@ pub(crate) enum BucketTier {
 }
 
 #[cfg(test)]
-impl<Row> Bucket<Row> {
+impl<Row, A: Allocator> Bucket<Row, A> {
   pub(crate) fn tier(&self) -> BucketTier {
     self.core.tier()
   }

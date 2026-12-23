@@ -4,7 +4,7 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 
-#[cfg(not(any(feature = "std", test)))]
+#[cfg(all(not(feature = "std"), feature = "alloc", not(test)))]
 extern crate alloc as std;
 
 #[cfg(any(feature = "std", test))]
@@ -40,7 +40,7 @@ pub use iradix::TokioRuntime;
 #[cfg(feature = "watch")]
 #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
 pub use iradix::sync::{Changed, Watch};
-pub use iradix::{self, RadixKey};
+pub use iradix::{self, BorrowedKey, BorrowedKeyIter, RadixKey};
 #[cfg(feature = "future")]
 #[cfg_attr(docsrs, doc(cfg(feature = "future")))]
 pub use iradix::{RuntimeLite, sync::ChangedTimeout};

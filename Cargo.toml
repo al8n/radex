@@ -3,19 +3,20 @@ members = ["radex", "radex-derive"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 repository = "https://github.com/al8n/radex"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 arc-swap = "1"
-cheap-clone = { version = "1", default-features = false, features = ["alloc"] }
-iradix = { version = "0.3", default-features = false, features = ["alloc"] }
+cheap-clone = { version = "1", default-features = false }
+iradix = { version = "0.5", default-features = false }
 proc-macro2 = "1"
 quote = "1"
-radex-derive = { version = "0.1", path = "radex-derive" }
+radex-derive = { version = "0.2", path = "radex-derive" }
+sdd = "4"
 syn = { version = "2", features = ["full"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
 

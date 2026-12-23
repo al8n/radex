@@ -829,7 +829,7 @@ mod bench_impl {
             let probe_id = probe_ids[cursor & (PROBE_LEN - 1)];
             cursor = cursor.wrapping_add(1);
 
-            let snap_before_insert = db.read();
+            let snap_before_insert = db.snapshot();
             let mid = {
               let mut tx = db.write();
               tx.orders
@@ -863,7 +863,7 @@ mod bench_impl {
     const EXACT_BATCH: usize = 64;
 
     let db = Radex::new(build_service_schema(ROWS));
-    let snap = db.read();
+    let snap = db.snapshot();
 
     let mut rng = SplitMix64::new(0xD00D_0004);
     let mut hit_pks = Vec::with_capacity(EXACT_BATCH);

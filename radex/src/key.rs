@@ -1,4 +1,4 @@
-use core::{borrow::Borrow, cmp::Ordering, ops::Deref};
+use core::{alloc::Allocator, borrow::Borrow, cmp::Ordering, ops::Deref};
 use std::vec::Vec;
 
 use iradix::RadixKey;
@@ -32,7 +32,8 @@ impl<T> Deref for OwnedKey<T> {
 /// cross-signedness numeric collisions (such as querying a `u64` index with `u32` or `i64`, where
 /// `iradix` shares `Owned = u8`) while still allowing downstream zero-copy streaming query
 /// wrappers (for example, a non-allocating ASCII-lowercase adapter implementing
-/// `RadixKey<Owned = char>` and `QueryKey<str>`).
+/// `RadixKey<Owned = char>` and `QueryKey<str>`, or a local wrapper around
+/// [`BorrowedKey`](crate::BorrowedKey) for `[String]` keys).
 pub trait QueryKey<K: RadixKey + ?Sized> {
   /// The [`RadixKey`] view walked during trie lookup (for `Borrow<K>` types, simply `K`).
   type Key: RadixKey<Owned = K::Owned> + ?Sized;
@@ -62,8 +63,8 @@ where
   A: RadixKey + ?Sized,
   B: RadixKey<Owned = A::Owned> + ?Sized,
 {
-  let mut ia = a.components();
-  let mut ib = b.components();
+  let mut ia = A::components(a);
+  let mut ib = B::components(b);
   loop {
     match (ia.next(), ib.next()) {
       (Some(ca), Some(cb)) => {
@@ -94,7 +95,7 @@ where
 #[inline]
 pub(crate) fn cmp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked: &K) -> Ordering {
   let mut si = stored.iter();
-  let mut wi = walked.components();
+  let mut wi = K::components(walked);
   loop {
     match (si.next(), wi.next()) {
       (Some(s), Some(w)) => match K::compare(s, w) {
@@ -114,26 +115,32 @@ const MAX_RETAINED_SCRATCH_BYTES: usize = 4096;
 /// Clears `buf` and releases its heap allocation if its capacity exceeds
 /// `MAX_RETAINED_SCRATCH_BYTES`.
 #[inline]
-pub(crate) fn trim_scratch<T>(buf: &mut Vec<T>) {
+pub(crate) fn trim_scratch<T, A: Allocator>(buf: &mut Vec<T, A>) {
   buf.clear();
   let elem_size = core::mem::size_of::<T>();
   if elem_size > 0 && buf.capacity() > MAX_RETAINED_SCRATCH_BYTES / elem_size {
-    *buf = Vec::new();
+    buf.shrink_to_fit();
   }
 }
 
 /// Clears `buf` and appends all owned components of `key` with a single bounded capacity
 /// reservation so keys with a conservative `size_hint().0` (such as `str::chars`) allocate once.
 #[inline]
-pub(crate) fn fill_owned_key<K: RadixKey + ?Sized>(buf: &mut Vec<K::Owned>, key: &K) {
+pub(crate) fn fill_owned_key<K: RadixKey + ?Sized, A: Allocator>(
+  buf: &mut Vec<K::Owned, A>,
+  key: &K,
+) {
   buf.clear();
   append_owned_key(buf, key);
 }
 
 /// Appends all owned components of `key` into `buf` with a single bounded capacity reservation.
 #[inline]
-pub(crate) fn append_owned_key<K: RadixKey + ?Sized>(buf: &mut Vec<K::Owned>, key: &K) {
-  let iter = key.components();
+pub(crate) fn append_owned_key<K: RadixKey + ?Sized, A: Allocator>(
+  buf: &mut Vec<K::Owned, A>,
+  key: &K,
+) {
+  let iter = K::components(key);
   let (lo, hi) = iter.size_hint();
   let cap = hi.map_or(lo, |upper| upper.min(lo.saturating_mul(4).max(64)));
   buf.reserve(cap);
@@ -151,7 +158,7 @@ pub(crate) fn lcp_slices<C: Ord>(a: &[C], b: &[C]) -> usize {
 #[inline]
 pub(crate) fn lcp_owned_to_key<K: RadixKey + ?Sized>(stored: &[K::Owned], walked: &K) -> usize {
   let mut count = 0;
-  for (s, w) in stored.iter().zip(walked.components()) {
+  for (s, w) in stored.iter().zip(K::components(walked)) {
     if K::compare(s, w) != Ordering::Equal {
       break;
     }

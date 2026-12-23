@@ -3,12 +3,14 @@
 use core::ops::{Deref, DerefMut};
 use std::{
   boxed::Box,
-  sync::{Arc, Mutex, MutexGuard},
+  sync::{Mutex, MutexGuard},
 };
 
-use arc_swap::ArcSwap;
-
 use crate::Schema;
+
+mod ebr;
+
+pub use self::ebr::{ReadGuard, Snapshot};
 pub use crate::{
   Bucket, BucketIter, BucketedIter, ExactBucketIter, MultiIndex, MultiIndexTxn, RowIter,
   SecondaryIndex, SecondaryIndexTxn, Table, TableTxn, UniqueIndex, UniqueIndexTxn,
@@ -19,35 +21,53 @@ pub use crate::{
 /// `Radex<S>` carries no bounds on its type declaration and auto-derives `Send` / `Sync`
 /// whenever `S` does.
 ///
-/// - **Reads ([`read`](Self::read) / [`snapshot`](Self::snapshot)):** wait-free `O(1)` atomic
-///   loads returning an immutable `Arc<S>` snapshot. Readers never block writers or each other.
+/// - **Reads:** [`read`](Self::read) pins the current snapshot in a [`ReadGuard`] without touching
+///   any reference count; [`snapshot`](Self::snapshot) returns an owned, `O(1)`-clone
+///   [`Snapshot`]. Both are lock-free, and readers never block writers or each other. Replaced
+///   snapshots are reclaimed through epoch-based reclamation once no reader can observe them.
 /// - **Writes ([`write`](Self::write)):** serialized by a single-writer mutex and published
 ///   atomically following the **commit -> publish -> notify** discipline. Dropping a [`Txn`]
 ///   without calling [`commit`](Txn::commit) automatically aborts and releases the writer lock.
 pub struct Radex<S> {
-  state: ArcSwap<S>,
+  state: ebr::Root<S>,
   writer: Mutex<()>,
 }
 
-impl<S> Radex<S> {
+impl<S: Send + 'static> Radex<S> {
   /// Creates a new database initialized with the given state.
+  ///
+  /// `S` must be `Send + 'static` because a replaced snapshot may be destroyed later, by whichever
+  /// thread reclaims it.
   pub fn new(initial: S) -> Self {
     Self {
-      state: ArcSwap::from_pointee(initial),
+      state: ebr::Root::new(initial),
       writer: Mutex::new(()),
     }
   }
+}
 
-  /// Returns a wait-free, point-in-time immutable snapshot of the entire database.
+impl<S> Radex<S> {
+  /// Pins and borrows the current point-in-time snapshot of the entire database.
+  ///
+  /// This is the cheapest read: it changes no reference count. Keep the guard short-lived; use
+  /// [`snapshot`](Self::snapshot) to hold a snapshot for long or to move it to another thread.
+  ///
+  /// # Panics
+  ///
+  /// Panics if called while the current thread's thread-local storage is being torn down.
   #[inline]
-  pub fn read(&self) -> Arc<S> {
-    self.state.load_full()
+  pub fn read(&self) -> ReadGuard<'_, S> {
+    self.state.read()
   }
 
-  /// Alias for [`read`](Self::read): captures an `O(1)` point-in-time snapshot.
+  /// Returns an owned `O(1)` point-in-time snapshot of the entire database.
+  ///
+  /// # Panics
+  ///
+  /// Panics if called while the current thread's thread-local storage is being torn down.
   #[inline]
-  pub fn snapshot(&self) -> Arc<S> {
-    self.read()
+  pub fn snapshot(&self) -> Snapshot<S> {
+    self.state.snapshot()
   }
 }
 
@@ -58,7 +78,7 @@ impl<S: Schema> Radex<S> {
   /// previous snapshot without blocking.
   pub fn write(&self) -> Txn<'_, S> {
     let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-    let base = self.state.load_full();
+    let base = self.state.snapshot();
     let txn = base.begin();
     Txn {
       db: self,
@@ -70,7 +90,7 @@ impl<S: Schema> Radex<S> {
   }
 }
 
-impl<S: Default> Default for Radex<S> {
+impl<S: Default + Send + 'static> Default for Radex<S> {
   fn default() -> Self {
     Self::new(S::default())
   }
@@ -93,7 +113,7 @@ pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
   _guard: MutexGuard<'a, ()>,
   txn: S::Txn,
-  base: Arc<S>,
+  base: Snapshot<S>,
   deferred: crate::DeferredList<DeferredCallback<'a>>,
 }
 
@@ -120,14 +140,16 @@ impl<'a, S: Schema> Txn<'a, S> {
   /// Follows **commit -> publish -> notify -> unlock -> defer**: watchers wake only after readers
   /// can observe the new snapshot, and deferred callbacks run in LIFO order after the writer lock
   /// has been released.
-  pub fn commit(self) -> Arc<S> {
+  pub fn commit(self) -> Snapshot<S>
+  where
+    S: Send + 'static,
+  {
     // Bind locals so any panic in `S::commit` drops `_guard` before `base` and `deferred`.
     let deferred = self.deferred;
     let base = self.base;
     let db = self.db;
     let _guard = self._guard;
-    let next = Arc::new(S::commit(self.txn));
-    let prev = db.state.swap(Arc::clone(&next));
+    let (next, prev) = db.state.publish(S::commit(self.txn));
     let mut first_panic = None;
     #[cfg(feature = "watch")]
     crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));

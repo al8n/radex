@@ -455,7 +455,7 @@ mod icount_impl {
   ];
 
   fn run_loop(iters: u64, mut f: impl FnMut() -> u64) -> u64 {
-    // Fixed warm-up before the measured loop warms TLS (e.g. `arc-swap` debt slots) and
+    // Fixed warm-up before the measured loop warms TLS (e.g. thread-local EBR state) and
     // allocator tcache identically across `n`, `2n`, and `3n` runs so the constant offset cancels.
     for _ in 0..WARMUP_ITERS {
       black_box(f());

@@ -1,5 +1,5 @@
-use core::{cmp::Ordering, marker::PhantomData};
-use std::vec::Vec;
+use core::{alloc::Allocator, cmp::Ordering, marker::PhantomData};
+use std::{alloc::Global, vec::Vec};
 
 use cheap_clone::CheapClone;
 use iradix::{RadixKey, unsync::Radix};
@@ -16,18 +16,33 @@ use crate::{
 
 /// Single-threaded (`Rc`-backed) unique secondary index mapping `E::Key -> Row` directly over
 /// `iradix::unsync::Radix` with zero key encoding and zero atomic refcount overhead.
-pub struct UniqueIndex<Row, E: KeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Row>,
+pub struct UniqueIndex<Row, E: KeyExtractor<Row>, A: Allocator = Global> {
+  trie: Radix<<E::Key as RadixKey>::Owned, Row, A>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
-  /// Creates an empty single-threaded unique secondary index.
+impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E, Global> {
+  /// Creates an empty single-threaded unique secondary index using the global allocator.
+  #[inline]
   pub const fn new() -> Self {
+    Self::new_in(Global)
+  }
+}
+
+impl<Row, E: KeyExtractor<Row>, A: Allocator> UniqueIndex<Row, E, A> {
+  /// Creates an empty single-threaded unique secondary index backed by `alloc`.
+  #[inline]
+  pub const fn new_in(alloc: A) -> Self {
     Self {
-      trie: Radix::new(),
+      trie: Radix::new_in(alloc),
       _marker: PhantomData,
     }
+  }
+
+  /// Returns a reference to the allocator used by this index.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    self.trie.allocator()
   }
 
   /// Returns the number of indexed rows.
@@ -44,7 +59,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
 
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
-  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Row> {
+  pub const fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Row, A> {
     &self.trie
   }
 
@@ -57,6 +72,17 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
     self.trie.get(key.as_query_key())
   }
 
+  /// Returns the row whose indexed key is the longest prefix of `key` (inclusive of exact match).
+  #[inline]
+  pub fn longest_prefix<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get_ancestor(key.as_query_key())
+  }
+}
+
+impl<Row, E: KeyExtractor<Row>, A: Allocator + Clone> UniqueIndex<Row, E, A> {
   /// Returns the row with the smallest indexed key, or `None` if empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
@@ -71,20 +97,20 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
 
   /// Iterates over every indexed row in ascending key order.
   #[inline]
-  pub fn iter(&self) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row> {
+  pub fn iter(&self) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row, A> {
     RowIter::values(self.trie.values())
   }
 
   /// Iterates over every indexed row in descending key order.
   #[inline]
-  pub fn iter_rev(&self) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row> {
+  pub fn iter_rev(&self) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row, A> {
     RowIter::values_rev(self.trie.values_rev())
   }
 
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
   /// ascending key order.
   #[inline]
-  pub fn iter_prefix<Q>(&self, prefix: &Q) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_prefix<Q>(&self, prefix: &Q) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -94,7 +120,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
   /// descending key order.
   #[inline]
-  pub fn iter_prefix_rev<Q>(&self, prefix: &Q) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_prefix_rev<Q>(&self, prefix: &Q) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -104,7 +130,7 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
 
   /// Iterates over all rows whose key is `>= lower`, in ascending key order.
   #[inline]
-  pub fn iter_lower_bound<Q>(&self, lower: &Q) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_lower_bound<Q>(&self, lower: &Q) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -116,24 +142,15 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   pub fn iter_reverse_lower_bound<Q>(
     &self,
     upper: &Q,
-  ) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row>
+  ) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
     RowIter::range_rev(self.trie.seek_reverse_lower_bound(upper.as_query_key()))
   }
-
-  /// Returns the row whose indexed key is the longest prefix of `key` (inclusive of exact match).
-  #[inline]
-  pub fn longest_prefix<Q>(&self, key: &Q) -> Option<&Row>
-  where
-    Q: QueryKey<E::Key> + ?Sized,
-  {
-    self.trie.get_ancestor(key.as_query_key())
-  }
 }
 
-impl<Row, E: KeyExtractor<Row>> Clone for UniqueIndex<Row, E> {
+impl<Row, E: KeyExtractor<Row>, A: Allocator + Clone> Clone for UniqueIndex<Row, E, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -143,28 +160,49 @@ impl<Row, E: KeyExtractor<Row>> Clone for UniqueIndex<Row, E> {
   }
 }
 
-impl<Row, E: KeyExtractor<Row>> CheapClone for UniqueIndex<Row, E> {}
+impl<Row, E: KeyExtractor<Row>, A: Allocator + Clone> CheapClone for UniqueIndex<Row, E, A> {}
 
-impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
+impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E, Global> {
   #[inline]
   fn default() -> Self {
     Self::new()
   }
 }
 
+impl<'a, Row, E: KeyExtractor<Row>, A: Allocator + Clone> IntoIterator
+  for &'a UniqueIndex<Row, E, A>
+{
+  type Item = &'a Row;
+  type IntoIter = RowIter<'a, <E::Key as RadixKey>::Owned, Row, A>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
 /// Active write transaction handle for an [`unsync::UniqueIndex`](UniqueIndex).
-pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Row>,
-  key_buf: Vec<<E::Key as RadixKey>::Owned>,
-  alt_key_buf: Vec<<E::Key as RadixKey>::Owned>,
+pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>, A: Allocator = Global> {
+  trie: Radix<<E::Key as RadixKey>::Owned, Row, A>,
+  key_buf: Vec<<E::Key as RadixKey>::Owned, A>,
+  alt_key_buf: Vec<<E::Key as RadixKey>::Owned, A>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
+impl<Row, E: KeyExtractor<Row>, A: Allocator> UniqueIndexTxn<Row, E, A> {
+  /// Returns a reference to the allocator used by this index transaction.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    if self.invalidated {
+      index_txn_invalidated();
+    }
+    self.trie.allocator()
+  }
+
   /// Returns a shared reference to the staged radix trie.
   #[inline]
-  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Row> {
+  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Row, A> {
     if self.invalidated {
       index_txn_invalidated();
     }
@@ -172,18 +210,21 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for UniqueIndex<Row, E> {
-  type Txn = UniqueIndexTxn<Row, E>;
+impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>, A: Allocator + Clone> TableIndex<Row, Pk>
+  for UniqueIndex<Row, E, A>
+{
+  type Txn = UniqueIndexTxn<Row, E, A>;
   const SUPPORTS_CLEAN_VALIDATION: bool = true;
   const __SUPPORTS_BULK_CLEAR: bool = true;
   const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
+    let alloc = self.trie.allocator().clone();
     UniqueIndexTxn {
       trie: self.trie.clone(),
-      key_buf: Vec::new(),
-      alt_key_buf: Vec::new(),
+      key_buf: Vec::new_in(alloc.clone()),
+      alt_key_buf: Vec::new_in(alloc),
       invalidated: false,
       _marker: PhantomData,
     }
@@ -213,7 +254,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     old: &Row,
     new: &Row,
   ) -> Result<(), Error> {
-    let old_key = extract_owned_key::<Row, E>(old);
+    let old_key = extract_owned_key::<Row, E, _>(old, self.trie.allocator());
     match E::extract(new) {
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
@@ -260,7 +301,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     if txn.invalidated {
       index_txn_invalidated();
     }
-    let old_key = extract_owned_key::<Row, E>(old);
+    let old_key = extract_owned_key::<Row, E, _>(old, txn.trie.allocator());
     match E::extract(new) {
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
@@ -417,8 +458,8 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
 }
 
 #[inline]
-fn bucket_txn_insert<Row, Pk, K>(
-  trie: &mut Radix<K::Owned, Bucket<Row>>,
+fn bucket_txn_insert<Row, Pk, K, A>(
+  trie: &mut Radix<K::Owned, Bucket<Row, A>, A>,
   key: &K,
   pk: &[<Pk::Key as RadixKey>::Owned],
   row: Row,
@@ -426,23 +467,25 @@ fn bucket_txn_insert<Row, Pk, K>(
   Pk: PrimaryKey<Row>,
   K: RadixKey + ?Sized,
   Row: CheapClone,
+  A: Allocator + Clone,
 {
   let next = match trie.remove(key) {
     Some(bucket) => bucket.insert_key::<Pk, _>(pk, row),
-    None => Bucket::single(row),
+    None => Bucket::single_in(row, trie.allocator().clone()),
   };
   trie.insert(key, next);
 }
 
 #[inline]
-fn bucket_txn_remove<Row, Pk, K>(
-  trie: &mut Radix<K::Owned, Bucket<Row>>,
+fn bucket_txn_remove<Row, Pk, K, A>(
+  trie: &mut Radix<K::Owned, Bucket<Row, A>, A>,
   key: &K,
   pk: &[<Pk::Key as RadixKey>::Owned],
 ) where
   Pk: PrimaryKey<Row>,
   K: RadixKey + ?Sized,
   Row: CheapClone,
+  A: Allocator + Clone,
 {
   if let Some(bucket) = trie.remove(key)
     && let Some(remaining) = bucket.remove_key::<Pk, _>(pk)
@@ -451,20 +494,35 @@ fn bucket_txn_remove<Row, Pk, K>(
   }
 }
 
-/// Single-threaded (`Rc`-backed) non-unique secondary index mapping `E::Key -> Bucket<Row>` with
-/// zero key encoding and zero atomic refcount overhead.
-pub struct SecondaryIndex<Row, E: KeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+/// Single-threaded (`Rc`-backed) non-unique secondary index mapping `E::Key -> Bucket<Row, A>`
+/// with zero key encoding and zero atomic refcount overhead.
+pub struct SecondaryIndex<Row, E: KeyExtractor<Row>, A: Allocator = Global> {
+  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row, A>, A>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
-  /// Creates an empty single-threaded non-unique secondary index.
+impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E, Global> {
+  /// Creates an empty single-threaded non-unique secondary index using the global allocator.
+  #[inline]
   pub const fn new() -> Self {
+    Self::new_in(Global)
+  }
+}
+
+impl<Row, E: KeyExtractor<Row>, A: Allocator> SecondaryIndex<Row, E, A> {
+  /// Creates an empty single-threaded non-unique secondary index backed by `alloc`.
+  #[inline]
+  pub const fn new_in(alloc: A) -> Self {
     Self {
-      trie: Radix::new(),
+      trie: Radix::new_in(alloc),
       _marker: PhantomData,
     }
+  }
+
+  /// Returns a reference to the allocator used by this index.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    self.trie.allocator()
   }
 
   /// Returns the number of distinct indexed keys.
@@ -481,13 +539,13 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
 
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
-  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
+  pub const fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row, A>, A> {
     &self.trie
   }
 
   /// Returns the [`Bucket`] stored at exact `key`, if any.
   #[inline]
-  pub fn get_bucket<Q>(&self, key: &Q) -> Option<&Bucket<Row>>
+  pub fn get_bucket<Q>(&self, key: &Q) -> Option<&Bucket<Row, A>>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -501,18 +559,6 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
     Q: QueryKey<E::Key> + ?Sized,
   {
     self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
-  }
-
-  /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
-  #[inline]
-  pub fn first(&self) -> Option<&Row> {
-    self.trie.minimum().and_then(|(_, b)| b.first())
-  }
-
-  /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
-  #[inline]
-  pub fn last(&self) -> Option<&Row> {
-    self.trie.maximum().and_then(|(_, b)| b.last())
   }
 
   /// Returns the first row (lowest primary key) matching exact `key`.
@@ -532,22 +578,36 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   {
     self.trie.get(key.as_query_key()).and_then(Bucket::last)
   }
+}
+
+impl<Row, E: KeyExtractor<Row>, A: Allocator + Clone> SecondaryIndex<Row, E, A> {
+  /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
+  #[inline]
+  pub fn first(&self) -> Option<&Row> {
+    self.trie.minimum().and_then(|(_, b)| b.first())
+  }
+
+  /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    self.trie.maximum().and_then(|(_, b)| b.last())
+  }
 
   /// Iterates over every indexed row in ascending `(key, pk)` order.
   #[inline]
-  pub fn iter(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
+  pub fn iter(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A> {
     BucketedIter::values(self.trie.values())
   }
 
   /// Iterates over every indexed row in descending `(key, pk)` order.
   #[inline]
-  pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
+  pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A> {
     BucketedIter::values_rev(self.trie.values_rev())
   }
 
   /// Iterates over all rows matching `key` exactly in ascending primary-key order.
   #[inline]
-  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
+  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -556,7 +616,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
 
   /// Iterates over all rows matching `key` exactly in descending primary-key order.
   #[inline]
-  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
+  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -566,7 +626,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
   /// ascending `(key, pk)` order.
   #[inline]
-  pub fn iter_prefix<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_prefix<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -576,7 +636,10 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
   /// descending `(key, pk)` order.
   #[inline]
-  pub fn iter_prefix_rev<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_prefix_rev<Q>(
+    &self,
+    prefix: &Q,
+  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -586,7 +649,10 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
 
   /// Iterates over all rows whose key is `>= lower`, in ascending `(key, pk)` order.
   #[inline]
-  pub fn iter_lower_bound<Q>(&self, lower: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_lower_bound<Q>(
+    &self,
+    lower: &Q,
+  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -598,7 +664,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   pub fn iter_reverse_lower_bound<Q>(
     &self,
     upper: &Q,
-  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -606,7 +672,7 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   }
 }
 
-impl<Row, E: KeyExtractor<Row>> Clone for SecondaryIndex<Row, E> {
+impl<Row, E: KeyExtractor<Row>, A: Allocator + Clone> Clone for SecondaryIndex<Row, E, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -616,28 +682,49 @@ impl<Row, E: KeyExtractor<Row>> Clone for SecondaryIndex<Row, E> {
   }
 }
 
-impl<Row, E: KeyExtractor<Row>> CheapClone for SecondaryIndex<Row, E> {}
+impl<Row, E: KeyExtractor<Row>, A: Allocator + Clone> CheapClone for SecondaryIndex<Row, E, A> {}
 
-impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
+impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E, Global> {
   #[inline]
   fn default() -> Self {
     Self::new()
   }
 }
 
+impl<'a, Row, E: KeyExtractor<Row>, A: Allocator + Clone> IntoIterator
+  for &'a SecondaryIndex<Row, E, A>
+{
+  type Item = &'a Row;
+  type IntoIter = BucketedIter<'a, <E::Key as RadixKey>::Owned, Row, A>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
 /// Active write transaction handle for an [`unsync::SecondaryIndex`](SecondaryIndex).
-pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-  key_buf: Vec<<E::Key as RadixKey>::Owned>,
-  alt_key_buf: Vec<<E::Key as RadixKey>::Owned>,
+pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>, A: Allocator = Global> {
+  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row, A>, A>,
+  key_buf: Vec<<E::Key as RadixKey>::Owned, A>,
+  alt_key_buf: Vec<<E::Key as RadixKey>::Owned, A>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: KeyExtractor<Row>> SecondaryIndexTxn<Row, E> {
+impl<Row, E: KeyExtractor<Row>, A: Allocator> SecondaryIndexTxn<Row, E, A> {
+  /// Returns a reference to the allocator used by this index transaction.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    if self.invalidated {
+      index_txn_invalidated();
+    }
+    self.trie.allocator()
+  }
+
   /// Returns a shared reference to the staged radix trie.
   #[inline]
-  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
+  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row, A>, A> {
     if self.invalidated {
       index_txn_invalidated();
     }
@@ -645,20 +732,21 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndexTxn<Row, E> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
-  for SecondaryIndex<Row, E>
+impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>, A: Allocator + Clone> TableIndex<Row, Pk>
+  for SecondaryIndex<Row, E, A>
 {
-  type Txn = SecondaryIndexTxn<Row, E>;
+  type Txn = SecondaryIndexTxn<Row, E, A>;
   const SUPPORTS_CLEAN_VALIDATION: bool = true;
   const __SUPPORTS_BULK_CLEAR: bool = true;
   const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
+    let alloc = self.trie.allocator().clone();
     SecondaryIndexTxn {
       trie: self.trie.clone(),
-      key_buf: Vec::new(),
-      alt_key_buf: Vec::new(),
+      key_buf: Vec::new_in(alloc.clone()),
+      alt_key_buf: Vec::new_in(alloc),
       invalidated: false,
       _marker: PhantomData,
     }
@@ -737,7 +825,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
         false
       };
       if has_key {
-        bucket_txn_insert::<Row, Pk, _>(trie, key_buf.as_slice(), pk, row.cheap_clone());
+        bucket_txn_insert::<Row, Pk, _, A>(trie, key_buf.as_slice(), pk, row.cheap_clone());
       }
       trim_scratch(key_buf);
     }
@@ -773,15 +861,15 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
       };
       if has_old {
         if has_new && key_buf.as_slice() == alt_key_buf.as_slice() {
-          bucket_txn_insert::<Row, Pk, _>(trie, key_buf.as_slice(), pk, new.cheap_clone());
+          bucket_txn_insert::<Row, Pk, _, A>(trie, key_buf.as_slice(), pk, new.cheap_clone());
         } else {
-          bucket_txn_remove::<Row, Pk, _>(trie, key_buf.as_slice(), pk);
+          bucket_txn_remove::<Row, Pk, _, A>(trie, key_buf.as_slice(), pk);
           if has_new {
-            bucket_txn_insert::<Row, Pk, _>(trie, alt_key_buf.as_slice(), pk, new.cheap_clone());
+            bucket_txn_insert::<Row, Pk, _, A>(trie, alt_key_buf.as_slice(), pk, new.cheap_clone());
           }
         }
       } else if has_new {
-        bucket_txn_insert::<Row, Pk, _>(trie, alt_key_buf.as_slice(), pk, new.cheap_clone());
+        bucket_txn_insert::<Row, Pk, _, A>(trie, alt_key_buf.as_slice(), pk, new.cheap_clone());
       }
       trim_scratch(key_buf);
       trim_scratch(alt_key_buf);
@@ -806,7 +894,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
         false
       };
       if has_old {
-        bucket_txn_remove::<Row, Pk, _>(trie, key_buf.as_slice(), pk);
+        bucket_txn_remove::<Row, Pk, _, A>(trie, key_buf.as_slice(), pk);
       }
       trim_scratch(key_buf);
     }
@@ -840,19 +928,34 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
 }
 
 /// Single-threaded (`Rc`-backed) one-to-many secondary index mapping each extracted
-/// `E::Key -> Bucket<Row>` with zero key encoding and zero atomic refcount overhead.
-pub struct MultiIndex<Row, E: MultiKeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+/// `E::Key -> Bucket<Row, A>` with zero key encoding and zero atomic refcount overhead.
+pub struct MultiIndex<Row, E: MultiKeyExtractor<Row>, A: Allocator = Global> {
+  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row, A>, A>,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
-  /// Creates an empty single-threaded multi-value secondary index.
+impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E, Global> {
+  /// Creates an empty single-threaded multi-value secondary index using the global allocator.
+  #[inline]
   pub const fn new() -> Self {
+    Self::new_in(Global)
+  }
+}
+
+impl<Row, E: MultiKeyExtractor<Row>, A: Allocator> MultiIndex<Row, E, A> {
+  /// Creates an empty single-threaded multi-value secondary index backed by `alloc`.
+  #[inline]
+  pub const fn new_in(alloc: A) -> Self {
     Self {
-      trie: Radix::new(),
+      trie: Radix::new_in(alloc),
       _marker: PhantomData,
     }
+  }
+
+  /// Returns a reference to the allocator used by this index.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    self.trie.allocator()
   }
 
   /// Returns the number of distinct indexed keys.
@@ -869,13 +972,13 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
 
   /// Returns a shared reference to the underlying persistent radix trie.
   #[inline]
-  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
+  pub const fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row, A>, A> {
     &self.trie
   }
 
   /// Returns the [`Bucket`] stored at exact `key`, if any.
   #[inline]
-  pub fn get_bucket<Q>(&self, key: &Q) -> Option<&Bucket<Row>>
+  pub fn get_bucket<Q>(&self, key: &Q) -> Option<&Bucket<Row, A>>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -889,18 +992,6 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
     Q: QueryKey<E::Key> + ?Sized,
   {
     self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
-  }
-
-  /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
-  #[inline]
-  pub fn first(&self) -> Option<&Row> {
-    self.trie.minimum().and_then(|(_, b)| b.first())
-  }
-
-  /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
-  #[inline]
-  pub fn last(&self) -> Option<&Row> {
-    self.trie.maximum().and_then(|(_, b)| b.last())
   }
 
   /// Returns the first row (lowest primary key) indexed under exact `key`.
@@ -920,22 +1011,36 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   {
     self.trie.get(key.as_query_key()).and_then(Bucket::last)
   }
+}
+
+impl<Row, E: MultiKeyExtractor<Row>, A: Allocator + Clone> MultiIndex<Row, E, A> {
+  /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
+  #[inline]
+  pub fn first(&self) -> Option<&Row> {
+    self.trie.minimum().and_then(|(_, b)| b.first())
+  }
+
+  /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    self.trie.maximum().and_then(|(_, b)| b.last())
+  }
 
   /// Iterates over every indexed `(key, row)` entry in ascending `(key, pk)` order.
   #[inline]
-  pub fn iter(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
+  pub fn iter(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A> {
     BucketedIter::values(self.trie.values())
   }
 
   /// Iterates over every indexed `(key, row)` entry in descending `(key, pk)` order.
   #[inline]
-  pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
+  pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A> {
     BucketedIter::values_rev(self.trie.values_rev())
   }
 
   /// Iterates over all rows indexed under exact `key` in ascending primary-key order.
   #[inline]
-  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
+  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -944,7 +1049,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
 
   /// Iterates over all rows indexed under exact `key` in descending primary-key order.
   #[inline]
-  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
+  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -954,7 +1059,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in
   /// ascending `(key, pk)` order.
   #[inline]
-  pub fn iter_prefix<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_prefix<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -964,7 +1069,10 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in
   /// descending `(key, pk)` order.
   #[inline]
-  pub fn iter_prefix_rev<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_prefix_rev<Q>(
+    &self,
+    prefix: &Q,
+  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -974,7 +1082,10 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
 
   /// Iterates over all rows having a key `>= lower`, in ascending `(key, pk)` order.
   #[inline]
-  pub fn iter_lower_bound<Q>(&self, lower: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  pub fn iter_lower_bound<Q>(
+    &self,
+    lower: &Q,
+  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -986,7 +1097,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   pub fn iter_reverse_lower_bound<Q>(
     &self,
     upper: &Q,
-  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
@@ -994,7 +1105,7 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   }
 }
 
-impl<Row, E: MultiKeyExtractor<Row>> Clone for MultiIndex<Row, E> {
+impl<Row, E: MultiKeyExtractor<Row>, A: Allocator + Clone> Clone for MultiIndex<Row, E, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -1004,28 +1115,49 @@ impl<Row, E: MultiKeyExtractor<Row>> Clone for MultiIndex<Row, E> {
   }
 }
 
-impl<Row, E: MultiKeyExtractor<Row>> CheapClone for MultiIndex<Row, E> {}
+impl<Row, E: MultiKeyExtractor<Row>, A: Allocator + Clone> CheapClone for MultiIndex<Row, E, A> {}
 
-impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
+impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E, Global> {
   #[inline]
   fn default() -> Self {
     Self::new()
   }
 }
 
+impl<'a, Row, E: MultiKeyExtractor<Row>, A: Allocator + Clone> IntoIterator
+  for &'a MultiIndex<Row, E, A>
+{
+  type Item = &'a Row;
+  type IntoIter = BucketedIter<'a, <E::Key as RadixKey>::Owned, Row, A>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
 /// Active write transaction handle for an [`unsync::MultiIndex`](MultiIndex).
-pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
-  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
-  new_set: OwnedKeySet<<E::Key as RadixKey>::Owned>,
-  removed_set: OwnedKeySet<<E::Key as RadixKey>::Owned>,
+pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>, A: Allocator = Global> {
+  trie: Radix<<E::Key as RadixKey>::Owned, Bucket<Row, A>, A>,
+  new_set: OwnedKeySet<<E::Key as RadixKey>::Owned, A>,
+  removed_set: OwnedKeySet<<E::Key as RadixKey>::Owned, A>,
   invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
-impl<Row, E: MultiKeyExtractor<Row>> MultiIndexTxn<Row, E> {
+impl<Row, E: MultiKeyExtractor<Row>, A: Allocator> MultiIndexTxn<Row, E, A> {
+  /// Returns a reference to the allocator used by this index transaction.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    if self.invalidated {
+      index_txn_invalidated();
+    }
+    self.trie.allocator()
+  }
+
   /// Returns a shared reference to the staged radix trie.
   #[inline]
-  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row>> {
+  pub fn trie(&self) -> &Radix<<E::Key as RadixKey>::Owned, Bucket<Row, A>, A> {
     if self.invalidated {
       index_txn_invalidated();
     }
@@ -1033,20 +1165,21 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndexTxn<Row, E> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
-  for MultiIndex<Row, E>
+impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>, A: Allocator + Clone> TableIndex<Row, Pk>
+  for MultiIndex<Row, E, A>
 {
-  type Txn = MultiIndexTxn<Row, E>;
+  type Txn = MultiIndexTxn<Row, E, A>;
   const SUPPORTS_CLEAN_VALIDATION: bool = true;
   const __SUPPORTS_BULK_CLEAR: bool = true;
   const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
+    let alloc = self.trie.allocator().clone();
     MultiIndexTxn {
       trie: self.trie.clone(),
-      new_set: OwnedKeySet::new(),
-      removed_set: OwnedKeySet::new(),
+      new_set: OwnedKeySet::new_in(alloc.clone()),
+      removed_set: OwnedKeySet::new_in(alloc),
       invalidated: false,
       _marker: PhantomData,
     }
@@ -1118,9 +1251,9 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     txn.invalidated = true;
     {
       let MultiIndexTxn { trie, new_set, .. } = txn;
-      collect_multi_keys_into::<Row, E>(row, new_set);
+      collect_multi_keys_into::<Row, E, A>(row, new_set);
       for key in new_set.iter() {
-        bucket_txn_insert::<Row, Pk, _>(trie, key, pk, row.cheap_clone());
+        bucket_txn_insert::<Row, Pk, _, A>(trie, key, pk, row.cheap_clone());
       }
       new_set.trim_scratch();
     }
@@ -1142,9 +1275,11 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
         removed_set,
         ..
       } = txn;
-      diff_multi_keys_into::<Row, E>(old, new, new_set, removed_set, |op| match op {
-        MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(trie, ok, pk),
-        MultiKeyOp::Insert(nk) => bucket_txn_insert::<Row, Pk, _>(trie, nk, pk, new.cheap_clone()),
+      diff_multi_keys_into::<Row, E, A>(old, new, new_set, removed_set, |op| match op {
+        MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _, A>(trie, ok, pk),
+        MultiKeyOp::Insert(nk) => {
+          bucket_txn_insert::<Row, Pk, _, A>(trie, nk, pk, new.cheap_clone())
+        }
       });
       new_set.trim_scratch();
       removed_set.trim_scratch();
@@ -1162,9 +1297,9 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     txn.invalidated = true;
     {
       let MultiIndexTxn { trie, new_set, .. } = txn;
-      collect_multi_keys_into::<Row, E>(old, new_set);
+      collect_multi_keys_into::<Row, E, A>(old, new_set);
       for ok in new_set.iter() {
-        bucket_txn_remove::<Row, Pk, _>(trie, ok, pk);
+        bucket_txn_remove::<Row, Pk, _, A>(trie, ok, pk);
       }
       new_set.trim_scratch();
     }

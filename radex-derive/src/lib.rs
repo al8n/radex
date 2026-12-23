@@ -277,6 +277,12 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     generics.make_where_clause().predicates.extend(extra_bounds);
   }
   let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+  let struct_generics = if generics.params.is_empty() {
+    quote!()
+  } else {
+    let params = &generics.params;
+    quote!(<#params>)
+  };
 
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
   let txn_ident = txn_cfg.name.unwrap_or_else(|| format_ident!("{ident}Txn"));
@@ -387,7 +393,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   Ok(quote! {
     #[allow(missing_docs)]
     #allow_deprecated
-    #txn_vis struct #txn_ident #impl_generics #where_clause {
+    #txn_vis struct #txn_ident #struct_generics #where_clause {
       #(#txn_fields,)*
     }
 
@@ -517,6 +523,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     generics.make_where_clause().predicates.extend(extra_bounds);
   }
   let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+  let struct_generics = if generics.params.is_empty() {
+    quote!()
+  } else {
+    let params = &generics.params;
+    quote!(<#params>)
+  };
 
   let crate_path = crate_path.unwrap_or_else(default_crate_path);
   let txn_ident = txn_cfg.name.unwrap_or_else(|| format_ident!("{ident}Txn"));
@@ -761,7 +773,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
   Ok(quote! {
     #[allow(missing_docs)]
     #allow_deprecated
-    #txn_vis struct #txn_ident #impl_generics #where_clause {
+    #txn_vis struct #txn_ident #struct_generics #where_clause {
       #(#txn_fields,)*
     }
 

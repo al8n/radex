@@ -581,7 +581,7 @@ fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
     use std::sync::Mutex;
 
     let sdb = radex::sync::Radex::<PanickingNotifySchema>::default();
-    let sold_gen: Weak<()> = Arc::downgrade(&sdb.read().generation);
+    let sold_gen = Arc::clone(&sdb.read().generation);
     let slog = Mutex::new(String::new());
     let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let mut tx = sdb.write();
@@ -589,9 +589,11 @@ fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
       tx.defer(|| {
         assert_eq!(sdb.read().entries.len(), 1);
         assert!(
-          sold_gen.upgrade().is_none(),
-          "old sync snapshot must be dropped before deferred callbacks run"
+          !Arc::ptr_eq(&sdb.read().generation, &sold_gen),
+          "published sync snapshot must replace the old generation before deferred callbacks run"
         );
+        // Writer lock must already be released before deferred callbacks execute.
+        sdb.write().abort();
         slog.lock().unwrap().push('b');
       });
       tx.defer(|| {
@@ -686,7 +688,7 @@ fn sync_watch_set_block_wait_and_timeout() {
   }
 
   // Single watch timeout = false before write; true after write.
-  let snap = db.read();
+  let snap = db.snapshot();
   assert!(!WatchSet::from(snap.entries.watch("k1")).block_wait_timeout(Duration::ZERO));
 
   // Multi-watch set timeout = false before write, then wakes via background writer thread.
@@ -728,7 +730,7 @@ fn watch_set_tokio_changed_and_changed_timeout() {
 
   rt.block_on(async {
     let db = Arc::new(radex::sync::Radex::<WatchSchema>::default());
-    let snap = db.read();
+    let snap = db.snapshot();
 
     // Timeout on quiet WatchSet returns Err(Elapsed).
     let mut quiet = WatchSet::new();
@@ -782,7 +784,7 @@ fn sync_watch_empty_epoch_preserved_after_same_txn_bulk_deletions() {
     "remove_where_ops_then_remove",
   ] {
     let db = radex::sync::Radex::<WatchSchema>::default();
-    let snap0 = db.read();
+    let snap0 = db.snapshot();
     let mut entries_fut = snap0.entries.watch_all().changed();
     let mut other_fut = snap0.other.watch_all().changed();
     assert!(!is_ready(&mut entries_fut));
@@ -883,7 +885,7 @@ fn sync_watch_index_empty_epoch_preserved_after_net_empty_commit() {
     "remove_where_ops",
   ] {
     let db = radex::sync::Radex::<WatchSchema>::default();
-    let snap0 = db.read();
+    let snap0 = db.snapshot();
     let mut tbl_all = snap0.entries.watch_all().changed();
     let mut uniq_exact = snap0.entries.indexes().0.watch("cz").changed();
     let mut uniq_all = snap0.entries.indexes().0.watch_all().changed();
@@ -1006,7 +1008,7 @@ fn sync_watch_index_empty_epoch_preserved_after_net_empty_commit() {
     tx.entries.insert(entry("keep/1", "ck", "", &[])).unwrap();
     tx.commit();
   }
-  let snap = db.read();
+  let snap = db.snapshot();
   let mut sec_all = snap.entries.indexes().1.watch_all().changed();
   let mut multi_all = snap.entries.indexes().2.watch_all().changed();
   {
@@ -1197,7 +1199,7 @@ fn notify_fanout_notifies_later_tables_and_indexes_after_first_hook_panics() {
       // Sync Radex: first table panics in notify, yet `entries` primary + `code` watches still fire
       // before deferred callbacks run!
       let sdb = radex::sync::Radex::<FanoutSchema>::default();
-      let snap0 = sdb.read();
+      let snap0 = sdb.snapshot();
       let mut w_tbl = snap0.entries.watch("s-1").changed();
       let mut w_idx = snap0.entries.indexes().code.watch("sc-1").changed();
       let deferred_saw_fired = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));

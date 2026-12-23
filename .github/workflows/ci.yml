@@ -56,8 +56,34 @@ jobs:
         run: cargo install cargo-hack
       - name: Apply clippy lints
         run: cargo hack -p radex clippy --each-feature --features alloc
+      - name: Clippy default (std without alloc)
+        run: cargo clippy -p radex --no-default-features --features std --all-targets -- -D warnings
       - name: Clippy all features and targets
         run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+  msrv:
+    name: msrv (1.100)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-msrv-1.100-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-msrv-1.100-
+      - name: Install Rust 1.100
+        run: rustup toolchain install 1.100 --no-self-update && rustup default 1.100
+      - name: Check MSRV (all features and targets)
+        run: cargo check --workspace --all-features --all-targets
+      - name: Check MSRV (std without alloc)
+        run: cargo check -p radex --no-default-features --features std
+      - name: Check MSRV (no_std + alloc)
+        run: cargo check -p radex --no-default-features --features alloc
 
   cross:
     name: cross
@@ -126,6 +152,8 @@ jobs:
         run: cargo install cargo-hack
       - name: Run build
         run: cargo hack -p radex build --feature-powerset --features alloc --exclude-features tokio,smol
+      - name: Run build (std without alloc)
+        run: cargo build -p radex --no-default-features --features std
 
   test:
     name: test
@@ -154,6 +182,8 @@ jobs:
         run: cargo install cargo-hack
       - name: Run test
         run: cargo hack -p radex test --feature-powerset --features alloc --exclude-features tokio,smol
+      - name: Run test (std without alloc)
+        run: cargo test -p radex --no-default-features --features std
       - name: Run workspace test
         run: cargo test --workspace --all-features
 
@@ -257,6 +287,7 @@ jobs:
     needs:
       - rustfmt
       - clippy
+      - msrv
       - build
       - cross
       - test

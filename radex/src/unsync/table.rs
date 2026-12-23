@@ -1,5 +1,5 @@
-use core::marker::PhantomData;
-use std::vec::Vec;
+use core::{alloc::Allocator, marker::PhantomData};
+use std::{alloc::Global, vec::Vec};
 
 use cheap_clone::CheapClone;
 use iradix::{RadixKey, unsync::Radix};
@@ -19,27 +19,53 @@ const fn txn_invalidated() -> ! {
 
 /// Single-threaded (`Rc`-backed), strongly typed, immutable, `O(1)`-clone in-memory table built on
 /// `iradix::unsync::Radix` with zero atomic reference-count overhead.
-pub struct Table<Row, Pk: PrimaryKey<Row>, Idx = ()> {
-  primary: Radix<<Pk::Key as RadixKey>::Owned, Row>,
+pub struct Table<Row, Pk: PrimaryKey<Row>, Idx = (), A: Allocator = Global> {
+  primary: Radix<<Pk::Key as RadixKey>::Owned, Row, A>,
   indexes: Idx,
   _marker: PhantomData<fn() -> Pk>,
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Table<Row, Pk, Idx> {
-  /// Creates an empty single-threaded table with default-initialized secondary indexes.
+impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Table<Row, Pk, Idx, Global> {
+  /// Creates an empty single-threaded table with default-initialized secondary indexes using the
+  /// global allocator.
   pub fn new() -> Self {
     Self::with_indexes(Idx::default())
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
-  /// Creates an empty single-threaded table with explicitly constructed secondary indexes.
+impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx, Global> {
+  /// Creates an empty single-threaded table with explicitly constructed secondary indexes using
+  /// the global allocator.
+  #[inline]
   pub const fn with_indexes(indexes: Idx) -> Self {
+    Self::with_indexes_in(indexes, Global)
+  }
+}
+
+impl<Row, Pk: PrimaryKey<Row>, A: Allocator> Table<Row, Pk, (), A> {
+  /// Creates an empty single-threaded table without secondary indexes backed by `alloc`.
+  #[inline]
+  pub const fn new_in(alloc: A) -> Self {
+    Self::with_indexes_in((), alloc)
+  }
+}
+
+impl<Row, Pk: PrimaryKey<Row>, Idx, A: Allocator> Table<Row, Pk, Idx, A> {
+  /// Creates an empty single-threaded table with explicitly constructed secondary indexes backed
+  /// by `alloc`.
+  #[inline]
+  pub const fn with_indexes_in(indexes: Idx, alloc: A) -> Self {
     Self {
-      primary: Radix::new(),
+      primary: Radix::new_in(alloc),
       indexes,
       _marker: PhantomData,
     }
+  }
+
+  /// Returns a reference to the allocator used by this table's primary trie.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    self.primary.allocator()
   }
 
   /// Returns the number of rows stored in this table.
@@ -63,6 +89,29 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
     self.primary.get(pk.as_query_key())
   }
 
+  /// Returns the row whose primary key is the longest prefix of `key` (inclusive of exact match).
+  #[inline]
+  pub fn longest_prefix<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    self.primary.get_ancestor(key.as_query_key())
+  }
+
+  /// Returns a shared reference to the underlying primary-key radix trie.
+  #[inline]
+  pub const fn primary(&self) -> &Radix<<Pk::Key as RadixKey>::Owned, Row, A> {
+    &self.primary
+  }
+
+  /// Returns a shared reference to the table's typed secondary indexes.
+  #[inline]
+  pub const fn indexes(&self) -> &Idx {
+    &self.indexes
+  }
+}
+
+impl<Row, Pk: PrimaryKey<Row>, Idx, A: Allocator + Clone> Table<Row, Pk, Idx, A> {
   /// Returns the row with the smallest primary key, or `None` if the table is empty.
   #[inline]
   pub fn first(&self) -> Option<&Row> {
@@ -77,20 +126,20 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
 
   /// Iterates over every row in the table in ascending primary-key order.
   #[inline]
-  pub fn iter(&self) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row> {
+  pub fn iter(&self) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row, A> {
     RowIter::values(self.primary.values())
   }
 
   /// Iterates over every row in the table in descending primary-key order.
   #[inline]
-  pub fn iter_rev(&self) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row> {
+  pub fn iter_rev(&self) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row, A> {
     RowIter::values_rev(self.primary.values_rev())
   }
 
   /// Iterates over all rows whose primary key starts with `prefix` (inclusive of exact matches),
   /// in ascending primary-key order.
   #[inline]
-  pub fn iter_prefix<Q>(&self, prefix: &Q) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row>
+  pub fn iter_prefix<Q>(&self, prefix: &Q) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
@@ -100,7 +149,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   /// Iterates over all rows whose primary key starts with `prefix` (inclusive of exact matches),
   /// in descending primary-key order.
   #[inline]
-  pub fn iter_prefix_rev<Q>(&self, prefix: &Q) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row>
+  pub fn iter_prefix_rev<Q>(&self, prefix: &Q) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
@@ -110,7 +159,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
 
   /// Iterates over all rows whose primary key is `>= lower`, in ascending primary-key order.
   #[inline]
-  pub fn iter_lower_bound<Q>(&self, lower: &Q) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row>
+  pub fn iter_lower_bound<Q>(&self, lower: &Q) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
@@ -122,48 +171,15 @@ impl<Row, Pk: PrimaryKey<Row>, Idx> Table<Row, Pk, Idx> {
   pub fn iter_reverse_lower_bound<Q>(
     &self,
     upper: &Q,
-  ) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row>
+  ) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row, A>
   where
     Q: QueryKey<Pk::Key> + ?Sized,
   {
     RowIter::range_rev(self.primary.seek_reverse_lower_bound(upper.as_query_key()))
   }
-
-  /// Returns the row whose primary key is the longest prefix of `key` (inclusive of exact match).
-  #[inline]
-  pub fn longest_prefix<Q>(&self, key: &Q) -> Option<&Row>
-  where
-    Q: QueryKey<Pk::Key> + ?Sized,
-  {
-    self.primary.get_ancestor(key.as_query_key())
-  }
-
-  /// Returns a shared reference to the underlying primary-key radix trie.
-  #[inline]
-  pub fn primary(&self) -> &Radix<<Pk::Key as RadixKey>::Owned, Row> {
-    &self.primary
-  }
-
-  /// Returns a shared reference to the table's typed secondary indexes.
-  #[inline]
-  pub fn indexes(&self) -> &Idx {
-    &self.indexes
-  }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Table<Row, Pk, Idx> {
-  /// Opens a lazy single-threaded write transaction against this table.
-  #[inline]
-  pub fn txn(&self) -> TableTxn<Row, Pk, Idx>
-  where
-    Idx: Clone,
-  {
-    TableTxn {
-      inner: TxnInner::Clean(self.clone()),
-      invalidated: false,
-    }
-  }
-
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>, A: Allocator> Table<Row, Pk, Idx, A> {
   /// Fires watch notifications for any watch-capable secondary indexes that changed between
   /// `old` and `self`.
   ///
@@ -176,10 +192,26 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> Table<Row, Pk, Idx> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> + Clone> SchemaTable
-  for Table<Row, Pk, Idx>
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>, A: Allocator + Clone>
+  Table<Row, Pk, Idx, A>
 {
-  type Txn = TableTxn<Row, Pk, Idx>;
+  /// Opens a lazy single-threaded write transaction against this table.
+  #[inline]
+  pub fn txn(&self) -> TableTxn<Row, Pk, Idx, A>
+  where
+    Idx: Clone,
+  {
+    TableTxn {
+      inner: TxnInner::Clean(self.clone()),
+      invalidated: false,
+    }
+  }
+}
+
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> + Clone, A: Allocator + Clone> SchemaTable
+  for Table<Row, Pk, Idx, A>
+{
+  type Txn = TableTxn<Row, Pk, Idx, A>;
 
   #[inline]
   fn begin_table(&self) -> Self::Txn {
@@ -198,7 +230,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> + Clone> SchemaTable
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: Clone> Clone for Table<Row, Pk, Idx> {
+impl<Row, Pk: PrimaryKey<Row>, Idx: Clone, A: Allocator + Clone> Clone for Table<Row, Pk, Idx, A> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -209,39 +241,67 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: Clone> Clone for Table<Row, Pk, Idx> {
   }
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: CheapClone> CheapClone for Table<Row, Pk, Idx> {}
+impl<Row, Pk: PrimaryKey<Row>, Idx: CheapClone, A: Allocator + Clone> CheapClone
+  for Table<Row, Pk, Idx, A>
+{
+}
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx> {
+impl<Row, Pk: PrimaryKey<Row>, Idx: Default> Default for Table<Row, Pk, Idx, Global> {
   #[inline]
   fn default() -> Self {
     Self::new()
   }
 }
 
-type DirtyParts<'a, Row, Pk, Idx> = (
-  &'a mut Radix<<<Pk as PrimaryKey<Row>>::Key as RadixKey>::Owned, Row>,
+impl<'a, Row, Pk: PrimaryKey<Row>, Idx, A: Allocator + Clone> IntoIterator
+  for &'a Table<Row, Pk, Idx, A>
+{
+  type Item = &'a Row;
+  type IntoIter = RowIter<'a, <Pk::Key as RadixKey>::Owned, Row, A>;
+
+  #[inline]
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
+type DirtyParts<'a, Row, Pk, Idx, A> = (
+  &'a mut Radix<<<Pk as PrimaryKey<Row>>::Key as RadixKey>::Owned, Row, A>,
   &'a mut <Idx as TableIndex<Row, Pk>>::Txn,
-  &'a mut Vec<<<Pk as PrimaryKey<Row>>::Key as RadixKey>::Owned>,
+  &'a mut Vec<<<Pk as PrimaryKey<Row>>::Key as RadixKey>::Owned, A>,
 );
 
-enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> {
-  Clean(Table<Row, Pk, Idx>),
+enum TxnInner<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>, A: Allocator> {
+  Clean(Table<Row, Pk, Idx, A>),
   Dirty {
-    primary: Radix<<Pk::Key as RadixKey>::Owned, Row>,
+    primary: Radix<<Pk::Key as RadixKey>::Owned, Row, A>,
     indexes: Idx::Txn,
-    pk_buf: Vec<<Pk::Key as RadixKey>::Owned>,
+    pk_buf: Vec<<Pk::Key as RadixKey>::Owned, A>,
   },
 }
 
 /// Write transaction handle for an [`unsync::Table`](Table), lazily promoted on first mutation.
-pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> = ()> {
-  inner: TxnInner<Row, Pk, Idx>,
+pub struct TableTxn<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk> = (), A: Allocator = Global>
+{
+  inner: TxnInner<Row, Pk, Idx, A>,
   /// Set while mutating primary and secondary indexes so a panic mid-mutation renders the
   /// transaction uncommittable.
   invalidated: bool,
 }
 
-impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> {
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>, A: Allocator> TableTxn<Row, Pk, Idx, A> {
+  /// Returns a reference to the allocator used by this transaction's primary trie.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    if self.invalidated {
+      txn_invalidated();
+    }
+    match &self.inner {
+      TxnInner::Clean(table) => table.allocator(),
+      TxnInner::Dirty { primary, .. } => primary.allocator(),
+    }
+  }
+
   /// Returns `true` if this table has been mutated in the current transaction.
   #[inline]
   pub const fn is_dirty(&self) -> bool {
@@ -288,47 +348,6 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
   }
 
-  /// Returns the row with the smallest primary key currently visible in this transaction.
-  #[inline]
-  pub fn first(&self) -> Option<&Row> {
-    if self.invalidated {
-      txn_invalidated();
-    }
-    match &self.inner {
-      TxnInner::Clean(table) => table.first(),
-      TxnInner::Dirty { primary, .. } => primary.minimum().map(|(_, row)| row),
-    }
-  }
-
-  /// Iterates over every row currently visible in this transaction in ascending primary-key order.
-  #[inline]
-  pub fn iter(&self) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row> {
-    if self.invalidated {
-      txn_invalidated();
-    }
-    match &self.inner {
-      TxnInner::Clean(table) => RowIter::values(table.primary.values()),
-      TxnInner::Dirty { primary, .. } => RowIter::values(primary.values()),
-    }
-  }
-
-  /// Iterates over all rows currently visible in this transaction whose primary key starts with
-  /// `prefix` (inclusive of exact matches), in ascending primary-key order.
-  #[inline]
-  pub fn iter_prefix<Q>(&self, prefix: &Q) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row>
-  where
-    Q: QueryKey<Pk::Key> + ?Sized,
-  {
-    if self.invalidated {
-      txn_invalidated();
-    }
-    let q = prefix.as_query_key();
-    match &self.inner {
-      TxnInner::Clean(table) => RowIter::descendants(table.primary.descendants_inclusive(q)),
-      TxnInner::Dirty { primary, .. } => RowIter::descendants(primary.descendants_inclusive(q)),
-    }
-  }
-
   /// Returns the currently visible row whose primary key is the longest prefix of `key`
   /// (inclusive of exact match).
   #[inline]
@@ -346,18 +365,97 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     }
   }
 
-  fn ensure_dirty_mut(&mut self) -> DirtyParts<'_, Row, Pk, Idx> {
+  /// Commits staged mutations into the next immutable [`Table`], returning the original untouched
+  /// if no writes occurred.
+  #[inline]
+  pub fn commit(self) -> Table<Row, Pk, Idx, A> {
+    if self.invalidated {
+      txn_invalidated();
+    }
+    match self.inner {
+      TxnInner::Clean(table) => table,
+      TxnInner::Dirty {
+        primary,
+        indexes,
+        pk_buf: _,
+      } => Table {
+        primary,
+        indexes: Idx::commit(indexes),
+        _marker: PhantomData,
+      },
+    }
+  }
+}
+
+impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>, A: Allocator + Clone>
+  TableTxn<Row, Pk, Idx, A>
+{
+  /// Returns the row with the smallest primary key currently visible in this transaction.
+  #[inline]
+  pub fn first(&self) -> Option<&Row> {
+    if self.invalidated {
+      txn_invalidated();
+    }
+    match &self.inner {
+      TxnInner::Clean(table) => table.first(),
+      TxnInner::Dirty { primary, .. } => primary.minimum().map(|(_, row)| row),
+    }
+  }
+
+  /// Returns the row with the largest primary key currently visible in this transaction.
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    if self.invalidated {
+      txn_invalidated();
+    }
+    match &self.inner {
+      TxnInner::Clean(table) => table.last(),
+      TxnInner::Dirty { primary, .. } => primary.maximum().map(|(_, row)| row),
+    }
+  }
+
+  /// Iterates over every row currently visible in this transaction in ascending primary-key order.
+  #[inline]
+  pub fn iter(&self) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row, A> {
+    if self.invalidated {
+      txn_invalidated();
+    }
+    match &self.inner {
+      TxnInner::Clean(table) => RowIter::values(table.primary.values()),
+      TxnInner::Dirty { primary, .. } => RowIter::values(primary.values()),
+    }
+  }
+
+  /// Iterates over all rows currently visible in this transaction whose primary key starts with
+  /// `prefix` (inclusive of exact matches), in ascending primary-key order.
+  #[inline]
+  pub fn iter_prefix<Q>(&self, prefix: &Q) -> RowIter<'_, <Pk::Key as RadixKey>::Owned, Row, A>
+  where
+    Q: QueryKey<Pk::Key> + ?Sized,
+  {
+    if self.invalidated {
+      txn_invalidated();
+    }
+    let q = prefix.as_query_key();
+    match &self.inner {
+      TxnInner::Clean(table) => RowIter::descendants(table.primary.descendants_inclusive(q)),
+      TxnInner::Dirty { primary, .. } => RowIter::descendants(primary.descendants_inclusive(q)),
+    }
+  }
+
+  fn ensure_dirty_mut(&mut self) -> DirtyParts<'_, Row, Pk, Idx, A> {
     if self.invalidated {
       txn_invalidated();
     }
     if let TxnInner::Clean(table) = &self.inner {
+      let alloc = table.primary.allocator().clone();
       let primary = table.primary.clone();
       let indexes = table.indexes.begin();
       self.invalidated = true;
       self.inner = TxnInner::Dirty {
         primary,
         indexes,
-        pk_buf: Vec::new(),
+        pk_buf: Vec::new_in(alloc),
       };
     } else {
       self.invalidated = true;
@@ -374,9 +472,9 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
 
   fn promote_clean_mut(
     &mut self,
-    pk_buf: Vec<<Pk::Key as RadixKey>::Owned>,
+    pk_buf: Vec<<Pk::Key as RadixKey>::Owned, A>,
     pending_indexes: Option<Idx::Txn>,
-  ) -> DirtyParts<'_, Row, Pk, Idx> {
+  ) -> DirtyParts<'_, Row, Pk, Idx, A> {
     if self.invalidated {
       txn_invalidated();
     }
@@ -432,7 +530,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           if let Err(kind) = valid {
             return Err(InsertError::new(row, kind));
           }
-          let mut pk_buf = Vec::new();
+          let mut pk_buf = Vec::new_in(table.primary.allocator().clone());
           {
             let pk = Pk::extract(&row);
             fill_owned_key(&mut pk_buf, &*pk);
@@ -449,7 +547,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
           self.invalidated = false;
           Ok(prev)
         } else {
-          let mut pk_buf = Vec::new();
+          let mut pk_buf = Vec::new_in(table.primary.allocator().clone());
           {
             let pk = Pk::extract(&row);
             fill_owned_key(&mut pk_buf, &*pk);
@@ -607,8 +705,12 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
       txn_invalidated();
     }
     let plan = match &self.inner {
-      TxnInner::Clean(table) => plan_removals::<Row, Pk>(table.primary.values(), predicate),
-      TxnInner::Dirty { primary, .. } => plan_removals::<Row, Pk>(primary.values(), predicate),
+      TxnInner::Clean(table) => {
+        plan_removals::<Row, Pk, _>(table.primary.values(), predicate, table.allocator().clone())
+      }
+      TxnInner::Dirty { primary, .. } => {
+        plan_removals::<Row, Pk, _>(primary.values(), predicate, primary.allocator().clone())
+      }
     };
     match plan {
       RemovalPlan::Empty => 0,
@@ -619,9 +721,7 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
         if !Idx::NEEDS_PER_ROW_REMOVE {
           ops.for_each_op(|key, exact| {
             if exact {
-              // Mixed subtree (selected node with surviving descendants): `iradix 0.3` lacks a
-              // non-cloning exact-node deletion; switch once `iradix::delete_exact` lands.
-              if primary.remove(key).is_some() {
+              if primary.delete_exact(key) {
                 removed += 1;
               }
             } else {
@@ -693,25 +793,16 @@ impl<Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>> TableTxn<Row, Pk, Idx> 
     self.invalidated = false;
     removed_count
   }
+}
 
-  /// Commits staged mutations into the next immutable [`Table`], returning the original untouched
-  /// if no writes occurred.
+impl<'a, Row, Pk: PrimaryKey<Row>, Idx: TableIndex<Row, Pk>, A: Allocator + Clone> IntoIterator
+  for &'a TableTxn<Row, Pk, Idx, A>
+{
+  type Item = &'a Row;
+  type IntoIter = RowIter<'a, <Pk::Key as RadixKey>::Owned, Row, A>;
+
   #[inline]
-  pub fn commit(self) -> Table<Row, Pk, Idx> {
-    if self.invalidated {
-      txn_invalidated();
-    }
-    match self.inner {
-      TxnInner::Clean(table) => table,
-      TxnInner::Dirty {
-        primary,
-        indexes,
-        pk_buf: _,
-      } => Table {
-        primary,
-        indexes: Idx::commit(indexes),
-        _marker: PhantomData,
-      },
-    }
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
   }
 }

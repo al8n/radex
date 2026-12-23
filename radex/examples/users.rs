@@ -96,8 +96,8 @@ struct AppSchema {
 fn main() -> Result<(), InsertError<UserRow>> {
   let db = Radex::<AppSchema>::default();
 
-  // Wait-free O(1) point-in-time snapshot before any writes.
-  let before = db.read();
+  // Owned O(1) point-in-time snapshot held across a subsequent write transaction.
+  let before = db.snapshot();
   assert!(before.users.is_empty());
 
   // Serialized atomic write transaction (dropping without `commit()` aborts cleanly).
@@ -135,7 +135,7 @@ fn main() -> Result<(), InsertError<UserRow>> {
   // The earlier snapshot stays completely isolated (MVCC).
   assert!(before.users.is_empty());
 
-  // New wait-free snapshot observes the committed state with full compile-time typing.
+  // Short-lived EBR-pinned read guard observes the committed state with zero refcount atomics.
   let snap = db.read();
   let alice = snap.users.get(&1u64).unwrap();
   let email = String::from("alice@example.com");

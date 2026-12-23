@@ -93,7 +93,7 @@ fn main() {
   let db = Arc::new(Radex::<CatalogSchema>::default());
 
   // 1. Atomic read + arm on a single key, then wake from another thread after publish.
-  let snap0 = db.read();
+  let snap0 = db.snapshot();
   let watched_id1 = snap0.services.get_watch(&1u64);
   assert!(watched_id1.value().is_none());
 
@@ -118,7 +118,7 @@ fn main() {
 
   // 2. Compose multiple watches (primary key + secondary exact + multi-index prefix) into one
   //    WatchSet using `Watched::track_in` / `WatchSet::track` — the go-memdb WatchSet pattern.
-  let snap1 = db.read();
+  let snap1 = db.snapshot();
   let mut ws = WatchSet::new();
   let _gateway = snap1
     .services
@@ -168,7 +168,7 @@ fn main() {
   assert!(ws.block_wait_timeout(Duration::from_secs(2)));
   writer.join().unwrap();
 
-  let snap2 = db.read();
+  let snap2 = db.snapshot();
   assert_eq!(
     snap2.services.indexes().datacenter.count_exact("eu-west"),
     1

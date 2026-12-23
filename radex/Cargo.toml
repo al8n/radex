@@ -15,22 +15,22 @@ bench = false
 
 [features]
 default = ["std"]
-std = ["alloc", "cheap-clone/std", "iradix/std", "dep:arc-swap"]
+std = ["cheap-clone/std", "iradix/std", "dep:sdd"]
 alloc = ["cheap-clone/alloc", "iradix/alloc"]
 watch = ["iradix/watch", "radex-derive?/watch"]
 future = ["watch", "iradix/future"]
 tokio = ["future", "iradix/tokio"]
 smol = ["future", "iradix/smol"]
-triomphe = ["iradix/triomphe"]
 derive = ["dep:radex-derive"]
 
 [dependencies]
 cheap-clone.workspace = true
 iradix.workspace = true
-arc-swap = { workspace = true, optional = true }
 radex-derive = { workspace = true, optional = true }
+sdd = { workspace = true, optional = true }
 
 [dev-dependencies]
+arc-swap.workspace = true
 criterion = "0.8"
 tokio.workspace = true
 
@@ -40,6 +40,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [[bench]]
 name = "radex_bench"
+harness = false
+required-features = ["std"]
+
+[[bench]]
+name = "sdd_vs_arc_swap"
 harness = false
 required-features = ["std"]
 
