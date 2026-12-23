@@ -138,6 +138,81 @@ fn cfg_attrs(attrs: &[Attribute]) -> Vec<&Attribute> {
     .collect()
 }
 
+fn list_mentions_deprecated(list: &syn::MetaList) -> bool {
+  let mut found = false;
+  let _ = list.parse_nested_meta(|nested| {
+    if nested.path.is_ident("deprecated") {
+      found = true;
+    }
+    if nested.input.peek(Token![=]) {
+      let _ = nested.value()?.parse::<syn::Expr>();
+    } else if nested.input.peek(syn::token::Paren) {
+      let _content;
+      syn::parenthesized!(_content in nested.input);
+      let _ = _content.parse::<proc_macro2::TokenStream>();
+    }
+    Ok(())
+  });
+  found
+}
+
+fn collect_deprecated_allows(
+  attrs: &[Attribute],
+  always: &mut bool,
+  cfg_preds: &mut Vec<syn::Meta>,
+) {
+  for attr in attrs {
+    if attr.path().is_ident("deprecated") {
+      *always = true;
+      continue;
+    }
+    if (attr.path().is_ident("allow") || attr.path().is_ident("expect"))
+      && let syn::Meta::List(list) = &attr.meta
+      && list_mentions_deprecated(list)
+    {
+      *always = true;
+      continue;
+    }
+    if attr.path().is_ident("cfg_attr")
+      && let syn::Meta::List(list) = &attr.meta
+    {
+      let parsed = list.parse_args_with(|input: ParseStream<'_>| {
+        let pred: syn::Meta = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let metas: Punctuated<syn::Meta, Token![,]> = Punctuated::parse_terminated(input)?;
+        Ok((pred, metas))
+      });
+      if let Ok((pred, metas)) = parsed {
+        let mentions = metas.iter().any(|m| {
+          m.path().is_ident("deprecated")
+            || ((m.path().is_ident("allow") || m.path().is_ident("expect"))
+              && matches!(m, syn::Meta::List(inner) if list_mentions_deprecated(inner)))
+        });
+        if mentions {
+          cfg_preds.push(pred);
+        }
+      }
+    }
+  }
+}
+
+fn allow_deprecated_attr<'a>(
+  input_attrs: &[Attribute],
+  fields: impl IntoIterator<Item = &'a Field>,
+) -> proc_macro2::TokenStream {
+  let mut always = false;
+  let mut cfg_preds = Vec::new();
+  collect_deprecated_allows(input_attrs, &mut always, &mut cfg_preds);
+  for f in fields {
+    collect_deprecated_allows(&f.attrs, &mut always, &mut cfg_preds);
+  }
+  if always {
+    quote!(#[allow(deprecated)])
+  } else {
+    quote!(#(#[cfg_attr(#cfg_preds, allow(deprecated))])*)
+  }
+}
+
 /// Derives `radex::Schema` (and `radex::SchemaTable` for composable nested schemas) and generates
 /// a companion transaction struct (defaulting to `<Name>Txn`) for a named struct of `radex::Table`
 /// or `radex::SchemaTable` fields.
@@ -273,7 +348,12 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       #[cfg(feature = "watch")]
       notify_fields.push(quote! {
         #(#cfgs)*
-        <#fty as #priv_mod::SchemaTable>::notify_table_changes_since(&self.#fident, &old.#fident);
+        |__radex_cur, __radex_old| {
+          <#fty as #priv_mod::SchemaTable>::notify_table_changes_since(
+            &__radex_cur.#fident,
+            &__radex_old.#fident,
+          );
+        },
       });
     }
   }
@@ -283,7 +363,10 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     #[inline]
     #[allow(unused_variables)]
     fn notify_changes_since(&self, old: &Self) {
-      #(#notify_fields)*
+      let __radex_hooks: &[fn(&Self, &Self)] = &[
+        #(#notify_fields)*
+      ];
+      #priv_mod::notify_fanout(self, old, __radex_hooks);
     }
   };
   #[cfg(not(feature = "watch"))]
@@ -299,12 +382,16 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   #[cfg(not(feature = "watch"))]
   let schema_table_watch_impl = quote! {};
 
+  let allow_deprecated = allow_deprecated_attr(&input.attrs, fields);
+
   Ok(quote! {
     #[allow(missing_docs)]
+    #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
       #(#txn_fields,)*
     }
 
+    #allow_deprecated
     impl #impl_generics #priv_mod::Schema for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
@@ -316,6 +403,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       }
 
       #[inline]
+      #[allow(unused_variables)]
       fn commit(txn: Self::Txn) -> Self {
         Self {
           #(#commit_fields,)*
@@ -325,6 +413,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
       #watch_impl
     }
 
+    #allow_deprecated
     impl #impl_generics #priv_mod::SchemaTable for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
 
@@ -455,11 +544,18 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
   let mut txn_fields = Vec::with_capacity(fields.len());
   let mut begin_fields = Vec::with_capacity(fields.len());
+  let mut clean_support_flags = Vec::with_capacity(fields.len());
+  let mut needs_per_row_remove_flags = Vec::with_capacity(fields.len());
+  let mut bulk_clear_flags = Vec::with_capacity(fields.len());
+  let mut needs_pk_clean_flags = Vec::with_capacity(fields.len());
+  let mut validate_insert_clean_stmts = Vec::with_capacity(fields.len());
+  let mut validate_update_clean_stmts = Vec::with_capacity(fields.len());
   let mut validate_insert_stmts = Vec::with_capacity(fields.len());
   let mut validate_update_stmts = Vec::with_capacity(fields.len());
   let mut apply_insert_stmts = Vec::with_capacity(fields.len());
   let mut apply_update_stmts = Vec::with_capacity(fields.len());
   let mut remove_stmts = Vec::with_capacity(fields.len());
+  let mut clear_stmts = Vec::with_capacity(fields.len());
   let mut commit_fields = Vec::with_capacity(fields.len());
   #[cfg(feature = "watch")]
   let mut notify_stmts = Vec::with_capacity(fields.len());
@@ -497,6 +593,30 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #(#cfgs)*
         #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::begin(&self.#fident)
       });
+      clean_support_flags.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::SUPPORTS_CLEAN_VALIDATION
+      });
+      needs_per_row_remove_flags.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::NEEDS_PER_ROW_REMOVE
+      });
+      bulk_clear_flags.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__SUPPORTS_BULK_CLEAR
+      });
+      needs_pk_clean_flags.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__NEEDS_PK_FOR_CLEAN_VALIDATION
+      });
+      validate_insert_clean_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert_clean(&self.#fident, pk, row)?;
+      });
+      validate_update_clean_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_update_clean(&self.#fident, pk, old, new)?;
+      });
       validate_insert_stmts.push(quote! {
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::validate_insert(&txn.#fident, pk, row)?;
@@ -517,6 +637,10 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         #(#cfgs)*
         <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::remove(&mut txn.#fident, pk, old);
       });
+      clear_stmts.push(quote! {
+        #(#cfgs)*
+        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::__clear(&mut txn.#fident);
+      });
       commit_fields.push(quote! {
         #(#cfgs)*
         #fident: <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::commit(txn.#fident)
@@ -524,10 +648,12 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[cfg(feature = "watch")]
       notify_stmts.push(quote! {
         #(#cfgs)*
-        <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::notify_changes_since(
-          &self.#fident,
-          &old.#fident,
-        );
+        |__radex_cur, __radex_old| {
+          <#fty as #priv_mod::TableIndex<#row_ty, #pk_ty>>::notify_changes_since(
+            &__radex_cur.#fident,
+            &__radex_old.#fident,
+          );
+        },
       });
     }
   }
@@ -537,20 +663,116 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     #[inline]
     #[allow(unused_variables)]
     fn notify_changes_since(&self, old: &Self) {
-      #(#notify_stmts)*
+      let __radex_hooks: &[fn(&Self, &Self)] = &[
+        #(#notify_stmts)*
+      ];
+      #priv_mod::notify_fanout(self, old, __radex_hooks);
     }
   };
   #[cfg(not(feature = "watch"))]
   let watch_impl = quote! {};
 
+  let supports_clean_validation_expr = if clean_support_flags.is_empty() {
+    quote!(true)
+  } else {
+    quote! {
+      {
+        let __radex_flags: &[#priv_mod::core::primitive::bool] = &[
+          #(#clean_support_flags,)*
+        ];
+        let mut __radex_i = 0;
+        while __radex_i < __radex_flags.len() {
+          if !__radex_flags[__radex_i] {
+            break;
+          }
+          __radex_i += 1;
+        }
+        __radex_i == __radex_flags.len()
+      }
+    }
+  };
+
+  let needs_per_row_remove_expr = if needs_per_row_remove_flags.is_empty() {
+    quote!(false)
+  } else {
+    quote! {
+      {
+        let __radex_flags: &[#priv_mod::core::primitive::bool] = &[
+          #(#needs_per_row_remove_flags,)*
+        ];
+        let mut __radex_i = 0;
+        let mut __radex_any = false;
+        while __radex_i < __radex_flags.len() {
+          if __radex_flags[__radex_i] {
+            __radex_any = true;
+            break;
+          }
+          __radex_i += 1;
+        }
+        __radex_any
+      }
+    }
+  };
+
+  let supports_bulk_clear_expr = if bulk_clear_flags.is_empty() {
+    quote!(true)
+  } else {
+    quote! {
+      {
+        let __radex_flags: &[#priv_mod::core::primitive::bool] = &[
+          #(#bulk_clear_flags,)*
+        ];
+        let mut __radex_i = 0;
+        while __radex_i < __radex_flags.len() {
+          if !__radex_flags[__radex_i] {
+            break;
+          }
+          __radex_i += 1;
+        }
+        __radex_i == __radex_flags.len()
+      }
+    }
+  };
+
+  let needs_pk_for_clean_validation_expr = if needs_pk_clean_flags.is_empty() {
+    quote!(false)
+  } else {
+    quote! {
+      {
+        let __radex_flags: &[#priv_mod::core::primitive::bool] = &[
+          #(#needs_pk_clean_flags,)*
+        ];
+        let mut __radex_i = 0;
+        let mut __radex_any = false;
+        while __radex_i < __radex_flags.len() {
+          if __radex_flags[__radex_i] {
+            __radex_any = true;
+            break;
+          }
+          __radex_i += 1;
+        }
+        __radex_any
+      }
+    }
+  };
+
+  let allow_deprecated = allow_deprecated_attr(&input.attrs, fields);
+
   Ok(quote! {
     #[allow(missing_docs)]
+    #allow_deprecated
     #txn_vis struct #txn_ident #impl_generics #where_clause {
       #(#txn_fields,)*
     }
 
+    #allow_deprecated
     impl #impl_generics #priv_mod::TableIndex<#row_ty, #pk_ty> for #ident #ty_generics #where_clause {
       type Txn = #txn_ident #ty_generics;
+
+      const SUPPORTS_CLEAN_VALIDATION: #priv_mod::core::primitive::bool = #supports_clean_validation_expr;
+      const NEEDS_PER_ROW_REMOVE: #priv_mod::core::primitive::bool = #needs_per_row_remove_expr;
+      const __SUPPORTS_BULK_CLEAR: #priv_mod::core::primitive::bool = #supports_bulk_clear_expr;
+      const __NEEDS_PK_FOR_CLEAN_VALIDATION: #priv_mod::core::primitive::bool = #needs_pk_for_clean_validation_expr;
 
       #[inline]
       fn begin(&self) -> Self::Txn {
@@ -561,9 +783,32 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
       #[inline]
       #[allow(unused_variables)]
+      fn validate_insert_clean(
+        &self,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
+        row: &#row_ty,
+      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
+        #(#validate_insert_clean_stmts)*
+        #priv_mod::core::result::Result::Ok(())
+      }
+
+      #[inline]
+      #[allow(unused_variables)]
+      fn validate_update_clean(
+        &self,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
+        old: &#row_ty,
+        new: &#row_ty,
+      ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
+        #(#validate_update_clean_stmts)*
+        #priv_mod::core::result::Result::Ok(())
+      }
+
+      #[inline]
+      #[allow(unused_variables)]
       fn validate_insert(
         txn: &Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         row: &#row_ty,
       ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
         #(#validate_insert_stmts)*
@@ -574,7 +819,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[allow(unused_variables)]
       fn validate_update(
         txn: &Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         old: &#row_ty,
         new: &#row_ty,
       ) -> #priv_mod::core::result::Result<(), #priv_mod::Error> {
@@ -586,7 +831,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[allow(unused_variables)]
       fn apply_insert(
         txn: &mut Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         row: &#row_ty,
       )
       where
@@ -599,7 +844,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[allow(unused_variables)]
       fn apply_update(
         txn: &mut Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         old: &#row_ty,
         new: &#row_ty,
       )
@@ -613,7 +858,7 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       #[allow(unused_variables)]
       fn remove(
         txn: &mut Self::Txn,
-        pk: &<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key,
+        pk: &[<<#pk_ty as #priv_mod::PrimaryKey<#row_ty>>::Key as #priv_mod::RadixKey>::Owned],
         old: &#row_ty,
       )
       where
@@ -623,6 +868,13 @@ fn expand_table_index(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
       }
 
       #[inline]
+      #[allow(unused_variables)]
+      fn __clear(txn: &mut Self::Txn) {
+        #(#clear_stmts)*
+      }
+
+      #[inline]
+      #[allow(unused_variables)]
       fn commit(txn: Self::Txn) -> Self {
         Self {
           #(#commit_fields,)*

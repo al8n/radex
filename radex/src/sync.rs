@@ -1,11 +1,18 @@
 //! Thread-safe (`Send + Sync` when `S: Send + Sync`) lock-free MVCC database wrapper.
 
 use core::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+  boxed::Box,
+  sync::{Arc, Mutex, MutexGuard},
+};
 
 use arc_swap::ArcSwap;
 
 use crate::Schema;
+pub use crate::{
+  Bucket, BucketIter, BucketedIter, ExactBucketIter, MultiIndex, MultiIndexTxn, RowIter,
+  SecondaryIndex, SecondaryIndexTxn, Table, TableTxn, UniqueIndex, UniqueIndexTxn,
+};
 
 /// A lock-free MVCC in-memory database parameterized over a typed database state `S`.
 ///
@@ -56,8 +63,9 @@ impl<S: Schema> Radex<S> {
     Txn {
       db: self,
       _guard: guard,
-      base,
       txn,
+      base,
+      deferred: crate::DeferredList::new(),
     }
   }
 }
@@ -68,47 +76,71 @@ impl<S: Default> Default for Radex<S> {
   }
 }
 
+type DeferredCallback<'a> = Box<dyn FnOnce() + Send + Sync + 'a>;
+
 /// An active serialized write transaction on [`Radex`].
 ///
 /// Access the schema's working transaction state through [`Deref`] / [`DerefMut`].
 /// Call [`commit`](Self::commit) to atomically publish all mutations; dropping without
 /// committing aborts cleanly with zero side effects.
+///
+/// Preserves conditional [`RefUnwindSafe`](core::panic::RefUnwindSafe) whenever `S` and `S::Txn`
+/// are `RefUnwindSafe`. Intentionally does not implement by-value
+/// [`UnwindSafe`](core::panic::UnwindSafe) because [`defer`](Self::defer) accepts arbitrary
+/// `FnOnce() + Send + Sync + 'a` callbacks without an `UnwindSafe` bound; wrap by-value
+/// `catch_unwind` calls with [`AssertUnwindSafe`](core::panic::AssertUnwindSafe).
 pub struct Txn<'a, S: Schema> {
   db: &'a Radex<S>,
   _guard: MutexGuard<'a, ()>,
-  base: Arc<S>,
   txn: S::Txn,
+  base: Arc<S>,
+  deferred: crate::DeferredList<DeferredCallback<'a>>,
 }
 
-impl<S: Schema> Txn<'_, S> {
+impl<'a, S: Schema> Txn<'a, S> {
   /// Returns the immutable base snapshot this write transaction was opened against.
   #[inline]
   pub fn base(&self) -> &S {
     &self.base
   }
 
+  /// Registers a callback to run in LIFO order strictly after this transaction commits, publishes
+  /// its new snapshot, fires watches, and releases the writer lock.
+  ///
+  /// If a callback panics, all remaining deferred callbacks still execute in LIFO order before
+  /// the first panic is propagated. If the transaction is aborted or dropped without committing,
+  /// deferred callbacks are discarded without running.
+  #[inline]
+  pub fn defer(&mut self, f: impl FnOnce() + Send + Sync + 'a) {
+    self.deferred.push(Box::new(f));
+  }
+
   /// Commits and atomically publishes the transaction, returning the new snapshot.
   ///
-  /// Follows **commit -> publish -> notify**: watchers wake only after readers can observe
-  /// the new snapshot.
+  /// Follows **commit -> publish -> notify -> unlock -> defer**: watchers wake only after readers
+  /// can observe the new snapshot, and deferred callbacks run in LIFO order after the writer lock
+  /// has been released.
   pub fn commit(self) -> Arc<S> {
-    let Self {
-      db,
-      _guard,
-      base,
-      txn,
-    } = self;
-    let next = Arc::new(S::commit(txn));
-    db.state.store(Arc::clone(&next));
+    // Bind locals so any panic in `S::commit` drops `_guard` before `base` and `deferred`.
+    let deferred = self.deferred;
+    let base = self.base;
+    let db = self.db;
+    let _guard = self._guard;
+    let next = Arc::new(S::commit(self.txn));
+    let prev = db.state.swap(Arc::clone(&next));
+    let mut first_panic = None;
     #[cfg(feature = "watch")]
-    next.notify_changes_since(&base);
-    #[cfg(not(feature = "watch"))]
-    let _ = base;
+    crate::catch_first_panic(&mut first_panic, || next.notify_changes_since(&prev));
     drop(_guard);
+    crate::catch_first_panic(&mut first_panic, || drop(prev));
+    crate::catch_first_panic(&mut first_panic, || drop(base));
+    if let Some(payload) = crate::run_deferred_lifo(deferred.into_vec(), |f| f(), first_panic) {
+      std::panic::resume_unwind(payload);
+    }
     next
   }
 
-  /// Explicitly aborts the transaction, discarding all staged mutations.
+  /// Explicitly aborts the transaction, discarding all staged mutations and deferred callbacks.
   #[inline]
   pub fn abort(self) {
     drop(self);

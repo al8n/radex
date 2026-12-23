@@ -1,4 +1,5 @@
-use core::{marker::PhantomData, ops::Deref};
+use core::{cmp::Ordering, marker::PhantomData, ops::Deref};
+use std::vec::Vec;
 
 use cheap_clone::CheapClone;
 #[cfg(feature = "watch")]
@@ -10,7 +11,178 @@ use iradix::{
 
 #[cfg(feature = "watch")]
 use crate::Watched;
-use crate::{Bucket, Error, QueryKey, key::eq_radix_keys};
+use crate::{
+  Bucket, BucketedIter, Error, ExactBucketIter, QueryKey, RowIter,
+  key::{append_owned_key, cmp_owned_to_key, fill_owned_key, trim_scratch},
+};
+
+/// Key-count threshold below which [`MultiIndex`] update diffing uses a linear scan over the
+/// collected key buffer; above this threshold, keys are sorted and deduplicated for
+/// `O((M + N) log N)` diffing.
+pub(crate) const MULTI_DIFF_LINEAR_THRESHOLD: usize = 16;
+
+#[cold]
+#[inline(never)]
+pub(crate) const fn index_txn_invalidated() -> ! {
+  panic!("index transaction was invalidated by an earlier panic during mutation")
+}
+
+pub(crate) enum MultiKeyOp<'a, C> {
+  Remove(&'a [C]),
+  Insert(&'a [C]),
+}
+
+/// Flat owned key buffer used during [`MultiIndex`] mutations so no two extractor iterators or
+/// `Ref<'_>` handles are ever alive simultaneously, and no extractor borrow overlaps bucket
+/// primary-key comparisons.
+///
+/// Deduplicates keys incrementally before copying into `data` so duplicate-heavy extractors do
+/// not allocate memory proportional to duplicate count.
+pub(crate) struct OwnedKeySet<C> {
+  data: Vec<C>,
+  ranges: Vec<(usize, usize)>,
+}
+
+impl<C> OwnedKeySet<C> {
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self {
+      data: Vec::new(),
+      ranges: Vec::new(),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn clear(&mut self) {
+    self.data.clear();
+    self.ranges.clear();
+  }
+
+  #[inline]
+  pub(crate) fn trim_scratch(&mut self) {
+    trim_scratch(&mut self.data);
+    trim_scratch(&mut self.ranges);
+  }
+
+  #[inline]
+  pub(crate) fn iter(&self) -> impl Iterator<Item = &[C]> {
+    self.ranges.iter().map(|&(s, e)| &self.data[s..e])
+  }
+
+  fn insert_unique<K>(&mut self, key: &K, seen: &mut Option<iradix::unsync::Radix<C, ()>>)
+  where
+    C: Ord + Clone,
+    K: RadixKey<Owned = C> + ?Sized,
+  {
+    if let Some(trie) = seen.as_mut() {
+      if trie.get(key).is_some() {
+        return;
+      }
+      let start = self.data.len();
+      append_owned_key(&mut self.data, key);
+      let end = self.data.len();
+      self.ranges.push((start, end));
+      trie.insert(&self.data[start..end], ());
+      return;
+    }
+
+    if self
+      .ranges
+      .iter()
+      .any(|&(s, e)| cmp_owned_to_key(&self.data[s..e], key) == Ordering::Equal)
+    {
+      return;
+    }
+
+    let start = self.data.len();
+    append_owned_key(&mut self.data, key);
+    let end = self.data.len();
+    self.ranges.push((start, end));
+
+    if self.ranges.len() > MULTI_DIFF_LINEAR_THRESHOLD {
+      let mut trie = iradix::unsync::Radix::new();
+      for &(s, e) in &self.ranges {
+        trie.insert(&self.data[s..e], ());
+      }
+      *seen = Some(trie);
+    }
+  }
+}
+
+/// Materializes an optional single extracted key into its owned radix component path and drops the
+/// extractor guard immediately.
+#[inline]
+pub(crate) fn extract_owned_key<Row, E: KeyExtractor<Row>>(
+  row: &Row,
+) -> Option<Vec<<E::Key as RadixKey>::Owned>> {
+  E::extract(row).map(|k| {
+    let mut buf = Vec::new();
+    fill_owned_key(&mut buf, &*k);
+    buf
+  })
+}
+
+/// Collects all extracted multi-index keys into a reusable deduplicated flat owned component
+/// buffer, dropping each `E::Ref<'_>` before advancing and dropping the extractor iterator before
+/// returning.
+pub(crate) fn collect_multi_keys_into<Row, E: MultiKeyExtractor<Row>>(
+  row: &Row,
+  set: &mut OwnedKeySet<<E::Key as RadixKey>::Owned>,
+) {
+  set.clear();
+  let mut seen = None;
+  for k in E::extract(row) {
+    set.insert_unique(&*k, &mut seen);
+  }
+}
+
+/// Diffs old vs. new multi-key sets into reusable buffers, invoking `on_op` with
+/// [`MultiKeyOp::Remove`] for keys removed from `old` and [`MultiKeyOp::Insert`] for every unique
+/// key in `new` (updating retained rows without unlinking them first).
+///
+/// Materializes keys incrementally into compact owned component buffers one iterator at a time,
+/// dropping each yielded `E::Ref<'_>` before advancing and dropping each extractor iterator before
+/// calling the next extractor or `on_op`. Uses a linear scan for `<= 16` unique keys and a local
+/// radix trie above the threshold so duplicates are rejected before copying.
+pub(crate) fn diff_multi_keys_into<Row, E>(
+  old: &Row,
+  new: &Row,
+  new_set: &mut OwnedKeySet<<E::Key as RadixKey>::Owned>,
+  removed_set: &mut OwnedKeySet<<E::Key as RadixKey>::Owned>,
+  mut on_op: impl FnMut(MultiKeyOp<'_, <E::Key as RadixKey>::Owned>),
+) where
+  E: MultiKeyExtractor<Row>,
+{
+  new_set.clear();
+  let mut new_seen = None;
+  for nk in E::extract(new) {
+    new_set.insert_unique(&*nk, &mut new_seen);
+  }
+
+  removed_set.clear();
+  let mut removed_seen = None;
+  for ok in E::extract(old) {
+    let retained = match &new_seen {
+      Some(trie) => trie.get(&*ok).is_some(),
+      None => new_set
+        .ranges
+        .iter()
+        .any(|&(s, e)| cmp_owned_to_key(&new_set.data[s..e], &*ok) == Ordering::Equal),
+    };
+    if !retained {
+      removed_set.insert_unique(&*ok, &mut removed_seen);
+    }
+  }
+  drop(new_seen);
+  drop(removed_seen);
+
+  for ok in removed_set.iter() {
+    on_op(MultiKeyOp::Remove(ok));
+  }
+  for nk in new_set.iter() {
+    on_op(MultiKeyOp::Insert(nk));
+  }
+}
 
 /// Extracts the unique primary key from a row.
 ///
@@ -93,30 +265,131 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
   /// Per-transaction staged mutation state for this index or set of indexes.
   type Txn;
 
+  /// Whether [`validate_insert_clean`](Self::validate_insert_clean) and
+  /// [`validate_update_clean`](Self::validate_update_clean) validate directly against `&self`
+  /// without opening a write transaction.
+  ///
+  /// Defaults to `false` so custom implementations that capture per-transaction state inside
+  /// [`begin`](Self::begin) validate and apply against the exact same `Txn` instance. Built-in
+  /// indexes, tuples, and `#[derive(TableIndex)]` set this to `true` whenever every constituent
+  /// index supports direct snapshot validation.
+  const SUPPORTS_CLEAN_VALIDATION: bool = false;
+
+  /// Whether row removal requires per-row primary-key extraction and
+  /// [`remove`](Self::remove) maintenance on this index set.
+  ///
+  /// Defaults to `true` so custom implementations always observe every removed row. Built-in `()`
+  /// sets this to `false`, and tuples and `#[derive(TableIndex)]` propagate `false` when no
+  /// constituent index requires per-row removal, allowing
+  /// [`TableTxn::clear`](crate::TableTxn::clear) and
+  /// [`TableTxn::remove_prefix`](crate::TableTxn::remove_prefix) to release primary subtrees
+  /// without cloning removed rows.
+  const NEEDS_PER_ROW_REMOVE: bool = true;
+
+  /// Internal capability flag for built-in index sets that can clear their staged tries in `O(1)`
+  /// without visiting individual rows.
+  #[doc(hidden)]
+  const __SUPPORTS_BULK_CLEAR: bool = false;
+
+  /// Internal capability flag indicating whether [`validate_insert_clean`](Self::validate_insert_clean)
+  /// or [`validate_update_clean`](Self::validate_update_clean) reads the `pk` argument.
+  ///
+  /// Defaults to `true` so custom implementations always receive the materialized primary key.
+  /// Built-in indexes set this to `false` so clean-table pre-validation skips allocating `pk`.
+  #[doc(hidden)]
+  const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = true;
+
   /// Opens a write transaction against this index set.
   fn begin(&self) -> Self::Txn;
 
+  /// Phase 1 (read-only) on an immutable index snapshot: validates inserting a brand-new row
+  /// without opening a write transaction.
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before secondary key extractors run.
+  ///
+  /// Called by [`TableTxn::insert`](crate::TableTxn::insert) only when
+  /// [`SUPPORTS_CLEAN_VALIDATION`](Self::SUPPORTS_CLEAN_VALIDATION) is `true`.
+  #[inline]
+  fn validate_insert_clean(
+    &self,
+    pk: &[<Pk::Key as RadixKey>::Owned],
+    row: &Row,
+  ) -> Result<(), Error> {
+    let txn = self.begin();
+    Self::validate_insert(&txn, pk, row)
+  }
+
+  /// Phase 1 (read-only) on an immutable index snapshot: validates updating `old` to `new`
+  /// without opening a write transaction.
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before secondary key extractors run.
+  ///
+  /// Called by [`TableTxn::insert`](crate::TableTxn::insert) only when
+  /// [`SUPPORTS_CLEAN_VALIDATION`](Self::SUPPORTS_CLEAN_VALIDATION) is `true`.
+  #[inline]
+  fn validate_update_clean(
+    &self,
+    pk: &[<Pk::Key as RadixKey>::Owned],
+    old: &Row,
+    new: &Row,
+  ) -> Result<(), Error> {
+    let txn = self.begin();
+    Self::validate_update(&txn, pk, old, new)
+  }
+
   /// Phase 1 (read-only): validates inserting a brand-new row without mutating any index.
-  fn validate_insert(txn: &Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error>;
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before secondary key extractors run.
+  fn validate_insert(
+    txn: &Self::Txn,
+    pk: &[<Pk::Key as RadixKey>::Owned],
+    row: &Row,
+  ) -> Result<(), Error>;
 
   /// Phase 1 (read-only): validates updating `old` to `new` without mutating any index.
-  fn validate_update(txn: &Self::Txn, pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error>;
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before secondary key extractors run.
+  fn validate_update(
+    txn: &Self::Txn,
+    pk: &[<Pk::Key as RadixKey>::Owned],
+    old: &Row,
+    new: &Row,
+  ) -> Result<(), Error>;
 
   /// Phase 2 (infallible): applies an already-validated insert across every index in this set.
-  fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before bucket comparisons run.
+  fn apply_insert(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
   where
     Row: CheapClone;
 
   /// Phase 2 (infallible): applies an already-validated update across every index (diffing old
   /// vs. new keys to avoid unnecessary deletions and spurious watch notifications).
-  fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before bucket comparisons run.
+  fn apply_update(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row, new: &Row)
   where
     Row: CheapClone;
 
   /// Removes an existing row from every index in this set.
-  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+  ///
+  /// Receives the materialized owned primary-key component slice so any `PrimaryKey::extract`
+  /// guard has already been released before bucket comparisons run.
+  fn remove(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
   where
     Row: CheapClone;
+
+  /// Internal `O(1)` bulk clear invoked when [`__SUPPORTS_BULK_CLEAR`](Self::__SUPPORTS_BULK_CLEAR)
+  /// is `true`.
+  #[doc(hidden)]
+  #[inline]
+  fn __clear(_txn: &mut Self::Txn) {}
 
   /// Finalizes staged mutations into the next immutable index set without firing watches.
   fn commit(txn: Self::Txn) -> Self;
@@ -129,36 +402,72 @@ pub trait TableIndex<Row, Pk: PrimaryKey<Row>> {
 
 impl<Row, Pk: PrimaryKey<Row>> TableIndex<Row, Pk> for () {
   type Txn = ();
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
+  const NEEDS_PER_ROW_REMOVE: bool = false;
+  const __SUPPORTS_BULK_CLEAR: bool = true;
+  const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {}
 
   #[inline]
-  fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, _row: &Row) -> Result<(), Error> {
+  fn validate_insert_clean(
+    &self,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    _row: &Row,
+  ) -> Result<(), Error> {
     Ok(())
   }
 
   #[inline]
-  fn validate_update(_txn: &Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row) -> Result<(), Error> {
+  fn validate_update_clean(
+    &self,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    _old: &Row,
+    _new: &Row,
+  ) -> Result<(), Error> {
     Ok(())
   }
 
   #[inline]
-  fn apply_insert(_txn: &mut Self::Txn, _pk: &Pk::Key, _row: &Row)
+  fn validate_insert(
+    _txn: &Self::Txn,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    _row: &Row,
+  ) -> Result<(), Error> {
+    Ok(())
+  }
+
+  #[inline]
+  fn validate_update(
+    _txn: &Self::Txn,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    _old: &Row,
+    _new: &Row,
+  ) -> Result<(), Error> {
+    Ok(())
+  }
+
+  #[inline]
+  fn apply_insert(_txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], _row: &Row)
   where
     Row: CheapClone,
   {
   }
 
   #[inline]
-  fn apply_update(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row, _new: &Row)
-  where
+  fn apply_update(
+    _txn: &mut Self::Txn,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    _old: &Row,
+    _new: &Row,
+  ) where
     Row: CheapClone,
   {
   }
 
   #[inline]
-  fn remove(_txn: &mut Self::Txn, _pk: &Pk::Key, _old: &Row)
+  fn remove(_txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], _old: &Row)
   where
     Row: CheapClone,
   {
@@ -176,6 +485,10 @@ macro_rules! impl_table_index_tuple {
   ($(($idx:tt, $T:ident)),+ $(,)?) => {
     impl<Row, Pk: PrimaryKey<Row>, $($T: TableIndex<Row, Pk>),+> TableIndex<Row, Pk> for ($($T,)+) {
       type Txn = ($($T::Txn,)+);
+      const SUPPORTS_CLEAN_VALIDATION: bool = true $(&& $T::SUPPORTS_CLEAN_VALIDATION)+;
+      const NEEDS_PER_ROW_REMOVE: bool = false $(|| $T::NEEDS_PER_ROW_REMOVE)+;
+      const __SUPPORTS_BULK_CLEAR: bool = true $(&& $T::__SUPPORTS_BULK_CLEAR)+;
+      const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false $(|| $T::__NEEDS_PK_FOR_CLEAN_VALIDATION)+;
 
       #[inline]
       fn begin(&self) -> Self::Txn {
@@ -183,7 +496,32 @@ macro_rules! impl_table_index_tuple {
       }
 
       #[inline]
-      fn validate_insert(txn: &Self::Txn, pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+      fn validate_insert_clean(
+        &self,
+        pk: &[<Pk::Key as RadixKey>::Owned],
+        row: &Row,
+      ) -> Result<(), Error> {
+        $(self.$idx.validate_insert_clean(pk, row)?;)+
+        Ok(())
+      }
+
+      #[inline]
+      fn validate_update_clean(
+        &self,
+        pk: &[<Pk::Key as RadixKey>::Owned],
+        old: &Row,
+        new: &Row,
+      ) -> Result<(), Error> {
+        $(self.$idx.validate_update_clean(pk, old, new)?;)+
+        Ok(())
+      }
+
+      #[inline]
+      fn validate_insert(
+        txn: &Self::Txn,
+        pk: &[<Pk::Key as RadixKey>::Owned],
+        row: &Row,
+      ) -> Result<(), Error> {
         $($T::validate_insert(&txn.$idx, pk, row)?;)+
         Ok(())
       }
@@ -191,7 +529,7 @@ macro_rules! impl_table_index_tuple {
       #[inline]
       fn validate_update(
         txn: &Self::Txn,
-        pk: &Pk::Key,
+        pk: &[<Pk::Key as RadixKey>::Owned],
         old: &Row,
         new: &Row,
       ) -> Result<(), Error> {
@@ -200,7 +538,7 @@ macro_rules! impl_table_index_tuple {
       }
 
       #[inline]
-      fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
+      fn apply_insert(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
       where
         Row: CheapClone,
       {
@@ -208,19 +546,28 @@ macro_rules! impl_table_index_tuple {
       }
 
       #[inline]
-      fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
-      where
+      fn apply_update(
+        txn: &mut Self::Txn,
+        pk: &[<Pk::Key as RadixKey>::Owned],
+        old: &Row,
+        new: &Row,
+      ) where
         Row: CheapClone,
       {
         $($T::apply_update(&mut txn.$idx, pk, old, new);)+
       }
 
       #[inline]
-      fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+      fn remove(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
       where
         Row: CheapClone,
       {
         $($T::remove(&mut txn.$idx, pk, old);)+
+      }
+
+      #[inline]
+      fn __clear(txn: &mut Self::Txn) {
+        $($T::__clear(&mut txn.$idx);)+
       }
 
       #[inline]
@@ -231,7 +578,10 @@ macro_rules! impl_table_index_tuple {
       #[cfg(feature = "watch")]
       #[inline]
       fn notify_changes_since(&self, old: &Self) {
-        $(self.$idx.notify_changes_since(&old.$idx);)+
+        let hooks: &[fn(&Self, &Self)] = &[
+          $(|cur, prev| cur.$idx.notify_changes_since(&prev.$idx),)+
+        ];
+        crate::__private::notify_fanout(self, old, hooks);
       }
     }
   };
@@ -306,13 +656,79 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
     self.trie.get(key.as_query_key())
   }
 
-  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
+  /// Returns the row with the smallest indexed key, or `None` if empty.
   #[inline]
-  pub fn iter_prefix<'a, Q>(&'a self, prefix: &Q) -> impl Iterator<Item = &'a Row>
+  pub fn first(&self) -> Option<&Row> {
+    self.trie.minimum().map(|(_, row)| row)
+  }
+
+  /// Returns the row with the largest indexed key, or `None` if empty.
+  #[inline]
+  pub fn last(&self) -> Option<&Row> {
+    self.trie.maximum().map(|(_, row)| row)
+  }
+
+  /// Iterates over every indexed row in ascending key order.
+  #[inline]
+  pub fn iter(&self) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row> {
+    RowIter::values(self.trie.values())
+  }
+
+  /// Iterates over every indexed row in descending key order.
+  #[inline]
+  pub fn iter_rev(&self) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row> {
+    RowIter::values_rev(self.trie.values_rev())
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
+  /// ascending key order.
+  #[inline]
+  pub fn iter_prefix<Q>(&self, prefix: &Q) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self.trie.descendants_inclusive(prefix.as_query_key())
+    RowIter::descendants(self.trie.descendants_inclusive(prefix.as_query_key()))
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
+  /// descending key order.
+  #[inline]
+  pub fn iter_prefix_rev<Q>(&self, prefix: &Q) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let q = prefix.as_query_key();
+    RowIter::descendants_rev(self.trie.descendants_rev(q), self.trie.get(q))
+  }
+
+  /// Iterates over all rows whose key is `>= lower`, in ascending key order.
+  #[inline]
+  pub fn iter_lower_bound<Q>(&self, lower: &Q) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    RowIter::range(self.trie.seek_lower_bound(lower.as_query_key()))
+  }
+
+  /// Iterates over all rows whose key is `<= upper`, in descending key order.
+  #[inline]
+  pub fn iter_reverse_lower_bound<Q>(
+    &self,
+    upper: &Q,
+  ) -> RowIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    RowIter::range_rev(self.trie.seek_reverse_lower_bound(upper.as_query_key()))
+  }
+
+  /// Returns the row whose indexed key is the longest prefix of `key` (inclusive of exact match).
+  #[inline]
+  pub fn longest_prefix<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get_ancestor(key.as_query_key())
   }
 
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
@@ -354,16 +770,19 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndex<Row, E> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   #[inline]
-  pub fn iter_prefix_watch<'a, Q>(
-    &'a self,
+  pub fn iter_prefix_watch<Q>(
+    &self,
     prefix: &Q,
-  ) -> Watched<impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>>
+  ) -> Watched<RowIter<'_, <E::Key as RadixKey>::Owned, Row>>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
     let watch = self.trie.watch_prefix(q);
-    Watched::new(self.trie.descendants_inclusive(q), watch)
+    Watched::new(
+      RowIter::descendants(self.trie.descendants_inclusive(q)),
+      watch,
+    )
   }
 
   /// Arms a [`Watch`] that fires when any entry in this index changes.
@@ -398,6 +817,11 @@ impl<Row, E: KeyExtractor<Row>> Default for UniqueIndex<Row, E> {
 /// Active write transaction handle for a [`UniqueIndex`].
 pub struct UniqueIndexTxn<Row, E: KeyExtractor<Row>> {
   trie: RadixTxn<<E::Key as RadixKey>::Owned, Row>,
+  #[cfg(feature = "watch")]
+  base: Radix<<E::Key as RadixKey>::Owned, Row>,
+  key_buf: Vec<<E::Key as RadixKey>::Owned>,
+  alt_key_buf: Vec<<E::Key as RadixKey>::Owned>,
+  invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
@@ -405,22 +829,81 @@ impl<Row, E: KeyExtractor<Row>> UniqueIndexTxn<Row, E> {
   /// Returns a shared reference to the staged radix transaction.
   #[inline]
   pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Row> {
+    if self.invalidated {
+      index_txn_invalidated();
+    }
     &self.trie
   }
 }
 
 impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for UniqueIndex<Row, E> {
   type Txn = UniqueIndexTxn<Row, E>;
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
+  const __SUPPORTS_BULK_CLEAR: bool = true;
+  const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
     UniqueIndexTxn {
       trie: self.trie.txn(),
+      #[cfg(feature = "watch")]
+      base: self.trie.clone(),
+      key_buf: Vec::new(),
+      alt_key_buf: Vec::new(),
+      invalidated: false,
       _marker: PhantomData,
     }
   }
 
-  fn validate_insert(txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+  fn validate_insert_clean(
+    &self,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    row: &Row,
+  ) -> Result<(), Error> {
+    match E::extract(row) {
+      None if E::ALLOW_MISSING => Ok(()),
+      None => Err(Error::missing_key(E::NAME)),
+      Some(key) => {
+        if self.trie.get(&*key).is_some() {
+          Err(Error::unique_violation(E::NAME))
+        } else {
+          Ok(())
+        }
+      }
+    }
+  }
+
+  fn validate_update_clean(
+    &self,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    old: &Row,
+    new: &Row,
+  ) -> Result<(), Error> {
+    let old_key = extract_owned_key::<Row, E>(old);
+    match E::extract(new) {
+      None if E::ALLOW_MISSING => Ok(()),
+      None => Err(Error::missing_key(E::NAME)),
+      Some(new_key) => {
+        let unchanged = old_key
+          .as_deref()
+          .is_some_and(|ok| cmp_owned_to_key(ok, &*new_key) == Ordering::Equal);
+        if unchanged || self.trie.get(&*new_key).is_none() {
+          Ok(())
+        } else {
+          Err(Error::unique_violation(E::NAME))
+        }
+      }
+    }
+  }
+
+  fn validate_insert(
+    txn: &Self::Txn,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    row: &Row,
+  ) -> Result<(), Error> {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
     match E::extract(row) {
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
@@ -434,15 +917,23 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn validate_update(txn: &Self::Txn, _pk: &Pk::Key, old: &Row, new: &Row) -> Result<(), Error> {
-    let old_key = E::extract(old);
+  fn validate_update(
+    txn: &Self::Txn,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    old: &Row,
+    new: &Row,
+  ) -> Result<(), Error> {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    let old_key = extract_owned_key::<Row, E>(old);
     match E::extract(new) {
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
       Some(new_key) => {
         let unchanged = old_key
           .as_deref()
-          .is_some_and(|ok| eq_radix_keys(ok, &*new_key));
+          .is_some_and(|ok| cmp_owned_to_key(ok, &*new_key) == Ordering::Equal);
         if unchanged || txn.trie.get(&*new_key).is_none() {
           Ok(())
         } else {
@@ -452,45 +943,144 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
     }
   }
 
-  fn apply_insert(txn: &mut Self::Txn, _pk: &Pk::Key, row: &Row)
+  #[inline]
+  fn apply_insert(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
   where
     Row: CheapClone,
   {
-    if let Some(key) = E::extract(row) {
-      txn.trie.insert(&*key, row.cheap_clone());
+    if txn.invalidated {
+      index_txn_invalidated();
     }
-  }
-
-  fn apply_update(txn: &mut Self::Txn, _pk: &Pk::Key, old: &Row, new: &Row)
-  where
-    Row: CheapClone,
-  {
-    let old_key = E::extract(old);
-    let new_key = E::extract(new);
-    if let Some(ok) = old_key {
-      let unchanged = new_key.as_deref().is_some_and(|nk| eq_radix_keys(&*ok, nk));
-      if !unchanged {
-        txn.trie.remove(&*ok);
+    txn.invalidated = true;
+    {
+      let UniqueIndexTxn { trie, key_buf, .. } = txn;
+      let has_key = if let Some(key) = E::extract(row) {
+        fill_owned_key(key_buf, &*key);
+        true
+      } else {
+        false
+      };
+      if has_key {
+        trie.insert(key_buf.as_slice(), row.cheap_clone());
       }
+      trim_scratch(key_buf);
     }
-    if let Some(nk) = new_key {
-      txn.trie.insert(&*nk, new.cheap_clone());
-    }
+    txn.invalidated = false;
   }
 
-  fn remove(txn: &mut Self::Txn, _pk: &Pk::Key, old: &Row)
+  #[inline]
+  fn apply_update(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], old: &Row, new: &Row)
   where
     Row: CheapClone,
   {
-    if let Some(ok) = E::extract(old) {
-      txn.trie.remove(&*ok);
+    if txn.invalidated {
+      index_txn_invalidated();
     }
+    txn.invalidated = true;
+    {
+      enum UniqueUpdateAction {
+        None,
+        RemoveOld,
+        ReplaceInKeyBuf,
+        RemoveOldAndInsertAlt,
+      }
+
+      let UniqueIndexTxn {
+        trie,
+        key_buf,
+        alt_key_buf,
+        ..
+      } = txn;
+      let has_old = if let Some(ok) = E::extract(old) {
+        fill_owned_key(key_buf, &*ok);
+        true
+      } else {
+        false
+      };
+      let action = if let Some(nk) = E::extract(new) {
+        if !has_old {
+          fill_owned_key(key_buf, &*nk);
+          UniqueUpdateAction::ReplaceInKeyBuf
+        } else if cmp_owned_to_key(key_buf, &*nk) == Ordering::Equal {
+          UniqueUpdateAction::ReplaceInKeyBuf
+        } else {
+          fill_owned_key(alt_key_buf, &*nk);
+          UniqueUpdateAction::RemoveOldAndInsertAlt
+        }
+      } else if has_old {
+        UniqueUpdateAction::RemoveOld
+      } else {
+        UniqueUpdateAction::None
+      };
+      match action {
+        UniqueUpdateAction::None => {}
+        UniqueUpdateAction::RemoveOld => {
+          trie.remove(key_buf.as_slice());
+        }
+        UniqueUpdateAction::ReplaceInKeyBuf => {
+          trie.insert(key_buf.as_slice(), new.cheap_clone());
+        }
+        UniqueUpdateAction::RemoveOldAndInsertAlt => {
+          trie.remove(key_buf.as_slice());
+          trie.insert(alt_key_buf.as_slice(), new.cheap_clone());
+        }
+      }
+      trim_scratch(key_buf);
+      trim_scratch(alt_key_buf);
+    }
+    txn.invalidated = false;
+  }
+
+  #[inline]
+  fn remove(txn: &mut Self::Txn, _pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
+  where
+    Row: CheapClone,
+  {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    txn.invalidated = true;
+    {
+      let UniqueIndexTxn { trie, key_buf, .. } = txn;
+      let has_old = if let Some(ok) = E::extract(old) {
+        fill_owned_key(key_buf, &*ok);
+        true
+      } else {
+        false
+      };
+      if has_old {
+        trie.remove(key_buf.as_slice());
+      }
+      trim_scratch(key_buf);
+    }
+    txn.invalidated = false;
+  }
+
+  #[inline]
+  fn __clear(txn: &mut Self::Txn) {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    txn.invalidated = true;
+    txn.trie.clear();
+    txn.invalidated = false;
   }
 
   #[inline]
   fn commit(txn: Self::Txn) -> Self {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    #[cfg(feature = "watch")]
+    let trie = if txn.trie.is_empty() && txn.base.is_empty() {
+      txn.base
+    } else {
+      txn.trie.commit()
+    };
+    #[cfg(not(feature = "watch"))]
+    let trie = txn.trie.commit();
     Self {
-      trie: txn.trie.commit(),
+      trie,
       _marker: PhantomData,
     }
   }
@@ -507,7 +1097,7 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk> for Uni
 fn bucket_txn_insert<Row, Pk, K>(
   trie: &mut RadixTxn<K::Owned, Bucket<Row>>,
   key: &K,
-  pk: &Pk::Key,
+  pk: &[<Pk::Key as RadixKey>::Owned],
   row: Row,
 ) where
   Pk: PrimaryKey<Row>,
@@ -515,7 +1105,7 @@ fn bucket_txn_insert<Row, Pk, K>(
   Row: CheapClone,
 {
   let next = match trie.remove(key) {
-    Some(bucket) => bucket.insert::<Pk, _>(pk, row),
+    Some(bucket) => bucket.insert_key::<Pk, _>(pk, row),
     None => Bucket::single(row),
   };
   trie.insert(key, next);
@@ -524,14 +1114,17 @@ fn bucket_txn_insert<Row, Pk, K>(
 /// Removes `pk` from the bucket at `key` in a staged bucket radix transaction, pruning empty
 /// buckets.
 #[inline]
-fn bucket_txn_remove<Row, Pk, K>(trie: &mut RadixTxn<K::Owned, Bucket<Row>>, key: &K, pk: &Pk::Key)
-where
+fn bucket_txn_remove<Row, Pk, K>(
+  trie: &mut RadixTxn<K::Owned, Bucket<Row>>,
+  key: &K,
+  pk: &[<Pk::Key as RadixKey>::Owned],
+) where
   Pk: PrimaryKey<Row>,
   K: RadixKey + ?Sized,
   Row: CheapClone,
 {
   if let Some(bucket) = trie.remove(key)
-    && let Some(remaining) = bucket.remove::<Pk, _>(pk)
+    && let Some(remaining) = bucket.remove_key::<Pk, _>(pk)
   {
     trie.insert(key, remaining);
   }
@@ -588,29 +1181,106 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
     self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
   }
 
-  /// Iterates over all rows matching `key` exactly.
+  /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
-  pub fn iter_exact<'a, Q>(&'a self, key: &Q) -> impl Iterator<Item = &'a Row>
-  where
-    Q: QueryKey<E::Key> + ?Sized,
-  {
-    self
-      .trie
-      .get(key.as_query_key())
-      .into_iter()
-      .flat_map(Bucket::iter)
+  pub fn first(&self) -> Option<&Row> {
+    self.trie.minimum().and_then(|(_, b)| b.first())
   }
 
-  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches).
+  /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
-  pub fn iter_prefix<'a, Q>(&'a self, prefix: &Q) -> impl Iterator<Item = &'a Row>
+  pub fn last(&self) -> Option<&Row> {
+    self.trie.maximum().and_then(|(_, b)| b.last())
+  }
+
+  /// Returns the first row (lowest primary key) matching exact `key`.
+  #[inline]
+  pub fn first_exact<Q>(&self, key: &Q) -> Option<&Row>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self
-      .trie
-      .descendants_inclusive(prefix.as_query_key())
-      .flat_map(Bucket::iter)
+    self.trie.get(key.as_query_key()).and_then(Bucket::first)
+  }
+
+  /// Returns the last row (highest primary key) matching exact `key`.
+  #[inline]
+  pub fn last_exact<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get(key.as_query_key()).and_then(Bucket::last)
+  }
+
+  /// Iterates over every indexed row in ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
+    BucketedIter::values(self.trie.values())
+  }
+
+  /// Iterates over every indexed row in descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
+    BucketedIter::values_rev(self.trie.values_rev())
+  }
+
+  /// Iterates over all rows matching `key` exactly in ascending primary-key order.
+  #[inline]
+  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
+  }
+
+  /// Iterates over all rows matching `key` exactly in descending primary-key order.
+  #[inline]
+  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
+  /// ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter_prefix<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    BucketedIter::descendants(self.trie.descendants_inclusive(prefix.as_query_key()))
+  }
+
+  /// Iterates over all rows whose key starts with `prefix` (inclusive of exact matches), in
+  /// descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_prefix_rev<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let q = prefix.as_query_key();
+    BucketedIter::descendants_rev(self.trie.descendants_rev(q), self.trie.get(q))
+  }
+
+  /// Iterates over all rows whose key is `>= lower`, in ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter_lower_bound<Q>(&self, lower: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    BucketedIter::range(self.trie.seek_lower_bound(lower.as_query_key()))
+  }
+
+  /// Iterates over all rows whose key is `<= upper`, in descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_reverse_lower_bound<Q>(
+    &self,
+    upper: &Q,
+  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    BucketedIter::range_rev(self.trie.seek_reverse_lower_bound(upper.as_query_key()))
   }
 
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
@@ -642,15 +1312,12 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   #[inline]
-  pub fn iter_exact_watch<'a, Q>(
-    &'a self,
-    key: &Q,
-  ) -> Watched<impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>>
+  pub fn iter_exact_watch<Q>(&self, key: &Q) -> Watched<ExactBucketIter<'_, Row>>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
     let (bucket, watch) = self.trie.get_watch(key.as_query_key());
-    Watched::new(bucket.into_iter().flat_map(Bucket::iter), watch)
+    Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
   /// Arms a [`Watch`] on every key starting with `prefix` (inclusive of exact matches).
@@ -669,17 +1336,17 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndex<Row, E> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   #[inline]
-  pub fn iter_prefix_watch<'a, Q>(
-    &'a self,
+  pub fn iter_prefix_watch<Q>(
+    &self,
     prefix: &Q,
-  ) -> Watched<impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>>
+  ) -> Watched<BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
     let watch = self.trie.watch_prefix(q);
     Watched::new(
-      self.trie.descendants_inclusive(q).flat_map(Bucket::iter),
+      BucketedIter::descendants(self.trie.descendants_inclusive(q)),
       watch,
     )
   }
@@ -716,6 +1383,11 @@ impl<Row, E: KeyExtractor<Row>> Default for SecondaryIndex<Row, E> {
 /// Active write transaction handle for a [`SecondaryIndex`].
 pub struct SecondaryIndexTxn<Row, E: KeyExtractor<Row>> {
   trie: RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  #[cfg(feature = "watch")]
+  base: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  key_buf: Vec<<E::Key as RadixKey>::Owned>,
+  alt_key_buf: Vec<<E::Key as RadixKey>::Owned>,
+  invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
@@ -723,6 +1395,9 @@ impl<Row, E: KeyExtractor<Row>> SecondaryIndexTxn<Row, E> {
   /// Returns a shared reference to the staged radix transaction.
   #[inline]
   pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>> {
+    if self.invalidated {
+      index_txn_invalidated();
+    }
     &self.trie
   }
 }
@@ -731,16 +1406,28 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
   for SecondaryIndex<Row, E>
 {
   type Txn = SecondaryIndexTxn<Row, E>;
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
+  const __SUPPORTS_BULK_CLEAR: bool = true;
+  const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
     SecondaryIndexTxn {
       trie: self.trie.txn(),
+      #[cfg(feature = "watch")]
+      base: self.trie.clone(),
+      key_buf: Vec::new(),
+      alt_key_buf: Vec::new(),
+      invalidated: false,
       _marker: PhantomData,
     }
   }
 
-  fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+  fn validate_insert_clean(
+    &self,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    row: &Row,
+  ) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(row).is_none() {
       Err(Error::missing_key(E::NAME))
     } else {
@@ -748,7 +1435,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_update(_txn: &Self::Txn, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
+  fn validate_update_clean(
+    &self,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    _old: &Row,
+    new: &Row,
+  ) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(new).is_none() {
       Err(Error::missing_key(E::NAME))
     } else {
@@ -756,47 +1448,155 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
-  where
-    Row: CheapClone,
-  {
-    if let Some(key) = E::extract(row) {
-      bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*key, pk, row.cheap_clone());
+  fn validate_insert(
+    txn: &Self::Txn,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    row: &Row,
+  ) -> Result<(), Error> {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    if !E::ALLOW_MISSING && E::extract(row).is_none() {
+      Err(Error::missing_key(E::NAME))
+    } else {
+      Ok(())
     }
   }
 
-  fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
+  fn validate_update(
+    txn: &Self::Txn,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    _old: &Row,
+    new: &Row,
+  ) -> Result<(), Error> {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    if !E::ALLOW_MISSING && E::extract(new).is_none() {
+      Err(Error::missing_key(E::NAME))
+    } else {
+      Ok(())
+    }
+  }
+
+  fn apply_insert(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
   where
     Row: CheapClone,
   {
-    let old_key = E::extract(old);
-    let new_key = E::extract(new);
-    if let Some(ok) = old_key {
-      let unchanged = new_key.as_deref().is_some_and(|nk| eq_radix_keys(&*ok, nk));
-      if unchanged {
-        bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk, new.cheap_clone());
-        return;
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    txn.invalidated = true;
+    {
+      let SecondaryIndexTxn { trie, key_buf, .. } = txn;
+      let has_key = if let Some(key) = E::extract(row) {
+        fill_owned_key(key_buf, &*key);
+        true
+      } else {
+        false
+      };
+      if has_key {
+        bucket_txn_insert::<Row, Pk, _>(trie, key_buf.as_slice(), pk, row.cheap_clone());
       }
-      bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
+      trim_scratch(key_buf);
     }
-    if let Some(nk) = new_key {
-      bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*nk, pk, new.cheap_clone());
-    }
+    txn.invalidated = false;
   }
 
-  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+  fn apply_update(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row, new: &Row)
   where
     Row: CheapClone,
   {
-    if let Some(ok) = E::extract(old) {
-      bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
+    if txn.invalidated {
+      index_txn_invalidated();
     }
+    txn.invalidated = true;
+    {
+      let SecondaryIndexTxn {
+        trie,
+        key_buf,
+        alt_key_buf,
+        ..
+      } = txn;
+      let has_old = if let Some(ok) = E::extract(old) {
+        fill_owned_key(key_buf, &*ok);
+        true
+      } else {
+        false
+      };
+      let has_new = if let Some(nk) = E::extract(new) {
+        fill_owned_key(alt_key_buf, &*nk);
+        true
+      } else {
+        false
+      };
+      if has_old {
+        if has_new && key_buf.as_slice() == alt_key_buf.as_slice() {
+          bucket_txn_insert::<Row, Pk, _>(trie, key_buf.as_slice(), pk, new.cheap_clone());
+        } else {
+          bucket_txn_remove::<Row, Pk, _>(trie, key_buf.as_slice(), pk);
+          if has_new {
+            bucket_txn_insert::<Row, Pk, _>(trie, alt_key_buf.as_slice(), pk, new.cheap_clone());
+          }
+        }
+      } else if has_new {
+        bucket_txn_insert::<Row, Pk, _>(trie, alt_key_buf.as_slice(), pk, new.cheap_clone());
+      }
+      trim_scratch(key_buf);
+      trim_scratch(alt_key_buf);
+    }
+    txn.invalidated = false;
+  }
+
+  fn remove(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
+  where
+    Row: CheapClone,
+  {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    txn.invalidated = true;
+    {
+      let SecondaryIndexTxn { trie, key_buf, .. } = txn;
+      let has_old = if let Some(ok) = E::extract(old) {
+        fill_owned_key(key_buf, &*ok);
+        true
+      } else {
+        false
+      };
+      if has_old {
+        bucket_txn_remove::<Row, Pk, _>(trie, key_buf.as_slice(), pk);
+      }
+      trim_scratch(key_buf);
+    }
+    txn.invalidated = false;
+  }
+
+  #[inline]
+  fn __clear(txn: &mut Self::Txn) {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    txn.invalidated = true;
+    txn.trie.clear();
+    txn.invalidated = false;
   }
 
   #[inline]
   fn commit(txn: Self::Txn) -> Self {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    #[cfg(feature = "watch")]
+    let trie = if txn.trie.is_empty() && txn.base.is_empty() {
+      txn.base
+    } else {
+      txn.trie.commit()
+    };
+    #[cfg(not(feature = "watch"))]
+    let trie = txn.trie.commit();
     Self {
-      trie: txn.trie.commit(),
+      trie,
       _marker: PhantomData,
     }
   }
@@ -860,29 +1660,106 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
     self.trie.get(key.as_query_key()).map_or(0, Bucket::len)
   }
 
-  /// Iterates over all rows indexed under exact `key`.
+  /// Returns the first row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
-  pub fn iter_exact<'a, Q>(&'a self, key: &Q) -> impl Iterator<Item = &'a Row>
-  where
-    Q: QueryKey<E::Key> + ?Sized,
-  {
-    self
-      .trie
-      .get(key.as_query_key())
-      .into_iter()
-      .flat_map(Bucket::iter)
+  pub fn first(&self) -> Option<&Row> {
+    self.trie.minimum().and_then(|(_, b)| b.first())
   }
 
-  /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches).
+  /// Returns the last row in ascending `(key, pk)` order, or `None` if empty.
   #[inline]
-  pub fn iter_prefix<'a, Q>(&'a self, prefix: &Q) -> impl Iterator<Item = &'a Row>
+  pub fn last(&self) -> Option<&Row> {
+    self.trie.maximum().and_then(|(_, b)| b.last())
+  }
+
+  /// Returns the first row (lowest primary key) indexed under exact `key`.
+  #[inline]
+  pub fn first_exact<Q>(&self, key: &Q) -> Option<&Row>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
-    self
-      .trie
-      .descendants_inclusive(prefix.as_query_key())
-      .flat_map(Bucket::iter)
+    self.trie.get(key.as_query_key()).and_then(Bucket::first)
+  }
+
+  /// Returns the last row (highest primary key) indexed under exact `key`.
+  #[inline]
+  pub fn last_exact<Q>(&self, key: &Q) -> Option<&Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    self.trie.get(key.as_query_key()).and_then(Bucket::last)
+  }
+
+  /// Iterates over every indexed `(key, row)` entry in ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
+    BucketedIter::values(self.trie.values())
+  }
+
+  /// Iterates over every indexed `(key, row)` entry in descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_rev(&self) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row> {
+    BucketedIter::values_rev(self.trie.values_rev())
+  }
+
+  /// Iterates over all rows indexed under exact `key` in ascending primary-key order.
+  #[inline]
+  pub fn iter_exact<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), false)
+  }
+
+  /// Iterates over all rows indexed under exact `key` in descending primary-key order.
+  #[inline]
+  pub fn iter_exact_rev<Q>(&self, key: &Q) -> ExactBucketIter<'_, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    ExactBucketIter::new(self.trie.get(key.as_query_key()), true)
+  }
+
+  /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in
+  /// ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter_prefix<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    BucketedIter::descendants(self.trie.descendants_inclusive(prefix.as_query_key()))
+  }
+
+  /// Iterates over all rows having a key starting with `prefix` (inclusive of exact matches), in
+  /// descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_prefix_rev<Q>(&self, prefix: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    let q = prefix.as_query_key();
+    BucketedIter::descendants_rev(self.trie.descendants_rev(q), self.trie.get(q))
+  }
+
+  /// Iterates over all rows having a key `>= lower`, in ascending `(key, pk)` order.
+  #[inline]
+  pub fn iter_lower_bound<Q>(&self, lower: &Q) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    BucketedIter::range(self.trie.seek_lower_bound(lower.as_query_key()))
+  }
+
+  /// Iterates over all rows having a key `<= upper`, in descending `(key, pk)` order.
+  #[inline]
+  pub fn iter_reverse_lower_bound<Q>(
+    &self,
+    upper: &Q,
+  ) -> BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>
+  where
+    Q: QueryKey<E::Key> + ?Sized,
+  {
+    BucketedIter::range_rev(self.trie.seek_reverse_lower_bound(upper.as_query_key()))
   }
 
   /// Arms a [`Watch`] on exact `key` using any compatible [`QueryKey`].
@@ -914,15 +1791,12 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   #[inline]
-  pub fn iter_exact_watch<'a, Q>(
-    &'a self,
-    key: &Q,
-  ) -> Watched<impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>>
+  pub fn iter_exact_watch<Q>(&self, key: &Q) -> Watched<ExactBucketIter<'_, Row>>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
     let (bucket, watch) = self.trie.get_watch(key.as_query_key());
-    Watched::new(bucket.into_iter().flat_map(Bucket::iter), watch)
+    Watched::new(ExactBucketIter::new(bucket, false), watch)
   }
 
   /// Arms a [`Watch`] on every key starting with `prefix` (inclusive of exact matches).
@@ -941,17 +1815,17 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndex<Row, E> {
   #[cfg(feature = "watch")]
   #[cfg_attr(docsrs, doc(cfg(feature = "watch")))]
   #[inline]
-  pub fn iter_prefix_watch<'a, Q>(
-    &'a self,
+  pub fn iter_prefix_watch<Q>(
+    &self,
     prefix: &Q,
-  ) -> Watched<impl Iterator<Item = &'a Row> + use<'a, Row, E, Q>>
+  ) -> Watched<BucketedIter<'_, <E::Key as RadixKey>::Owned, Row>>
   where
     Q: QueryKey<E::Key> + ?Sized,
   {
     let q = prefix.as_query_key();
     let watch = self.trie.watch_prefix(q);
     Watched::new(
-      self.trie.descendants_inclusive(q).flat_map(Bucket::iter),
+      BucketedIter::descendants(self.trie.descendants_inclusive(q)),
       watch,
     )
   }
@@ -988,6 +1862,11 @@ impl<Row, E: MultiKeyExtractor<Row>> Default for MultiIndex<Row, E> {
 /// Active write transaction handle for a [`MultiIndex`].
 pub struct MultiIndexTxn<Row, E: MultiKeyExtractor<Row>> {
   trie: RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  #[cfg(feature = "watch")]
+  base: Radix<<E::Key as RadixKey>::Owned, Bucket<Row>>,
+  new_set: OwnedKeySet<<E::Key as RadixKey>::Owned>,
+  removed_set: OwnedKeySet<<E::Key as RadixKey>::Owned>,
+  invalidated: bool,
   _marker: PhantomData<fn() -> (Row, E)>,
 }
 
@@ -995,6 +1874,9 @@ impl<Row, E: MultiKeyExtractor<Row>> MultiIndexTxn<Row, E> {
   /// Returns a shared reference to the staged radix transaction.
   #[inline]
   pub fn trie(&self) -> &RadixTxn<<E::Key as RadixKey>::Owned, Bucket<Row>> {
+    if self.invalidated {
+      index_txn_invalidated();
+    }
     &self.trie
   }
 }
@@ -1003,16 +1885,28 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
   for MultiIndex<Row, E>
 {
   type Txn = MultiIndexTxn<Row, E>;
+  const SUPPORTS_CLEAN_VALIDATION: bool = true;
+  const __SUPPORTS_BULK_CLEAR: bool = true;
+  const __NEEDS_PK_FOR_CLEAN_VALIDATION: bool = false;
 
   #[inline]
   fn begin(&self) -> Self::Txn {
     MultiIndexTxn {
       trie: self.trie.txn(),
+      #[cfg(feature = "watch")]
+      base: self.trie.clone(),
+      new_set: OwnedKeySet::new(),
+      removed_set: OwnedKeySet::new(),
+      invalidated: false,
       _marker: PhantomData,
     }
   }
 
-  fn validate_insert(_txn: &Self::Txn, _pk: &Pk::Key, row: &Row) -> Result<(), Error> {
+  fn validate_insert_clean(
+    &self,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    row: &Row,
+  ) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(row).next().is_none() {
       Err(Error::missing_key(E::NAME))
     } else {
@@ -1020,7 +1914,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn validate_update(_txn: &Self::Txn, _pk: &Pk::Key, _old: &Row, new: &Row) -> Result<(), Error> {
+  fn validate_update_clean(
+    &self,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    _old: &Row,
+    new: &Row,
+  ) -> Result<(), Error> {
     if !E::ALLOW_MISSING && E::extract(new).next().is_none() {
       Err(Error::missing_key(E::NAME))
     } else {
@@ -1028,43 +1927,125 @@ impl<Row, Pk: PrimaryKey<Row>, E: MultiKeyExtractor<Row>> TableIndex<Row, Pk>
     }
   }
 
-  fn apply_insert(txn: &mut Self::Txn, pk: &Pk::Key, row: &Row)
-  where
-    Row: CheapClone,
-  {
-    for key in E::extract(row) {
-      bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*key, pk, row.cheap_clone());
+  fn validate_insert(
+    txn: &Self::Txn,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    row: &Row,
+  ) -> Result<(), Error> {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    if !E::ALLOW_MISSING && E::extract(row).next().is_none() {
+      Err(Error::missing_key(E::NAME))
+    } else {
+      Ok(())
     }
   }
 
-  fn apply_update(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row, new: &Row)
+  fn validate_update(
+    txn: &Self::Txn,
+    _pk: &[<Pk::Key as RadixKey>::Owned],
+    _old: &Row,
+    new: &Row,
+  ) -> Result<(), Error> {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    if !E::ALLOW_MISSING && E::extract(new).next().is_none() {
+      Err(Error::missing_key(E::NAME))
+    } else {
+      Ok(())
+    }
+  }
+
+  fn apply_insert(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], row: &Row)
   where
     Row: CheapClone,
   {
-    for ok in E::extract(old) {
-      let retained = E::extract(new).any(|nk| eq_radix_keys(&*ok, &*nk));
-      if !retained {
-        bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    txn.invalidated = true;
+    {
+      let MultiIndexTxn { trie, new_set, .. } = txn;
+      collect_multi_keys_into::<Row, E>(row, new_set);
+      for key in new_set.iter() {
+        bucket_txn_insert::<Row, Pk, _>(trie, key, pk, row.cheap_clone());
       }
+      new_set.trim_scratch();
     }
-    for nk in E::extract(new) {
-      bucket_txn_insert::<Row, Pk, E::Key>(&mut txn.trie, &*nk, pk, new.cheap_clone());
-    }
+    txn.invalidated = false;
   }
 
-  fn remove(txn: &mut Self::Txn, pk: &Pk::Key, old: &Row)
+  fn apply_update(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row, new: &Row)
   where
     Row: CheapClone,
   {
-    for ok in E::extract(old) {
-      bucket_txn_remove::<Row, Pk, E::Key>(&mut txn.trie, &*ok, pk);
+    if txn.invalidated {
+      index_txn_invalidated();
     }
+    txn.invalidated = true;
+    {
+      let MultiIndexTxn {
+        trie,
+        new_set,
+        removed_set,
+        ..
+      } = txn;
+      diff_multi_keys_into::<Row, E>(old, new, new_set, removed_set, |op| match op {
+        MultiKeyOp::Remove(ok) => bucket_txn_remove::<Row, Pk, _>(trie, ok, pk),
+        MultiKeyOp::Insert(nk) => bucket_txn_insert::<Row, Pk, _>(trie, nk, pk, new.cheap_clone()),
+      });
+      new_set.trim_scratch();
+      removed_set.trim_scratch();
+    }
+    txn.invalidated = false;
+  }
+
+  fn remove(txn: &mut Self::Txn, pk: &[<Pk::Key as RadixKey>::Owned], old: &Row)
+  where
+    Row: CheapClone,
+  {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    txn.invalidated = true;
+    {
+      let MultiIndexTxn { trie, new_set, .. } = txn;
+      collect_multi_keys_into::<Row, E>(old, new_set);
+      for ok in new_set.iter() {
+        bucket_txn_remove::<Row, Pk, _>(trie, ok, pk);
+      }
+      new_set.trim_scratch();
+    }
+    txn.invalidated = false;
+  }
+
+  #[inline]
+  fn __clear(txn: &mut Self::Txn) {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    txn.invalidated = true;
+    txn.trie.clear();
+    txn.invalidated = false;
   }
 
   #[inline]
   fn commit(txn: Self::Txn) -> Self {
+    if txn.invalidated {
+      index_txn_invalidated();
+    }
+    #[cfg(feature = "watch")]
+    let trie = if txn.trie.is_empty() && txn.base.is_empty() {
+      txn.base
+    } else {
+      txn.trie.commit()
+    };
+    #[cfg(not(feature = "watch"))]
+    let trie = txn.trie.commit();
     Self {
-      trie: txn.trie.commit(),
+      trie,
       _marker: PhantomData,
     }
   }
