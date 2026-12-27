@@ -21,6 +21,10 @@ on:
   schedule:
     - cron: "0 1 1 * *"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
@@ -29,40 +33,8 @@ env:
   stable: stable
 
 jobs:
-  rustfmt:
-    name: rustfmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup update stable && rustup default stable && rustup component add rustfmt
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-  clippy:
-    name: clippy
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
-      - name: Install cargo-hack
-        run: cargo install cargo-hack
-      - name: Apply clippy lints
-        run: cargo hack -p radex clippy --each-feature --features alloc
-      - name: Clippy default (std without alloc)
-        run: cargo clippy -p radex --no-default-features --features std --all-targets -- -D warnings
-      - name: Clippy all features and targets
-        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
-
-  msrv:
-    name: msrv (1.100)
+  checks:
+    name: checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -73,10 +45,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-msrv-1.100-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ runner.os }}-checks-msrv-1.100-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-msrv-1.100-
-      - name: Install Rust 1.100
+            ${{ runner.os }}-checks-msrv-1.100-
+      - name: Install Rust stable (rustfmt)
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Install Rust 1.100 (MSRV)
         run: rustup toolchain install 1.100 --no-self-update && rustup default 1.100
       - name: Check MSRV (all features and targets)
         run: cargo check --workspace --all-features --all-targets
@@ -85,26 +61,120 @@ jobs:
       - name: Check MSRV (no_std + alloc)
         run: cargo check -p radex --no-default-features --features alloc
 
-  cross:
-    name: cross
+  host:
+    name: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        target:
-          - aarch64-unknown-linux-gnu
-          - aarch64-linux-android
-          - aarch64-unknown-linux-musl
-          - i686-linux-android
-          - x86_64-linux-android
-          - i686-pc-windows-gnu
-          - x86_64-pc-windows-gnu
-          - i686-unknown-linux-gnu
-          - powerpc64-unknown-linux-gnu
-          - riscv64gc-unknown-linux-gnu
-          - wasm32-unknown-unknown
-          - wasm32-unknown-emscripten
-          - wasm32-wasip1
-          - wasm32-wasip1-threads
-          - wasm32-wasip2
+        os:
+          - ubuntu-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-host-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-host-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - name: Apply clippy lints
+        run: cargo hack -p radex clippy --each-feature --features alloc
+      - name: Clippy default (std without alloc)
+        run: cargo clippy -p radex --no-default-features --features std --all-targets -- -D warnings
+      - name: Clippy all features and targets
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - name: Run build
+        run: cargo hack -p radex build --feature-powerset --features alloc --exclude-features tokio,smol
+      - name: Run build (std without alloc)
+        run: cargo build -p radex --no-default-features --features std
+      - name: Run test
+        run: cargo hack -p radex test --feature-powerset --features alloc --exclude-features tokio,smol
+      - name: Run test (std without alloc)
+        run: cargo test -p radex --no-default-features --features std
+      - name: Run workspace test
+        run: cargo test --workspace --all-features
+
+  macos:
+    name: macos
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-macos-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-macos-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - name: Apply clippy lints
+        run: cargo hack -p radex clippy --each-feature --features alloc
+      - name: Clippy default (std without alloc)
+        run: cargo clippy -p radex --no-default-features --features std --all-targets -- -D warnings
+      - name: Clippy all features and targets
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - name: Run build
+        run: cargo hack -p radex build --feature-powerset --features alloc --exclude-features tokio,smol
+      - name: Run build (std without alloc)
+        run: cargo build -p radex --no-default-features --features std
+      - name: Run test
+        run: cargo hack -p radex test --feature-powerset --features alloc --exclude-features tokio,smol
+      - name: Run test (std without alloc)
+        run: cargo test -p radex --no-default-features --features std
+      - name: Run workspace test
+        run: cargo test --workspace --all-features
+      - name: Miri Stacked Borrows (aarch64-apple-darwin)
+        shell: bash
+        run: bash ci/miri.sh sb aarch64-apple-darwin
+      - name: Miri Tree Borrows (aarch64-apple-darwin)
+        shell: bash
+        run: bash ci/miri.sh tb aarch64-apple-darwin
+
+  cross:
+    name: cross-${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: native
+            targets: >-
+              aarch64-unknown-linux-gnu
+              aarch64-linux-android
+              aarch64-unknown-linux-musl
+              i686-linux-android
+              x86_64-linux-android
+              i686-unknown-linux-gnu
+              powerpc64-unknown-linux-gnu
+              riscv64gc-unknown-linux-gnu
+          - group: windows-wasm
+            targets: >-
+              i686-pc-windows-gnu
+              x86_64-pc-windows-gnu
+              wasm32-unknown-unknown
+              wasm32-unknown-emscripten
+              wasm32-wasip1
+              wasm32-wasip1-threads
+              wasm32-wasip2
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -115,77 +185,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cross-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cross-${{ matrix.group }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cross-
-      - name: Install Rust
-        run: rustup update stable && rustup default stable
-      - name: cargo build --target ${{ matrix.target }}
-        run: |
-          rustup target add ${{ matrix.target }}
-          cargo build -p radex --target ${{ matrix.target }}
-
-  build:
-    name: build
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-build-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-build-
+            ${{ runner.os }}-cross-${{ matrix.group }}-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
-      - name: Install cargo-hack
-        run: cargo install cargo-hack
-      - name: Run build
-        run: cargo hack -p radex build --feature-powerset --features alloc --exclude-features tokio,smol
-      - name: Run build (std without alloc)
-        run: cargo build -p radex --no-default-features --features std
-
-  test:
-    name: test
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-test-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-test-
-      - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable
-      - name: Install cargo-hack
-        run: cargo install cargo-hack
-      - name: Run test
-        run: cargo hack -p radex test --feature-powerset --features alloc --exclude-features tokio,smol
-      - name: Run test (std without alloc)
-        run: cargo test -p radex --no-default-features --features std
-      - name: Run workspace test
-        run: cargo test --workspace --all-features
+      - name: Build cross targets (${{ matrix.group }})
+        shell: bash
+        run: bash ci/cross.sh ${{ matrix.targets }}
 
   sanitizer:
     name: sanitizer
@@ -203,67 +210,28 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-sanitizer-
       - name: Install Rust
-        run: rustup update nightly && rustup default nightly
+        run: rustup update nightly --no-self-update && rustup default nightly
       - name: Install rust-src
         run: rustup component add rust-src
       - name: ASAN / LSAN / MSAN / TSAN
         run: bash ci/sanitizer.sh
 
-  miri-tb:
-    name: miri-tb-${{ matrix.target }}
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: i686-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: powerpc64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: s390x-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: riscv64gc-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-
-      - name: Miri
-        run: bash ci/miri_tb.sh "${{ matrix.target }}"
-
   miri-sb:
-    name: miri-sb-${{ matrix.target }}
+    name: miri-sb-${{ matrix.group }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: i686-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: powerpc64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: s390x-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: riscv64gc-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
+          - group: x86
+            targets: 'x86_64-unknown-linux-gnu i686-unknown-linux-gnu'
+          - group: cross
+            targets: >-
+              aarch64-unknown-linux-gnu
+              powerpc64-unknown-linux-gnu
+              s390x-unknown-linux-gnu
+              riscv64gc-unknown-linux-gnu
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry
@@ -273,11 +241,44 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-miri-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-miri-sb-${{ matrix.group }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-miri-
-      - name: Miri
-        run: bash ci/miri_sb.sh "${{ matrix.target }}"
+            ${{ runner.os }}-miri-sb-${{ matrix.group }}-
+      - name: Miri Stacked Borrows (${{ matrix.group }})
+        shell: bash
+        run: bash ci/miri.sh sb ${{ matrix.targets }}
+
+  miri-tb:
+    name: miri-tb-${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: x86
+            targets: 'x86_64-unknown-linux-gnu i686-unknown-linux-gnu'
+          - group: cross
+            targets: >-
+              aarch64-unknown-linux-gnu
+              powerpc64-unknown-linux-gnu
+              s390x-unknown-linux-gnu
+              riscv64gc-unknown-linux-gnu
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-miri-tb-${{ matrix.group }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-miri-tb-${{ matrix.group }}-
+      - name: Miri Tree Borrows (${{ matrix.group }})
+        shell: bash
+        run: bash ci/miri.sh tb ${{ matrix.targets }}
 
   coverage:
     name: coverage
@@ -285,19 +286,17 @@ jobs:
     env:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     needs:
-      - rustfmt
-      - clippy
-      - msrv
-      - build
+      - checks
+      - host
+      - macos
       - cross
-      - test
       - sanitizer
-      - miri-tb
       - miri-sb
+      - miri-tb
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
-        run: rustup update nightly && rustup default nightly
+        run: rustup update nightly --no-self-update && rustup default nightly
       - name: Install cargo-tarpaulin
         run: cargo install cargo-tarpaulin
       - name: Cache cargo build and registry
