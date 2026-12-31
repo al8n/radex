@@ -1502,12 +1502,6 @@ mod driver {
       build: build_primary_snap_256,
       run: run_txn_clear,
     },
-    Case {
-      name: "unsync_write_commit",
-      expect_zero_alloc: false,
-      build: build_unsync_write_commit,
-      run: run_unsync_write_commit,
-    },
   ];
 
   fn find_case(name: &str) -> &'static Case {
