@@ -490,6 +490,35 @@ impl<C: Ord + Clone, Row: fmt::Debug, A: Allocator + Clone> fmt::Debug
   }
 }
 
+impl<'a, C, Row, A: Allocator + Clone> BucketedIter<'a, C, Row, A>
+where
+  C: Ord + Clone,
+{
+  // Keep bucket refill, six-way `BucketSource` dispatch, and `Option<BucketIter>` drop glue out of
+  // `Iterator::next` so LLVM still inlines the per-row fast path when multiple callers exist.
+  #[cold]
+  #[inline(never)]
+  fn next_from_source(&mut self) -> Option<&'a Row> {
+    self.current = None;
+    loop {
+      let next_bucket = self.source.next_bucket()?;
+      if next_bucket.len() == 1 {
+        return next_bucket.first();
+      }
+      let mut iter = next_bucket.iter();
+      let item = if self.reverse {
+        iter.next_back()
+      } else {
+        iter.next()
+      };
+      if let Some(row) = item {
+        self.current = Some(iter);
+        return Some(row);
+      }
+    }
+  }
+}
+
 impl<'a, C, Row, A: Allocator + Clone> Iterator for BucketedIter<'a, C, Row, A>
 where
   C: Ord + Clone,
@@ -498,21 +527,17 @@ where
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    loop {
-      if let Some(bucket) = &mut self.current {
-        let item = if self.reverse {
-          bucket.next_back()
-        } else {
-          bucket.next()
-        };
-        if item.is_some() {
-          return item;
-        }
-        self.current = None;
+    if let Some(bucket) = &mut self.current {
+      let item = if self.reverse {
+        bucket.next_back()
+      } else {
+        bucket.next()
+      };
+      if let Some(row) = item {
+        return Some(row);
       }
-      let next_bucket = self.source.next_bucket()?;
-      self.current = Some(next_bucket.iter());
     }
+    self.next_from_source()
   }
 
   #[inline]
