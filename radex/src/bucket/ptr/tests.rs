@@ -255,6 +255,107 @@ macro_rules! owner_tests {
       }
 
       #[test]
+      fn zst_and_overaligned_data_round_trip_and_drop() {
+        // 1. Plain ZST `()`.
+        let alloc = Counting::new(11);
+        let mut z = $owner::new_in((), alloc.clone());
+        fn touch_unit(_: &()) {}
+        touch_unit(&z);
+        assert!($owner::get_mut(&mut z).is_some());
+        let z2 = z.clone();
+        assert!($owner::get_mut(&mut z).is_none());
+        let _ = $owner::make_mut(&mut z);
+        assert!(!$owner::ptr_eq(&z, &z2));
+        assert!($owner::try_unwrap(z).is_ok());
+        assert!($owner::try_unwrap(z2).is_ok());
+        alloc.assert_empty();
+
+        // 2. ZST with a nontrivial `Drop` implementation.
+        static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone)]
+        struct DropZst;
+        impl Drop for DropZst {
+          fn drop(&mut self) {
+            ZST_DROPS.fetch_add(1, Ordering::SeqCst);
+          }
+        }
+        const {
+          assert!(size_of::<DropZst>() == 0);
+          assert!(core::mem::needs_drop::<DropZst>());
+        }
+
+        ZST_DROPS.store(0, Ordering::SeqCst);
+        let mut dz1 = $owner::new_in(DropZst, alloc.clone());
+        let dz2 = dz1.clone();
+        let _ = $owner::make_mut(&mut dz1);
+        assert_eq!(ZST_DROPS.load(Ordering::SeqCst), 0);
+        drop(dz1);
+        assert_eq!(ZST_DROPS.load(Ordering::SeqCst), 1);
+        let Ok(unwrapped) = $owner::try_unwrap(dz2) else {
+          panic!("expected unique DropZst owner");
+        };
+        assert_eq!(ZST_DROPS.load(Ordering::SeqCst), 1);
+        drop(unwrapped);
+        assert_eq!(ZST_DROPS.load(Ordering::SeqCst), 2);
+        alloc.assert_empty();
+
+        // 3. Over-aligned `T` (128-byte alignment), including COW, unwrap, and panicking Drop.
+        #[repr(align(128))]
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct OverAligned {
+          val: u64,
+          panic_on_drop: bool,
+        }
+        impl Drop for OverAligned {
+          fn drop(&mut self) {
+            if self.panic_on_drop {
+              panic!("overaligned-drop-boom");
+            }
+          }
+        }
+        const {
+          assert!(align_of::<OverAligned>() == 128);
+        }
+
+        let mut oa1 = $owner::new_in(
+          OverAligned {
+            val: 42,
+            panic_on_drop: false,
+          },
+          alloc.clone(),
+        );
+        assert!((&raw const *oa1).is_aligned());
+        assert_eq!(oa1.val, 42);
+        let oa2 = oa1.clone();
+        assert!($owner::get_mut(&mut oa1).is_none());
+        $owner::make_mut(&mut oa1).val = 99;
+        assert!((&raw const *oa1).is_aligned());
+        assert!((&raw const *oa2).is_aligned());
+        assert_eq!(oa1.val, 99);
+        assert_eq!(oa2.val, 42);
+        let Ok(u1) = $owner::try_unwrap(oa1) else {
+          panic!("expected unique OverAligned owner");
+        };
+        let Ok(u2) = $owner::try_unwrap(oa2) else {
+          panic!("expected unique OverAligned owner");
+        };
+        assert_eq!(u1.val, 99);
+        assert_eq!(u2.val, 42);
+        alloc.assert_empty();
+
+        let boom = $owner::new_in(
+          OverAligned {
+            val: 7,
+            panic_on_drop: true,
+          },
+          alloc.clone(),
+        );
+        assert!((&raw const *boom).is_aligned());
+        assert!(catch_unwind(AssertUnwindSafe(move || drop(boom))).is_err());
+        alloc.assert_empty();
+      }
+
+      #[test]
       fn unwind_safety_matches_std() {
         fn assert_unwind_safe<T: UnwindSafe>() {}
         fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
@@ -341,6 +442,27 @@ fn arc_is_send_and_sync() {
 }
 
 #[test]
+fn send_sync_negative_bounds() {
+  use core::cell::Cell;
+  use std::rc::Rc;
+
+  assert_not_impl!(BucketRc<u8>: Send);
+  assert_not_impl!(BucketRc<u8>: Sync);
+  assert_not_impl!(BucketArc<Rc<u8>>: Send);
+  assert_not_impl!(BucketArc<Rc<u8>>: Sync);
+  assert_not_impl!(BucketArc<Cell<u8>>: Send);
+  assert_not_impl!(BucketArc<Cell<u8>>: Sync);
+  assert_not_impl!(BucketArc<u8, CellAlloc>: Send);
+  assert_not_impl!(BucketArc<u8, CellAlloc>: Sync);
+  assert_not_impl!(crate::unsync::Bucket<u8>: Send);
+  assert_not_impl!(crate::unsync::Bucket<u8>: Sync);
+  assert_not_impl!(crate::Bucket<Rc<u8>>: Send);
+  assert_not_impl!(crate::Bucket<Rc<u8>>: Sync);
+  assert_not_impl!(crate::Bucket<Cell<u8>>: Send);
+  assert_not_impl!(crate::Bucket<Cell<u8>>: Sync);
+}
+
+#[test]
 fn arc_owners_copy_and_drop_across_threads() {
   let alloc = Counting::new(1);
   let root = BucketArc::new_in(std::vec![0u64; 8], alloc.clone());
@@ -361,5 +483,62 @@ fn arc_owners_copy_and_drop_across_threads() {
   assert!(BucketArc::is_unique(&root));
   assert_eq!(root[0], 0);
   drop(root);
+  alloc.assert_empty();
+}
+
+#[test]
+fn arc_reader_drop_synchronizes_with_writer_in_place_mutation() {
+  let alloc = Counting::new(5);
+  let rounds: u64 = if cfg!(miri) { 12 } else { 256 };
+
+  for round in 0..rounds {
+    let mut owner = BucketArc::new_in(std::vec![round; 16], alloc.clone());
+    let reader = owner.clone();
+    let handle = std::thread::spawn(move || {
+      let sum: u64 = reader.iter().copied().sum();
+      assert_eq!(sum, round * 16);
+      drop(reader);
+    });
+
+    // Wait solely on `BucketArc::is_unique` (`Ordering::Acquire`) before joining `handle`, so the
+    // happens-before edge between the reader's reads and the writer's in-place mutation depends on
+    // `BucketArc::drop`'s Release decrement and `is_unique`'s Acquire load.
+    while !BucketArc::is_unique(&owner) {
+      std::thread::yield_now();
+    }
+
+    match round % 3 {
+      0 => {
+        let slot = BucketArc::get_mut(&mut owner).expect("sole owner");
+        for v in slot {
+          *v = round + 1;
+        }
+        assert_eq!(owner[0], round + 1);
+        drop(owner);
+      }
+      1 => {
+        let slot = BucketArc::make_mut_with(&mut owner, |_, _| {
+          unreachable!("sole owner must mutate in place")
+        });
+        for v in slot {
+          *v = round + 2;
+        }
+        assert_eq!(owner[15], round + 2);
+        drop(owner);
+      }
+      _ => {
+        let Ok(mut owned) = BucketArc::try_unwrap(owner) else {
+          panic!("sole owner must unwrap");
+        };
+        for v in &mut owned {
+          *v = round + 3;
+        }
+        assert_eq!(owned[7], round + 3);
+      }
+    }
+
+    handle.join().unwrap();
+  }
+
   alloc.assert_empty();
 }

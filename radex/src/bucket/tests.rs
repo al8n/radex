@@ -550,3 +550,257 @@ fn public_bucket_insert_moves_owned_row_without_cloning() {
   let _ = ub_shared.insert::<CountedPk, _>(&2000u64, mk_sync(2000, &incoming_unsync_clones));
   assert_eq!(incoming_unsync_clones.get(), 0);
 }
+
+#[test]
+fn unsync_bucket_tree_oracle_stress_splits_borrows_merges_and_iterators() {
+  use crate::unsync::Bucket as UnsyncBucket;
+
+  let mut seed: u64 = 0xd1b5_4a32_d192_ed03;
+  let mut next_rand = || {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+  };
+
+  let mut oracle: BTreeMap<u64, u32> = BTreeMap::new();
+  let mut bucket: Option<UnsyncBucket<KeyedRow>> = None;
+
+  let insert_steps: u32 = if cfg!(miri) { 140 } else { 280 };
+  for step in 0..insert_steps {
+    let id = (next_rand() % 10_000) + 1;
+    let row = KeyedRow { id, ver: step };
+    oracle.insert(id, step);
+    bucket = Some(match bucket {
+      None => UnsyncBucket::single(row),
+      Some(b) => b.insert::<KeyedRowId, _>(&id, row),
+    });
+    bucket.as_ref().unwrap().assert_invariants::<KeyedRowId>();
+  }
+
+  let b = bucket.as_ref().unwrap();
+  assert_eq!(b.tier(), BucketTier::Tree);
+  if !cfg!(miri) {
+    assert!(b.tree_height().unwrap() >= 3);
+  }
+  assert_eq!(b.len(), oracle.len());
+
+  let expected: Vec<KeyedRow> = oracle
+    .iter()
+    .map(|(&id, &ver)| KeyedRow { id, ver })
+    .collect();
+  assert_eq!(b.iter().copied().collect::<Vec<_>>(), expected);
+
+  // Interleaved next() and next_back() on unsync TreeIter.
+  let mut it = b.iter();
+  let mut front = Vec::new();
+  let mut back = Vec::new();
+  let mut take_front = true;
+  let mut rem = expected.len();
+  while rem > 0 {
+    assert_eq!(it.len(), rem);
+    assert_eq!(it.size_hint(), (rem, Some(rem)));
+    if take_front {
+      front.push(*it.next().unwrap());
+    } else {
+      back.push(*it.next_back().unwrap());
+    }
+    take_front = !take_front;
+    rem -= 1;
+  }
+  assert_eq!(it.len(), 0);
+  assert!(it.next().is_none());
+  assert!(it.next_back().is_none());
+  back.reverse();
+  front.extend(back);
+  assert_eq!(front, expected);
+
+  let mut keys_to_delete: Vec<u64> = oracle.keys().copied().collect();
+  for i in (1..keys_to_delete.len()).rev() {
+    let j = (next_rand() as usize) % (i + 1);
+    keys_to_delete.swap(i, j);
+  }
+
+  let mut snapshots: Vec<(UnsyncBucket<KeyedRow>, Vec<KeyedRow>)> = Vec::new();
+  for (idx, id) in keys_to_delete.into_iter().enumerate() {
+    if idx % 32 == 0
+      && let Some(ref b) = bucket
+    {
+      let snap_expected: Vec<KeyedRow> = oracle
+        .iter()
+        .map(|(&k, &v)| KeyedRow { id: k, ver: v })
+        .collect();
+      snapshots.push((b.cheap_clone(), snap_expected));
+    }
+    oracle.remove(&id);
+    bucket = bucket.unwrap().remove::<KeyedRowId, _>(&id);
+    match &bucket {
+      Some(b) => {
+        b.assert_invariants::<KeyedRowId>();
+        assert_eq!(b.len(), oracle.len());
+      }
+      None => assert!(oracle.is_empty()),
+    }
+  }
+  assert!(bucket.is_none());
+
+  for (snap, snap_expected) in snapshots {
+    snap.assert_invariants::<KeyedRowId>();
+    assert_eq!(snap.iter().copied().collect::<Vec<_>>(), snap_expected);
+  }
+}
+
+#[test]
+fn bucket_tree_shared_rebalance_demotion_and_zero_clone_unique_drain() {
+  use core::cell::Cell;
+  use std::rc::Rc;
+
+  #[derive(Debug)]
+  struct CloneTracked {
+    id: u64,
+    clones: Rc<Cell<usize>>,
+  }
+
+  impl Clone for CloneTracked {
+    fn clone(&self) -> Self {
+      self.clones.set(self.clones.get() + 1);
+      Self {
+        id: self.id,
+        clones: Rc::clone(&self.clones),
+      }
+    }
+  }
+  impl CheapClone for CloneTracked {}
+
+  struct TrackedPk;
+  impl PrimaryKey<CloneTracked> for TrackedPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &CloneTracked) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  macro_rules! check_rebalance_and_demotion {
+    ($bucket_ty:ty) => {{
+      let clones = Rc::new(Cell::new(0usize));
+      let mk = |id: u64| CloneTracked {
+        id,
+        clones: Rc::clone(&clones),
+      };
+
+      // 1. Unique Tree -> Small demotion (`drain_node`) and unique Small(2) -> Single demotion
+      //    must move rows without cloning.
+      let mut b = <$bucket_ty>::single(mk(1));
+      for id in 2..=72u64 {
+        b = b.insert::<TrackedPk, _>(&id, mk(id));
+      }
+      assert_eq!(b.tier(), BucketTier::Tree);
+      clones.set(0);
+      for id in 17..=72u64 {
+        b = b.remove::<TrackedPk, _>(&id).unwrap();
+      }
+      assert_eq!(b.tier(), BucketTier::Small);
+      assert_eq!(b.len(), TREE_DEMOTE_THRESHOLD);
+      assert_eq!(
+        clones.get(),
+        0,
+        "unique Tree -> Small demotion must not clone"
+      );
+      b.assert_invariants::<TrackedPk>();
+
+      for id in 2..=16u64 {
+        b = b.remove::<TrackedPk, _>(&id).unwrap();
+      }
+      assert_eq!(b.tier(), BucketTier::Single);
+      assert_eq!(b.len(), 1);
+      assert_eq!(
+        clones.get(),
+        0,
+        "unique Small(2) -> Single demotion must not clone"
+      );
+      assert!(b.remove::<TrackedPk, _>(&1u64).is_none());
+
+      // 2. Partially-shared Tree -> Small demotion: hold snapshot at 80 rows, edit one leaf so
+      //    root becomes unique while untouched siblings stay shared, then demote to 16 rows.
+      let mut p = <$bucket_ty>::single(mk(1));
+      for id in 2..=80u64 {
+        p = p.insert::<TrackedPk, _>(&id, mk(id));
+      }
+      let snap80 = p.clone();
+      p = p.insert::<TrackedPk, _>(&81u64, mk(81));
+      for id in 17..=81u64 {
+        p = p.remove::<TrackedPk, _>(&id).unwrap();
+      }
+      assert_eq!(p.tier(), BucketTier::Small);
+      assert_eq!(
+        p.iter().map(|r| r.id).collect::<Vec<_>>(),
+        (1..=16u64).collect::<Vec<_>>()
+      );
+      assert_eq!(snap80.tier(), BucketTier::Tree);
+      assert_eq!(
+        snap80.iter().map(|r| r.id).collect::<Vec<_>>(),
+        (1..=80u64).collect::<Vec<_>>()
+      );
+      snap80.assert_invariants::<TrackedPk>();
+      p.assert_invariants::<TrackedPk>();
+
+      // 3. Shared-sibling rebalance sweep (front deletes -> right borrow/merge; back deletes ->
+      //    left borrow/merge; middle deletes -> predecessor swap + root collapse), holding live
+      //    snapshots at every step so every COW sibling path runs under shared refcounts.
+      let total: u64 = if cfg!(miri) { 120 } else { 240 };
+      let mut cur = <$bucket_ty>::single(mk(1));
+      for id in 2..=total {
+        cur = cur.insert::<TrackedPk, _>(&id, mk(id));
+      }
+      let mut expected: Vec<u64> = (1..=total).collect();
+      let mut snaps: Vec<($bucket_ty, Vec<u64>)> = Vec::new();
+
+      // Phase A: delete from front (exercises right-sibling borrow and right-sibling merge).
+      for step in 0..(total / 3) {
+        let id = expected.remove(0);
+        if step % 8 == 0 {
+          snaps.push((
+            cur.clone(),
+            core::iter::once(id)
+              .chain(expected.iter().copied())
+              .collect(),
+          ));
+        }
+        cur = cur.remove::<TrackedPk, _>(&id).unwrap();
+        cur.assert_invariants::<TrackedPk>();
+      }
+
+      // Phase B: delete from back (exercises left-sibling borrow and left-sibling merge).
+      for step in 0..(total / 3) {
+        let id = expected.pop().unwrap();
+        if step % 8 == 0 {
+          let mut snap_exp = expected.clone();
+          snap_exp.push(id);
+          snaps.push((cur.clone(), snap_exp));
+        }
+        cur = cur.remove::<TrackedPk, _>(&id).unwrap();
+        cur.assert_invariants::<TrackedPk>();
+      }
+
+      // Phase C: delete from middle down to Single (predecessor swaps, root collapse, demotion).
+      while expected.len() > 1 {
+        let mid = expected.len() / 2;
+        snaps.push((cur.clone(), expected.clone()));
+        let id = expected.remove(mid);
+        cur = cur.remove::<TrackedPk, _>(&id).unwrap();
+        cur.assert_invariants::<TrackedPk>();
+      }
+      assert_eq!(cur.tier(), BucketTier::Single);
+      assert_eq!(cur.iter().map(|r| r.id).collect::<Vec<_>>(), expected);
+
+      for (snap, exp) in snaps {
+        snap.assert_invariants::<TrackedPk>();
+        assert_eq!(snap.iter().map(|r| r.id).collect::<Vec<_>>(), exp);
+      }
+    }};
+  }
+
+  check_rebalance_and_demotion!(Bucket<CloneTracked>);
+  check_rebalance_and_demotion!(crate::unsync::Bucket<CloneTracked>);
+}
