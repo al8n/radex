@@ -583,6 +583,311 @@ mod driver {
     black_box(len)
   }
 
+  #[inline(never)]
+  fn step_snapshot_clone_get(db: &Radex<PrimaryOnlySchema>, keys: &[u64; 16]) -> u64 {
+    let mut acc = 0u64;
+    for key in keys {
+      let snap = db.snapshot();
+      if let Some(order) = snap.orders.get(black_box(key)) {
+        acc = acc.wrapping_add(order.price);
+      }
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_sync_write_abort(db: &Radex<PrimaryOnlySchema>, batch: &[Order; 8]) -> u64 {
+    let mut tx = db.write();
+    for &row in batch {
+      tx.orders.insert(row).expect("write insert succeeds");
+    }
+    let base_len = tx.base().orders.len() as u64;
+    tx.abort();
+    black_box(base_len)
+  }
+
+  #[inline(never)]
+  fn step_table_get_miss(snap: &PrimaryOnlySchema, misses: &[u64; 16]) -> u64 {
+    let mut miss_count = 0u64;
+    for key in misses {
+      if black_box(snap.orders.get(black_box(key))).is_none() {
+        miss_count += 1;
+      }
+    }
+    black_box(miss_count)
+  }
+
+  #[inline(never)]
+  fn step_table_longest_prefix(snap: &ServiceSchema, queries: &[String]) -> u64 {
+    let mut acc = 0u64;
+    for q in queries {
+      if let Some(row) = snap.services.longest_prefix(black_box(q.as_str())) {
+        acc = acc.wrapping_add(row.generation);
+      }
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_table_first_last(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for _ in 0..16 {
+      if let Some(first) = black_box(snap.services.first()) {
+        acc = acc
+          .wrapping_add(first.generation)
+          .wrapping_add(first.key.len() as u64);
+      }
+      if let Some(last) = black_box(snap.services.last()) {
+        acc = acc
+          .wrapping_add(last.generation)
+          .wrapping_add(last.key.len() as u64);
+      }
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_table_iter_full(snap: &PrimaryOnlySchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap.orders.iter() {
+      acc = acc.wrapping_add(black_box(row.price));
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_table_iter_rev(snap: &PrimaryOnlySchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap.orders.iter_rev() {
+      acc = acc.wrapping_add(black_box(row.price));
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_table_iter_prefix(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap
+      .services
+      .iter_prefix(black_box("svc/us-east-1/team-04/"))
+    {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_table_iter_prefix_rev(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap
+      .services
+      .iter_prefix_rev(black_box("svc/us-east-1/team-04/"))
+    {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_table_iter_lower_bound(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap
+      .services
+      .iter_lower_bound(black_box("svc/us-east-1/team-04/"))
+      .take(16)
+    {
+      acc = acc
+        .wrapping_add(row.generation)
+        .wrapping_add(row.key.len() as u64);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_table_iter_reverse_lower_bound(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap
+      .services
+      .iter_reverse_lower_bound(black_box("svc/us-east-1/team-04/z"))
+      .take(16)
+    {
+      acc = acc
+        .wrapping_add(row.generation)
+        .wrapping_add(row.key.len() as u64);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_unique_index_get(snap: &ServiceSchema, emails: &[String]) -> u64 {
+    let mut acc = 0u64;
+    for email in emails {
+      if let Some(row) = snap.services.indexes().0.get(black_box(email.as_str())) {
+        acc = acc.wrapping_add(row.generation);
+      }
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_unique_index_iter_prefix(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap.services.indexes().0.iter_prefix(black_box("team-00/")) {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_secondary_index_count_first_last(snap: &ServiceSchema) -> u64 {
+    let idx = &snap.services.indexes().1;
+    let mut acc = 0u64;
+    for region in black_box(REGIONS) {
+      acc = acc.wrapping_add(idx.count_exact(black_box(region)) as u64);
+      if let Some(first) = idx.first_exact(black_box(region)) {
+        acc = acc.wrapping_add(first.generation);
+      }
+      if let Some(last) = idx.last_exact(black_box(region)) {
+        acc = acc.wrapping_add(last.generation);
+      }
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_secondary_index_iter_exact_rev(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap
+      .services
+      .indexes()
+      .1
+      .iter_exact_rev(black_box("us-east-1"))
+    {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_secondary_index_iter_prefix_rev(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap.services.indexes().1.iter_prefix_rev(black_box("us-")) {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_secondary_index_iter_lower_bound(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap
+      .services
+      .indexes()
+      .1
+      .iter_lower_bound(black_box("eu-west-1"))
+      .take(32)
+    {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_multi_index_iter_exact(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap
+      .services
+      .indexes()
+      .2
+      .iter_exact(black_box("proto:grpc"))
+    {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_multi_index_iter_prefix(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap.services.indexes().2.iter_prefix(black_box("tier:")) {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_txn_remove_multi_index(base: &ServiceSchema, keys: &[String]) -> u64 {
+    let mut tx = base.begin();
+    let mut removed = 0u64;
+    for key in keys {
+      if tx.services.remove(black_box(key.as_str())).is_some() {
+        removed += 1;
+      }
+    }
+    let committed = ServiceSchema::commit(tx);
+    let len = committed.services.len() as u64;
+    drop(committed);
+    black_box(removed + len)
+  }
+
+  #[inline(never)]
+  fn step_txn_remove_prefix(base: &ServiceSchema) -> u64 {
+    let mut tx = base.begin();
+    let removed = tx
+      .services
+      .remove_prefix(black_box("svc/us-east-1/team-00/")) as u64;
+    let committed = ServiceSchema::commit(tx);
+    let len = committed.services.len() as u64;
+    drop(committed);
+    black_box(removed + len)
+  }
+
+  #[inline(never)]
+  fn step_txn_remove_where(base: &PrimaryOnlySchema) -> u64 {
+    let mut tx = base.begin();
+    let removed = tx.orders.remove_where(|row| row.id % 16 == 0) as u64;
+    let committed = PrimaryOnlySchema::commit(tx);
+    let len = committed.orders.len() as u64;
+    drop(committed);
+    black_box(removed + len)
+  }
+
+  #[inline(never)]
+  fn step_txn_clear(base: &PrimaryOnlySchema) -> u64 {
+    let mut tx = base.begin();
+    let cleared = tx.orders.clear() as u64;
+    let committed = PrimaryOnlySchema::commit(tx);
+    let len = committed.orders.len() as u64;
+    drop(committed);
+    black_box(cleared + len)
+  }
+
+  #[inline(never)]
+  fn step_unsync_write_commit(db: &unsync::Radex<PrimaryOnlySchema>) -> u64 {
+    let probe_id = 10_001u64;
+    let mid = {
+      let mut tx = db.write();
+      tx.orders
+        .insert(Order {
+          id: probe_id,
+          bucket: "hot",
+          price: probe_id,
+        })
+        .expect("unsync write insert succeeds");
+      tx.commit()
+    };
+    let after = {
+      let mut tx = db.write();
+      let removed = tx.orders.remove(&probe_id);
+      black_box(removed);
+      tx.commit()
+    };
+    let len = mid.orders.len() as u64 + after.orders.len() as u64;
+    drop(after);
+    drop(mid);
+    black_box(len)
+  }
+
   /// Immutable per-case state built once before any warmup, measurement window, or counted loop.
   enum Fixture {
     Snapshot {
@@ -608,6 +913,25 @@ mod driver {
       dup: ServiceRow,
     },
     Churn(ChurnSchema),
+    SyncWrite {
+      db: Radex<PrimaryOnlySchema>,
+      batch: [Order; 8],
+    },
+    PrimaryMiss {
+      snap: PrimaryOnlySchema,
+      misses: [u64; 16],
+    },
+    PrimarySnap(PrimaryOnlySchema),
+    ServicesQueries {
+      snap: ServiceSchema,
+      queries: Vec<String>,
+    },
+    TxnRemoveMulti {
+      base: ServiceSchema,
+      keys: Vec<String>,
+    },
+    ServicesBase256(ServiceSchema),
+    UnsyncDb(unsync::Radex<PrimaryOnlySchema>),
   }
 
   fn random_keys(seed: u64) -> [u64; 16] {
@@ -673,6 +997,73 @@ mod driver {
 
   fn build_low_cardinality_churn() -> Fixture {
     Fixture::Churn(build_churn_schema(256))
+  }
+
+  fn build_sync_write_abort() -> Fixture {
+    Fixture::SyncWrite {
+      db: Radex::new(build_primary_schema(256)),
+      batch: core::array::from_fn(|i| Order {
+        id: 256 + i as u64,
+        bucket: "hot",
+        price: (i as u64).wrapping_mul(19),
+      }),
+    }
+  }
+
+  fn build_table_get_miss() -> Fixture {
+    Fixture::PrimaryMiss {
+      snap: build_primary_schema(1_024),
+      misses: core::array::from_fn(|i| 10_000 + i as u64),
+    }
+  }
+
+  fn build_primary_snap_256() -> Fixture {
+    Fixture::PrimarySnap(build_primary_schema(256))
+  }
+
+  fn build_table_longest_prefix() -> Fixture {
+    let snap = build_service_schema(1_024);
+    let queries = (0..16)
+      .map(|i| {
+        let region = REGIONS[i % REGIONS.len()];
+        let team = i % 32;
+        format!("svc/{region}/team-{team:02}/id-{i:06}/endpoint/v1")
+      })
+      .collect();
+    Fixture::ServicesQueries { snap, queries }
+  }
+
+  fn build_unique_index_get() -> Fixture {
+    let snap = build_service_schema(1_024);
+    let queries = (0..16)
+      .map(|i| {
+        let team = (i * 7) % 32;
+        let idx = i * 7;
+        format!("team-{team:02}/user-{idx:06}@example.com")
+      })
+      .collect();
+    Fixture::ServicesQueries { snap, queries }
+  }
+
+  fn build_txn_remove_multi_index() -> Fixture {
+    let base = build_service_schema(256);
+    let keys = (0..8)
+      .map(|i| {
+        let idx = i * 16;
+        let region = REGIONS[idx % REGIONS.len()];
+        let team = idx % 32;
+        format!("svc/{region}/team-{team:02}/id-{idx:06}")
+      })
+      .collect();
+    Fixture::TxnRemoveMulti { base, keys }
+  }
+
+  fn build_services_base_256() -> Fixture {
+    Fixture::ServicesBase256(build_service_schema(256))
+  }
+
+  fn build_unsync_write_commit() -> Fixture {
+    Fixture::UnsyncDb(unsync::Radex::new(build_primary_schema(256)))
   }
 
   fn run_snapshot_read_get(f: &Fixture) -> u64 {
@@ -743,6 +1134,174 @@ mod driver {
     step_low_cardinality_churn_256(base)
   }
 
+  fn run_snapshot_clone_get(f: &Fixture) -> u64 {
+    let Fixture::Snapshot { db, keys } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_snapshot_clone_get(db, keys)
+  }
+
+  fn run_sync_write_abort(f: &Fixture) -> u64 {
+    let Fixture::SyncWrite { db, batch } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_sync_write_abort(db, batch)
+  }
+
+  fn run_table_get_miss(f: &Fixture) -> u64 {
+    let Fixture::PrimaryMiss { snap, misses } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_table_get_miss(snap, misses)
+  }
+
+  fn run_table_longest_prefix(f: &Fixture) -> u64 {
+    let Fixture::ServicesQueries { snap, queries } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_table_longest_prefix(snap, queries)
+  }
+
+  fn run_table_first_last(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_table_first_last(snap)
+  }
+
+  fn run_table_iter_full(f: &Fixture) -> u64 {
+    let Fixture::PrimarySnap(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_table_iter_full(snap)
+  }
+
+  fn run_table_iter_rev(f: &Fixture) -> u64 {
+    let Fixture::PrimarySnap(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_table_iter_rev(snap)
+  }
+
+  fn run_table_iter_prefix(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_table_iter_prefix(snap)
+  }
+
+  fn run_table_iter_prefix_rev(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_table_iter_prefix_rev(snap)
+  }
+
+  fn run_table_iter_lower_bound(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_table_iter_lower_bound(snap)
+  }
+
+  fn run_table_iter_reverse_lower_bound(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_table_iter_reverse_lower_bound(snap)
+  }
+
+  fn run_unique_index_get(f: &Fixture) -> u64 {
+    let Fixture::ServicesQueries { snap, queries } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_unique_index_get(snap, queries)
+  }
+
+  fn run_unique_index_iter_prefix(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_unique_index_iter_prefix(snap)
+  }
+
+  fn run_secondary_index_count_first_last(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_secondary_index_count_first_last(snap)
+  }
+
+  fn run_secondary_index_iter_exact_rev(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_secondary_index_iter_exact_rev(snap)
+  }
+
+  fn run_secondary_index_iter_prefix_rev(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_secondary_index_iter_prefix_rev(snap)
+  }
+
+  fn run_secondary_index_iter_lower_bound(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_secondary_index_iter_lower_bound(snap)
+  }
+
+  fn run_multi_index_iter_exact(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_multi_index_iter_exact(snap)
+  }
+
+  fn run_multi_index_iter_prefix(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_multi_index_iter_prefix(snap)
+  }
+
+  fn run_txn_remove_multi_index(f: &Fixture) -> u64 {
+    let Fixture::TxnRemoveMulti { base, keys } = f else {
+      unreachable!("fixture matches case");
+    };
+    step_txn_remove_multi_index(base, keys)
+  }
+
+  fn run_txn_remove_prefix(f: &Fixture) -> u64 {
+    let Fixture::ServicesBase256(base) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_txn_remove_prefix(base)
+  }
+
+  fn run_txn_remove_where(f: &Fixture) -> u64 {
+    let Fixture::PrimarySnap(base) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_txn_remove_where(base)
+  }
+
+  fn run_txn_clear(f: &Fixture) -> u64 {
+    let Fixture::PrimarySnap(base) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_txn_clear(base)
+  }
+
+  fn run_unsync_write_commit(f: &Fixture) -> u64 {
+    let Fixture::UnsyncDb(db) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_unsync_write_commit(db)
+  }
+
   struct Case {
     name: &'static str,
     expect_zero_alloc: bool,
@@ -804,6 +1363,150 @@ mod driver {
       expect_zero_alloc: false,
       build: build_low_cardinality_churn,
       run: run_low_cardinality_churn,
+    },
+    Case {
+      name: "snapshot_clone_get",
+      expect_zero_alloc: true,
+      build: build_snapshot_read_get,
+      run: run_snapshot_clone_get,
+    },
+    Case {
+      name: "sync_write_abort",
+      expect_zero_alloc: false,
+      build: build_sync_write_abort,
+      run: run_sync_write_abort,
+    },
+    Case {
+      name: "table_get_miss",
+      expect_zero_alloc: true,
+      build: build_table_get_miss,
+      run: run_table_get_miss,
+    },
+    Case {
+      name: "table_longest_prefix",
+      expect_zero_alloc: true,
+      build: build_table_longest_prefix,
+      run: run_table_longest_prefix,
+    },
+    Case {
+      name: "table_first_last",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_table_first_last,
+    },
+    Case {
+      name: "table_iter_full",
+      expect_zero_alloc: false,
+      build: build_primary_snap_256,
+      run: run_table_iter_full,
+    },
+    Case {
+      name: "table_iter_rev",
+      expect_zero_alloc: false,
+      build: build_primary_snap_256,
+      run: run_table_iter_rev,
+    },
+    Case {
+      name: "table_iter_prefix",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_table_iter_prefix,
+    },
+    Case {
+      name: "table_iter_prefix_rev",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_table_iter_prefix_rev,
+    },
+    Case {
+      name: "table_iter_lower_bound",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_table_iter_lower_bound,
+    },
+    Case {
+      name: "table_iter_reverse_lower_bound",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_table_iter_reverse_lower_bound,
+    },
+    Case {
+      name: "unique_index_get",
+      expect_zero_alloc: true,
+      build: build_unique_index_get,
+      run: run_unique_index_get,
+    },
+    Case {
+      name: "unique_index_iter_prefix",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_unique_index_iter_prefix,
+    },
+    Case {
+      name: "secondary_index_count_first_last",
+      expect_zero_alloc: true,
+      build: build_services_1024,
+      run: run_secondary_index_count_first_last,
+    },
+    Case {
+      name: "secondary_index_iter_exact_rev",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_secondary_index_iter_exact_rev,
+    },
+    Case {
+      name: "secondary_index_iter_prefix_rev",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_secondary_index_iter_prefix_rev,
+    },
+    Case {
+      name: "secondary_index_iter_lower_bound",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_secondary_index_iter_lower_bound,
+    },
+    Case {
+      name: "multi_index_iter_exact",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_multi_index_iter_exact,
+    },
+    Case {
+      name: "multi_index_iter_prefix",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_multi_index_iter_prefix,
+    },
+    Case {
+      name: "txn_remove_multi_index",
+      expect_zero_alloc: false,
+      build: build_txn_remove_multi_index,
+      run: run_txn_remove_multi_index,
+    },
+    Case {
+      name: "txn_remove_prefix",
+      expect_zero_alloc: false,
+      build: build_services_base_256,
+      run: run_txn_remove_prefix,
+    },
+    Case {
+      name: "txn_remove_where",
+      expect_zero_alloc: false,
+      build: build_primary_snap_256,
+      run: run_txn_remove_where,
+    },
+    Case {
+      name: "txn_clear",
+      expect_zero_alloc: false,
+      build: build_primary_snap_256,
+      run: run_txn_clear,
+    },
+    Case {
+      name: "unsync_write_commit",
+      expect_zero_alloc: false,
+      build: build_unsync_write_commit,
+      run: run_unsync_write_commit,
     },
   ];
 
