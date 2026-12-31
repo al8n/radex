@@ -807,3 +807,91 @@ fn derive_table_index_propagates_needs_per_row_remove_and_validate_owned() {
   assert!(tx_del.remove(&1u64).is_some());
   assert!(tx_del.commit().is_empty());
 }
+
+#[test]
+fn derive_const_generics_and_cfg_attr_deprecated() {
+  // 1. Const generics on both `#[derive(TableIndex)]` and `#[derive(Schema)]`.
+  #[derive(Clone, TableIndex)]
+  #[radex(row = Row, pk = RowId)]
+  struct ConstIdx<const N: usize> {
+    code: UniqueIndex<Row, RowCode>,
+    #[radex(skip)]
+    tag: [u8; N],
+  }
+
+  impl<const N: usize> Default for ConstIdx<N> {
+    fn default() -> Self {
+      Self {
+        code: UniqueIndex::new(),
+        tag: [0; N],
+      }
+    }
+  }
+
+  #[derive(Clone, Schema)]
+  struct ConstSchema<const N: usize> {
+    rows: Table<Row, RowId, ConstIdx<N>>,
+    #[radex(skip)]
+    header: [u8; N],
+  }
+
+  impl<const N: usize> Default for ConstSchema<N> {
+    fn default() -> Self {
+      Self {
+        rows: Table::new(),
+        header: [0; N],
+      }
+    }
+  }
+
+  let db = unsync::Radex::<ConstSchema<4>>::default();
+  {
+    let mut tx = db.write();
+    tx.rows
+      .insert(Row {
+        id: 1,
+        code: "c-const",
+        group: "g",
+      })
+      .unwrap();
+    tx.header = [1, 2, 3, 4];
+    tx.commit();
+  }
+  let snap = db.snapshot();
+  assert_eq!(snap.header, [1, 2, 3, 4]);
+  assert_eq!(snap.rows.indexes().tag, [0; 4]);
+  assert_eq!(snap.rows.indexes().code.get("c-const").unwrap().id, 1);
+
+  // 2. `cfg_attr(..., deprecated)` and `cfg_attr(..., allow(deprecated))` under `#[deny(deprecated)]`.
+  #[deny(deprecated)]
+  mod cfg_deprecated {
+    use super::{Row, RowCode, RowId};
+    use radex::{Schema, Table, TableIndex, UniqueIndex};
+
+    #[cfg_attr(all(), deprecated(note = "conditional legacy index"))]
+    #[derive(Clone, Default, TableIndex)]
+    #[radex(row = Row, pk = RowId)]
+    pub struct CondLegacyIdx {
+      pub code: UniqueIndex<Row, RowCode>,
+    }
+
+    #[derive(Clone, Default, Schema)]
+    pub struct CondLegacySchema {
+      #[cfg_attr(all(), allow(deprecated))]
+      pub rows: Table<Row, RowId, CondLegacyIdx>,
+    }
+  }
+
+  let legacy_db = unsync::Radex::<cfg_deprecated::CondLegacySchema>::default();
+  let mut ltx = legacy_db.write();
+  ltx
+    .rows
+    .insert(Row {
+      id: 9,
+      code: "legacy",
+      group: "g",
+    })
+    .unwrap();
+  let lsnap = ltx.commit();
+  assert_eq!(lsnap.rows.indexes().code.get("legacy").unwrap().id, 9);
+}

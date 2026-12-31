@@ -997,3 +997,215 @@ fn iradix_05_iter_clone_txn_last_and_borrowed_key_use_only_custom_allocator() {
   drop(table);
   alloc.assert_empty();
 }
+
+#[test]
+fn bucket_small_and_tree_unwind_in_row_drop_and_clone_leaks_zero_blocks() {
+  use core::sync::atomic::AtomicBool;
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+
+  struct UnwindRow {
+    id: u64,
+    arm_clone: Arc<AtomicBool>,
+    arm_drop: Arc<AtomicBool>,
+  }
+
+  impl Clone for UnwindRow {
+    fn clone(&self) -> Self {
+      if self.arm_clone.swap(false, Relaxed) {
+        panic!("bucket-row-clone-boom");
+      }
+      Self {
+        id: self.id,
+        arm_clone: Arc::clone(&self.arm_clone),
+        arm_drop: Arc::clone(&self.arm_drop),
+      }
+    }
+  }
+
+  impl CheapClone for UnwindRow {}
+
+  impl Drop for UnwindRow {
+    fn drop(&mut self) {
+      if self.arm_drop.swap(false, Relaxed) {
+        panic!("bucket-row-drop-boom");
+      }
+    }
+  }
+
+  struct UnwindPk;
+  impl PrimaryKey<UnwindRow> for UnwindPk {
+    type Key = u64;
+    type Ref<'a> = &'a u64;
+    fn extract(row: &UnwindRow) -> Self::Ref<'_> {
+      &row.id
+    }
+  }
+
+  macro_rules! check_bucket_unwinds {
+    ($bucket_ty:ty) => {{
+      let alloc = CountingAlloc::default();
+      let arm_clone = Arc::new(AtomicBool::new(false));
+      let arm_drop = Arc::new(AtomicBool::new(false));
+      let mk = |id: u64| UnwindRow {
+        id,
+        arm_clone: Arc::clone(&arm_clone),
+        arm_drop: Arc::clone(&arm_drop),
+      };
+
+      // 1. Small tier: clone panic during COW leaves snapshot untouched and leaks 0 blocks.
+      let mut small = <$bucket_ty>::single_in(mk(1), alloc.clone());
+      for id in 2..=8u64 {
+        small = small.insert::<UnwindPk, _>(&id, mk(id));
+      }
+      let snap_small = small.clone();
+      arm_clone.store(true, Relaxed);
+      let res = catch_unwind(AssertUnwindSafe(move || {
+        let _ = small.insert::<UnwindPk, _>(&99u64, mk(99));
+      }));
+      assert!(res.is_err());
+      assert_eq!(snap_small.len(), 8);
+
+      // 2. Small tier: Row::drop panic during teardown still frees all allocator blocks.
+      arm_drop.store(true, Relaxed);
+      let drop_res = catch_unwind(AssertUnwindSafe(move || drop(snap_small)));
+      assert!(drop_res.is_err());
+      alloc.assert_empty();
+
+      // 3. Tree tier (> 64 rows): clone panic during COW leaves snapshot untouched.
+      let mut tree = <$bucket_ty>::single_in(mk(1), alloc.clone());
+      for id in 2..=70u64 {
+        tree = tree.insert::<UnwindPk, _>(&id, mk(id));
+      }
+      let snap_tree = tree.clone();
+      arm_clone.store(true, Relaxed);
+      let tree_clone_res = catch_unwind(AssertUnwindSafe(move || {
+        let _ = tree.insert::<UnwindPk, _>(&999u64, mk(999));
+      }));
+      assert!(tree_clone_res.is_err());
+      assert_eq!(snap_tree.len(), 70);
+
+      // 4. Tree tier: Row::drop panic during teardown still frees every BTreeNode block.
+      arm_drop.store(true, Relaxed);
+      let tree_drop_res = catch_unwind(AssertUnwindSafe(move || drop(snap_tree)));
+      assert!(tree_drop_res.is_err());
+      alloc.assert_empty();
+    }};
+  }
+
+  check_bucket_unwinds!(Bucket<UnwindRow, CountingAlloc>);
+  check_bucket_unwinds!(unsync::Bucket<UnwindRow, CountingAlloc>);
+}
+
+#[test]
+fn oversized_keys_trigger_scratch_trim_across_table_and_all_indexes() {
+  struct BigKeyRow {
+    id: Vec<u8>,
+    code: Vec<u8>,
+    group: Vec<u8>,
+  }
+
+  type BigKeyArc = Arc<BigKeyRow>;
+
+  struct BigPk;
+  impl PrimaryKey<BigKeyArc> for BigPk {
+    type Key = [u8];
+    type Ref<'a> = &'a [u8];
+    fn extract(row: &BigKeyArc) -> Self::Ref<'_> {
+      row.id.as_slice()
+    }
+  }
+
+  struct BigCode;
+  impl KeyExtractor<BigKeyArc> for BigCode {
+    const NAME: &'static str = "big.code";
+    type Key = [u8];
+    type Ref<'a> = &'a [u8];
+    fn extract(row: &BigKeyArc) -> Option<Self::Ref<'_>> {
+      Some(row.code.as_slice())
+    }
+  }
+
+  struct BigGroup;
+  impl KeyExtractor<BigKeyArc> for BigGroup {
+    const NAME: &'static str = "big.group";
+    type Key = [u8];
+    type Ref<'a> = &'a [u8];
+    fn extract(row: &BigKeyArc) -> Option<Self::Ref<'_>> {
+      Some(row.group.as_slice())
+    }
+  }
+
+  // Exceeds `MAX_RETAINED_SCRATCH_BYTES` (4096) so `trim_scratch` releases buffers after each op.
+  let big_len = 8_192usize;
+  let big_row1 = Arc::new(BigKeyRow {
+    id: vec![0x11u8; big_len],
+    code: vec![0x22u8; big_len],
+    group: vec![0x33u8; big_len],
+  });
+  let big_row2 = Arc::new(BigKeyRow {
+    id: vec![0x11u8; big_len],
+    code: vec![0x44u8; big_len],
+    group: vec![0x55u8; big_len],
+  });
+  let small_row = Arc::new(BigKeyRow {
+    id: vec![0x01u8; 4],
+    code: vec![0x02u8; 4],
+    group: vec![0x03u8; 4],
+  });
+
+  macro_rules! check_scratch_trim {
+    ($table_ty:ty, $uniq_ty:ty, $sec_ty:ty) => {{
+      let alloc = CountingAlloc::default();
+      assert_zero_global_allocs(|| {
+        let idx = (
+          <$uniq_ty>::new_in(alloc.clone()),
+          <$sec_ty>::new_in(alloc.clone()),
+        );
+        let tbl = <$table_ty>::with_indexes_in(idx, alloc.clone());
+        let mut tx = tbl.txn();
+        // Insert and update with >4 KiB keys (exercises `pk_buf`, `key_buf`, and `alt_key_buf`).
+        tx.insert(Arc::clone(&big_row1)).unwrap();
+        tx.insert(Arc::clone(&big_row2)).unwrap();
+        assert!(tx.remove(big_row2.id.as_slice()).is_some());
+        tx.insert(Arc::clone(&small_row)).unwrap();
+        assert!(tx.remove(small_row.id.as_slice()).is_some());
+        // With the table now empty, all 8 KiB scratch buffers must have been trimmed below 4 KiB.
+        assert!(
+          alloc.counts.live_bytes.load(Relaxed) < 4_096,
+          "oversized scratch buffers were not trimmed: {} live bytes",
+          alloc.counts.live_bytes.load(Relaxed)
+        );
+        let empty = tx.commit();
+        assert!(empty.is_empty());
+      });
+      alloc.assert_empty();
+    }};
+  }
+
+  check_scratch_trim!(
+    Table<
+      BigKeyArc,
+      BigPk,
+      (
+        UniqueIndex<BigKeyArc, BigCode, CountingAlloc>,
+        SecondaryIndex<BigKeyArc, BigGroup, CountingAlloc>,
+      ),
+      CountingAlloc,
+    >,
+    UniqueIndex<BigKeyArc, BigCode, CountingAlloc>,
+    SecondaryIndex<BigKeyArc, BigGroup, CountingAlloc>
+  );
+  check_scratch_trim!(
+    unsync::Table<
+      BigKeyArc,
+      BigPk,
+      (
+        unsync::UniqueIndex<BigKeyArc, BigCode, CountingAlloc>,
+        unsync::SecondaryIndex<BigKeyArc, BigGroup, CountingAlloc>,
+      ),
+      CountingAlloc,
+    >,
+    unsync::UniqueIndex<BigKeyArc, BigCode, CountingAlloc>,
+    unsync::SecondaryIndex<BigKeyArc, BigGroup, CountingAlloc>
+  );
+}

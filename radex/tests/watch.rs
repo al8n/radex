@@ -1241,3 +1241,142 @@ fn notify_fanout_notifies_later_tables_and_indexes_after_first_hook_panics() {
     }
   }
 }
+
+#[test]
+fn all_index_watch_entry_points_and_already_fired_watch_set() {
+  let db = unsync::Radex::<WatchSchema>::default();
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("e-1", "p-1", "grp-a", &["tag-x"]))
+      .unwrap();
+    tx.entries
+      .insert(entry("e-2", "q-1", "other", &["tag-y"]))
+      .unwrap();
+    tx.commit();
+  }
+
+  let snap = db.snapshot();
+  let (uniq, sec, multi) = snap.entries.indexes();
+
+  let watched_uniq_pfx = uniq.iter_prefix_watch("p-");
+  assert_eq!(
+    watched_uniq_pfx
+      .value()
+      .clone()
+      .map(|r| r.id.as_str())
+      .collect::<Vec<_>>(),
+    alloc::vec!["e-1"]
+  );
+  let mut f_uniq_pfx = watched_uniq_pfx.into_watch().changed();
+
+  let mut f_sec_exact = sec.watch("grp-a").changed();
+  let mut f_sec_pfx = sec.watch_prefix("grp-").changed();
+  let watched_sec_pfx = sec.iter_prefix_watch("grp-");
+  assert_eq!(watched_sec_pfx.value().clone().count(), 1);
+  let mut f_sec_iter_pfx = watched_sec_pfx.into_watch().changed();
+
+  let mut f_multi_exact = multi.watch("tag-x").changed();
+
+  // Disjoint write must not fire any of the five watches.
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("e-3", "q-2", "other", &["tag-y"]))
+      .unwrap();
+    tx.commit();
+  }
+  assert!(!is_ready(&mut f_uniq_pfx));
+  assert!(!is_ready(&mut f_sec_exact));
+  assert!(!is_ready(&mut f_sec_pfx));
+  assert!(!is_ready(&mut f_sec_iter_pfx));
+  assert!(!is_ready(&mut f_multi_exact));
+
+  // Matching write fires all five watches.
+  {
+    let mut tx = db.write();
+    tx.entries
+      .insert(entry("e-1", "p-1", "grp-b", &["tag-z"]))
+      .unwrap();
+    tx.commit();
+  }
+  assert!(is_ready(&mut f_uniq_pfx));
+  assert!(is_ready(&mut f_sec_exact));
+  assert!(is_ready(&mut f_sec_pfx));
+  assert!(is_ready(&mut f_sec_iter_pfx));
+  assert!(is_ready(&mut f_multi_exact));
+
+  // `WatchSet::changed()` resolves immediately when an already-fired watch sits at slot 0 or last.
+  let fresh_snap = db.snapshot();
+  let mut ws_first = WatchSet::new();
+  ws_first.push(snap.entries.watch("e-1")); // already fired
+  ws_first.push(fresh_snap.entries.watch("e-2"));
+  assert!(is_ready(&mut ws_first.changed()));
+
+  let mut ws_last = WatchSet::new();
+  ws_last.push(fresh_snap.entries.watch("e-2"));
+  ws_last.push(snap.entries.watch("e-1")); // already fired
+  assert!(is_ready(&mut ws_last.changed()));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn watch_set_single_nonzero_and_max_duration_blocking_paths() {
+  use core::time::Duration;
+  use std::thread;
+
+  let short = if cfg!(miri) {
+    Duration::from_millis(2)
+  } else {
+    Duration::from_millis(15)
+  };
+
+  // Empty set with non-zero timeout sleeps briefly and returns `false`.
+  assert!(!WatchSet::new().block_wait_timeout(short));
+
+  let db = Arc::new(radex::sync::Radex::<WatchSchema>::default());
+  {
+    let mut tx = db.write();
+    tx.entries.insert(entry("k1", "c1", "g1", &[])).unwrap();
+    tx.entries.insert(entry("k2", "c2", "g2", &[])).unwrap();
+    tx.commit();
+  }
+
+  let snap = db.snapshot();
+
+  // Multi-watch set timing out with non-zero duration returns `false`.
+  let mut quiet_multi = WatchSet::new();
+  quiet_multi.push(snap.entries.watch("k1"));
+  quiet_multi.push(snap.entries.watch("k2"));
+  assert!(!quiet_multi.block_wait_timeout(short));
+
+  // Single-watch `block_wait`, single-watch `block_wait_timeout`, and multi-watch `Duration::MAX`
+  // (`deadline == None` branch) all wake when a background writer commits.
+  let ws_single_block = WatchSet::from(snap.entries.watch("k1"));
+  let ws_single_timeout = WatchSet::from(snap.entries.watch("k1"));
+  let mut ws_max_timeout = WatchSet::new();
+  ws_max_timeout.push(snap.entries.watch("k2"));
+  ws_max_timeout.push(snap.entries.watch("k1"));
+
+  let writer_db = Arc::clone(&db);
+  let handle = thread::spawn(move || {
+    let mut tx = writer_db.write();
+    tx.entries
+      .insert(entry("k1", "c1", "g1-updated", &[]))
+      .unwrap();
+    tx.commit();
+  });
+
+  ws_single_block.block_wait();
+  assert!(ws_single_timeout.block_wait_timeout(Duration::from_secs(5)));
+  assert!(ws_max_timeout.block_wait_timeout(Duration::MAX));
+  handle.join().unwrap();
+
+  // Already-fired single and multi watch sets return immediately.
+  WatchSet::from(snap.entries.watch("k1")).block_wait();
+  assert!(WatchSet::from(snap.entries.watch("k1")).block_wait_timeout(Duration::ZERO));
+  let mut already_multi = WatchSet::new();
+  already_multi.push(db.snapshot().entries.watch("k2"));
+  already_multi.push(snap.entries.watch("k1"));
+  assert!(already_multi.block_wait_timeout(Duration::ZERO));
+}
