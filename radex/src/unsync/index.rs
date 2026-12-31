@@ -8,7 +8,7 @@ use super::{Bucket, BucketedIter, ExactBucketIter, RowIter};
 use crate::{
   Error, KeyExtractor, MultiKeyExtractor, PrimaryKey, QueryKey, TableIndex,
   index::{
-    MultiKeyOp, OwnedKeySet, collect_multi_keys_into, diff_multi_keys_into, extract_owned_key,
+    MultiKeyOp, OwnedKeySet, SmallOwnedKey, collect_multi_keys_into, diff_multi_keys_into,
     index_txn_invalidated,
   },
   key::{cmp_owned_to_key, fill_owned_key, trim_scratch},
@@ -254,14 +254,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>, A: Allocator + Clone> Table
     old: &Row,
     new: &Row,
   ) -> Result<(), Error> {
-    let old_key = extract_owned_key::<Row, E, _>(old, self.trie.allocator());
+    let old_key = SmallOwnedKey::extract::<Row, E>(old, self.trie.allocator());
     match E::extract(new) {
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
       Some(new_key) => {
-        let unchanged = old_key
-          .as_deref()
-          .is_some_and(|ok| cmp_owned_to_key(ok, &*new_key) == Ordering::Equal);
+        let unchanged = old_key.as_ref().is_some_and(|ok| ok.eq_key(&*new_key));
         if unchanged || self.trie.get(&*new_key).is_none() {
           Ok(())
         } else {
@@ -301,14 +299,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>, A: Allocator + Clone> Table
     if txn.invalidated {
       index_txn_invalidated();
     }
-    let old_key = extract_owned_key::<Row, E, _>(old, txn.trie.allocator());
+    let old_key = SmallOwnedKey::extract::<Row, E>(old, txn.trie.allocator());
     match E::extract(new) {
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
       Some(new_key) => {
-        let unchanged = old_key
-          .as_deref()
-          .is_some_and(|ok| cmp_owned_to_key(ok, &*new_key) == Ordering::Equal);
+        let unchanged = old_key.as_ref().is_some_and(|ok| ok.eq_key(&*new_key));
         if unchanged || txn.trie.get(&*new_key).is_none() {
           Ok(())
         } else {

@@ -113,18 +113,85 @@ impl<C, A: Allocator> OwnedKeySet<C, A> {
   }
 }
 
-/// Materializes an optional single extracted key into its owned radix component path and drops the
-/// extractor guard immediately.
-#[inline]
-pub(crate) fn extract_owned_key<Row, E: KeyExtractor<Row>, A: Allocator>(
-  row: &Row,
-  alloc: A,
-) -> Option<Vec<<E::Key as RadixKey>::Owned, A>> {
-  E::extract(row).map(|k| {
-    let mut buf = Vec::new_in(alloc);
-    fill_owned_key(&mut buf, &*k);
-    buf
-  })
+const INLINE_KEY_CAP: usize = 32;
+
+/// Materialized single extracted key kept on the stack for keys up to `INLINE_KEY_CAP` components
+/// and spilling to a heap `Vec` only for longer keys, so `UniqueIndex` update validation avoids
+/// per-update heap allocation while still releasing `E::extract(old)` before `E::extract(new)`.
+pub(crate) struct SmallOwnedKey<C, A: Allocator> {
+  buf: [Option<C>; INLINE_KEY_CAP],
+  len: usize,
+  overflow: Option<Vec<C, A>>,
+}
+
+impl<C, A: Allocator> SmallOwnedKey<C, A> {
+  #[inline]
+  pub(crate) fn extract<Row, E: KeyExtractor<Row>>(row: &Row, alloc: A) -> Option<Self>
+  where
+    E::Key: RadixKey<Owned = C>,
+  {
+    let key = E::extract(row)?;
+    let mut iter = E::Key::components(&*key);
+    let (lo, hi) = iter.size_hint();
+    if lo > INLINE_KEY_CAP {
+      let cap = hi.map_or(lo, |upper| upper.min(lo.saturating_mul(4).max(64)));
+      let mut vec = Vec::with_capacity_in(cap, alloc);
+      vec.extend(iter.map(E::Key::to_owned));
+      return Some(Self {
+        buf: [const { None }; INLINE_KEY_CAP],
+        len: 0,
+        overflow: Some(vec),
+      });
+    }
+    let mut buf = [const { None }; INLINE_KEY_CAP];
+    let mut len = 0;
+    for comp in &mut iter {
+      if len == INLINE_KEY_CAP {
+        let extra = hi.unwrap_or(INLINE_KEY_CAP * 2).max(INLINE_KEY_CAP + 1);
+        let cap = extra.min(INLINE_KEY_CAP * 4);
+        let mut vec = Vec::with_capacity_in(cap, alloc);
+        for slot in &mut buf {
+          if let Some(c) = slot.take() {
+            vec.push(c);
+          }
+        }
+        vec.push(E::Key::to_owned(comp));
+        vec.extend(iter.map(E::Key::to_owned));
+        return Some(Self {
+          buf,
+          len: 0,
+          overflow: Some(vec),
+        });
+      }
+      buf[len] = Some(E::Key::to_owned(comp));
+      len += 1;
+    }
+    Some(Self {
+      buf,
+      len,
+      overflow: None,
+    })
+  }
+
+  #[inline]
+  pub(crate) fn eq_key<K: RadixKey<Owned = C> + ?Sized>(&self, walked: &K) -> bool {
+    if let Some(vec) = &self.overflow {
+      return cmp_owned_to_key(vec, walked) == Ordering::Equal;
+    }
+    let mut si = self.buf[..self.len].iter();
+    let mut wi = K::components(walked);
+    loop {
+      match (si.next(), wi.next()) {
+        (Some(Some(s)), Some(w)) => {
+          if K::compare(s, w) != Ordering::Equal {
+            return false;
+          }
+        }
+        (None, None) => return true,
+        _ => return false,
+      }
+    }
+  }
 }
 
 /// Collects all extracted multi-index keys into a reusable deduplicated flat owned component
@@ -948,14 +1015,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>, A: Allocator + Clone> Table
     old: &Row,
     new: &Row,
   ) -> Result<(), Error> {
-    let old_key = extract_owned_key::<Row, E, _>(old, self.trie.allocator());
+    let old_key = SmallOwnedKey::extract::<Row, E>(old, self.trie.allocator());
     match E::extract(new) {
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
       Some(new_key) => {
-        let unchanged = old_key
-          .as_deref()
-          .is_some_and(|ok| cmp_owned_to_key(ok, &*new_key) == Ordering::Equal);
+        let unchanged = old_key.as_ref().is_some_and(|ok| ok.eq_key(&*new_key));
         if unchanged || self.trie.get(&*new_key).is_none() {
           Ok(())
         } else {
@@ -995,14 +1060,12 @@ impl<Row, Pk: PrimaryKey<Row>, E: KeyExtractor<Row>, A: Allocator + Clone> Table
     if txn.invalidated {
       index_txn_invalidated();
     }
-    let old_key = extract_owned_key::<Row, E, _>(old, txn.trie.allocator());
+    let old_key = SmallOwnedKey::extract::<Row, E>(old, txn.trie.allocator());
     match E::extract(new) {
       None if E::ALLOW_MISSING => Ok(()),
       None => Err(Error::missing_key(E::NAME)),
       Some(new_key) => {
-        let unchanged = old_key
-          .as_deref()
-          .is_some_and(|ok| cmp_owned_to_key(ok, &*new_key) == Ordering::Equal);
+        let unchanged = old_key.as_ref().is_some_and(|ok| ok.eq_key(&*new_key));
         if unchanged || txn.trie.get(&*new_key).is_none() {
           Ok(())
         } else {
