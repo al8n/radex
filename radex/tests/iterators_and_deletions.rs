@@ -2059,3 +2059,97 @@ fn into_iterator_and_table_txn_last_sync_and_unsync() {
     .is_err()
   );
 }
+
+#[test]
+fn bucketed_iter_mixed_single_small_and_tree_tiers_forward_and_reverse() {
+  macro_rules! check_mixed_tiers {
+    ($table_ty:ty) => {{
+      let mut tx = <$table_ty>::new().txn();
+      // g0: Single (1), g1: Small (3), g2: Single (1), g3: Tree (70 > 64), g4: Single (1).
+      tx.insert(item("id-000", "", "g0", &[])).unwrap();
+      for i in 1..=3 {
+        tx.insert(item(&alloc::format!("id-{i:03}"), "", "g1", &[]))
+          .unwrap();
+      }
+      tx.insert(item("id-010", "", "g2", &[])).unwrap();
+      for i in 100..170 {
+        tx.insert(item(&alloc::format!("id-{i:03}"), "", "g3", &[]))
+          .unwrap();
+      }
+      tx.insert(item("id-999", "", "g4", &[])).unwrap();
+      let snap = tx.commit();
+      let sec = snap.indexes();
+
+      let mut expected: Vec<String> = Vec::with_capacity(76);
+      expected.push(String::from("id-000"));
+      for i in 1..=3 {
+        expected.push(alloc::format!("id-{i:03}"));
+      }
+      expected.push(String::from("id-010"));
+      for i in 100..170 {
+        expected.push(alloc::format!("id-{i:03}"));
+      }
+      expected.push(String::from("id-999"));
+      let mut expected_rev = expected.clone();
+      expected_rev.reverse();
+
+      // Forward and reverse full traversal via `iter`, `iter_prefix`, and `iter_lower_bound`.
+      let fwd: Vec<String> = sec.iter().map(|r| r.id.clone()).collect();
+      assert_eq!(fwd, expected);
+      let rev: Vec<String> = sec.iter_rev().map(|r| r.id.clone()).collect();
+      assert_eq!(rev, expected_rev);
+
+      let pfx_fwd: Vec<String> = sec.iter_prefix("g").map(|r| r.id.clone()).collect();
+      assert_eq!(pfx_fwd, expected);
+      let pfx_rev: Vec<String> = sec.iter_prefix_rev("g").map(|r| r.id.clone()).collect();
+      assert_eq!(pfx_rev, expected_rev);
+
+      let lb_fwd: Vec<String> = sec.iter_lower_bound("g1").map(|r| r.id.clone()).collect();
+      assert_eq!(lb_fwd, &expected[1..]);
+      let rlb_rev: Vec<String> = sec
+        .iter_reverse_lower_bound("g3")
+        .map(|r| r.id.clone())
+        .collect();
+      assert_eq!(rlb_rev, &expected_rev[1..]);
+
+      // Mid-iteration checks across Single -> Small -> Single -> Tree -> Single boundaries.
+      let mut it = sec.iter_prefix("g");
+      // Step past Single ("g0"), leaving `current == None`.
+      assert_eq!(it.next().map(|r| r.id.as_str()), Some("id-000"));
+      assert_eq!(it.clone().count(), 75);
+      assert_eq!(it.clone().last().map(|r| r.id.as_str()), Some("id-999"));
+      // Step into Small ("g1"), leaving 2 rows in `current`.
+      assert_eq!(it.next().map(|r| r.id.as_str()), Some("id-001"));
+      let (lo, hi) = it.size_hint();
+      assert!(lo >= 2 && hi.is_none());
+      assert_eq!(it.clone().count(), 74);
+      // Step through rest of Small ("g1") + Single ("g2") + first row of Tree ("g3").
+      assert_eq!(it.next().map(|r| r.id.as_str()), Some("id-002"));
+      assert_eq!(it.next().map(|r| r.id.as_str()), Some("id-003"));
+      assert_eq!(it.next().map(|r| r.id.as_str()), Some("id-010"));
+      assert_eq!(it.next().map(|r| r.id.as_str()), Some("id-100"));
+      assert_eq!(it.clone().count(), 70);
+      assert_eq!(it.clone().fold(0usize, |acc, _| acc + 1), 70);
+      // Exhaust remaining rows and verify fusion.
+      let rest: Vec<String> = it.by_ref().map(|r| r.id.clone()).collect();
+      assert_eq!(rest, &expected[6..]);
+      assert!(it.next().is_none());
+      assert!(it.next().is_none());
+
+      // Reverse step past trailing Single ("g4") into Tree ("g3").
+      let mut rit = sec.iter_prefix_rev("g");
+      assert_eq!(rit.next().map(|r| r.id.as_str()), Some("id-999"));
+      assert_eq!(rit.clone().count(), 75);
+      assert_eq!(rit.next().map(|r| r.id.as_str()), Some("id-169"));
+      assert_eq!(rit.clone().count(), 74);
+      assert_eq!(rit.clone().last().map(|r| r.id.as_str()), Some("id-000"));
+      let rrest: Vec<String> = rit.by_ref().map(|r| r.id.clone()).collect();
+      assert_eq!(rrest, &expected_rev[2..]);
+      assert!(rit.next().is_none());
+      assert!(rit.next().is_none());
+    }};
+  }
+
+  check_mixed_tiers!(Table<ItemRow, ItemId, SecondaryIndex<ItemRow, ByGroup>>);
+  check_mixed_tiers!(unsync::Table<ItemRow, ItemId, unsync::SecondaryIndex<ItemRow, ByGroup>>);
+}

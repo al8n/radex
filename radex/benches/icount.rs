@@ -509,6 +509,24 @@ mod driver {
   }
 
   #[inline(never)]
+  fn step_secondary_index_iter_prefix_rev(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap.services.indexes().1.iter_prefix_rev(black_box("us-")) {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn step_multi_index_iter_prefix(snap: &ServiceSchema) -> u64 {
+    let mut acc = 0u64;
+    for row in snap.services.indexes().2.iter_prefix(black_box("tier:")) {
+      acc = acc.wrapping_add(row.generation);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
   fn step_txn_insert_primary(base: &PrimaryOnlySchema, batch: &[Order; 8]) -> u64 {
     let mut tx = base.begin();
     for &row in batch {
@@ -710,6 +728,20 @@ mod driver {
     step_query_secondary_prefix(snap)
   }
 
+  fn run_secondary_index_iter_prefix_rev(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_secondary_index_iter_prefix_rev(snap)
+  }
+
+  fn run_multi_index_iter_prefix(f: &Fixture) -> u64 {
+    let Fixture::Services(snap) = f else {
+      unreachable!("fixture matches case");
+    };
+    step_multi_index_iter_prefix(snap)
+  }
+
   fn run_txn_insert_primary(f: &Fixture) -> u64 {
     let Fixture::TxnPrimary { base, batch } = f else {
       unreachable!("fixture matches case");
@@ -780,6 +812,18 @@ mod driver {
       expect_zero_alloc: false,
       build: build_services_1024,
       run: run_query_secondary_prefix,
+    },
+    Case {
+      name: "secondary_index_iter_prefix_rev",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_secondary_index_iter_prefix_rev,
+    },
+    Case {
+      name: "multi_index_iter_prefix",
+      expect_zero_alloc: false,
+      build: build_services_1024,
+      run: run_multi_index_iter_prefix,
     },
     Case {
       name: "txn_insert_primary",
