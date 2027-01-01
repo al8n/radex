@@ -17,7 +17,7 @@ proc-macro2 = "1"
 quote = "1"
 radex-derive = { version = "0.2", path = "radex-derive" }
 sdd = "4"
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
 
 [profile.bench]
