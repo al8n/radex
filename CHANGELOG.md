@@ -42,6 +42,8 @@ All notable changes to this project will be documented in this file.
   pre-sizing the replacement vector in a single pass.
 - Switched index-free `TableTxn::remove_where` exact-node deletions to `iradix 0.5`'s
   non-cloning `delete_exact`.
+- A key of a secondary or multi index stays the one that was stored first, as in the maps of the
+  standard library. Before, a later row with an equal key could put its own in the place.
 
 ## [0.1.0]
 
