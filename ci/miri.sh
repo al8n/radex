@@ -43,9 +43,9 @@ if [ "$(uname)" = "Linux" ]; then
   fi
 fi
 
-rustup toolchain install nightly --component miri --component rust-src || exit 1
+rustup toolchain install nightly --no-self-update --component miri --component rust-src || exit 1
 rustup override set nightly || exit 1
-python3 ci/miri_run.py --selftest || exit 1
+python3 -B ci/miri_run.py --selftest || exit 1
 
 failed=()
 summary=()
@@ -53,7 +53,7 @@ summary=()
 for target in "$@"; do
   start_s="$(date +%s)"
   echo "::group::miri ${model} ${target}"
-  if cargo miri setup --target "$target" && python3 ci/miri_run.py --package radex --target "$target"; then
+  if cargo miri setup --target "$target" && python3 -B ci/miri_run.py --package radex --target "$target"; then
     rc=0
   else
     rc=$?

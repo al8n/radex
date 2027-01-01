@@ -7,10 +7,11 @@ name: Benchmarks
 #   icount           dual-arch Linux (x86_64 + aarch64): single-CGU shared-lock Valgrind Callgrind
 #                    (`Ir, Dr, Dw, D1mr, DLmr, Bc, Bcm`) via two-point k1/k2 differencing plus
 #                    exact zero-noise allocation counts across all 9 `radex` workloads
-#   ab               dual-arch Linux (x86_64 + aarch64): same-runner alternating ABBA Criterion
-#                    comparison across `radex_bench` and `sdd_vs_arc_swap`, optional A/A noise control
-#                    (`control=true`) and binary SHA-256 + `llvm-nm`/`llvm-objdump` capture
-#                    (`disasm=true`), plus a head-only `sdd` vs `arc-swap` contender table
+#   ab               dual-arch Linux (x86_64 + aarch64), on `push: main` and `workflow_dispatch`:
+#                    same-runner alternating ABBA Criterion comparison across `radex_bench` and
+#                    `sdd_vs_arc_swap`, optional A/A noise control (`control=true`) and binary
+#                    SHA-256 + `llvm-nm`/`llvm-objdump` capture (`disasm=true`), plus a head-only
+#                    `sdd` vs `arc-swap` contender table
 #   matrix-dispatch  5 platforms (Linux/macOS/Windows, x86_64 + aarch64) when `matrix=true`
 #   matrix-summary   cross-platform overview table, combined CSV, and JSON for `matrix-dispatch`
 
@@ -135,19 +136,14 @@ jobs:
           "$py" -B ci/bench/icount_run.py --selftest
           "$py" -B ci/bench/summarize_matrix.py --selftest
 
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-bench-check-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-bench-check-
-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-check-${{ matrix.label }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Compile all benchmarks
         env:
@@ -236,12 +232,24 @@ jobs:
           fi
 
       - name: Cache cargo registry
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-icount-reg-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-icount-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-icount-reg-
+
+      - name: Restore cargo registry cache
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-icount-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-icount-reg-
 
@@ -302,7 +310,7 @@ jobs:
   # ── Job 3: same-runner alternating ABBA Criterion comparison (dual-arch Linux) ──────────────
   ab:
     name: ab (${{ matrix.label }})
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -384,12 +392,24 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Cache cargo registry
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-ab-reg-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ab-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ab-reg-
+
+      - name: Restore cargo registry cache
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-ab-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ab-reg-
 
@@ -567,12 +587,24 @@ jobs:
           rustc --version
 
       - name: Cache cargo registry
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-matrix-reg-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-matrix-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-matrix-reg-
+
+      - name: Restore cargo registry cache
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-matrix-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-matrix-reg-
 
