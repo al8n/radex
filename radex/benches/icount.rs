@@ -21,7 +21,9 @@ mod driver {
 
   use radex::{
     CheapClone, KeyExtractor, MultiIndex, MultiKeyExtractor, PrimaryKey, Schema, SecondaryIndex,
-    Table, TableTxn, UniqueIndex, sync::Radex, unsync,
+    Table, TableTxn, UniqueIndex,
+    sync::{Radex, Reader},
+    unsync,
   };
 
   const WARMUP_ITERS: usize = 8;
@@ -454,10 +456,10 @@ mod driver {
   }
 
   #[inline(never)]
-  fn step_snapshot_read_get(db: &Radex<PrimaryOnlySchema>, keys: &[u64; 16]) -> u64 {
+  fn step_snapshot_read_get(reader: &mut Reader<PrimaryOnlySchema>, keys: &[u64; 16]) -> u64 {
     let mut acc = 0u64;
     for key in keys {
-      let snap = db.read();
+      let snap = reader.read();
       if let Some(order) = snap.orders.get(black_box(key)) {
         acc = acc.wrapping_add(order.price);
       }
@@ -586,7 +588,7 @@ mod driver {
   /// Immutable per-case state built once before any warmup, measurement window, or counted loop.
   enum Fixture {
     Snapshot {
-      db: Radex<PrimaryOnlySchema>,
+      reader: Reader<PrimaryOnlySchema>,
       keys: [u64; 16],
     },
     UnsyncSnapshot {
@@ -620,8 +622,11 @@ mod driver {
   }
 
   fn build_snapshot_read_get() -> Fixture {
+    let db = Radex::new(build_primary_schema(1_024));
+    let mut reader = db.reader();
+    black_box(reader.read().version());
     Fixture::Snapshot {
-      db: Radex::new(build_primary_schema(1_024)),
+      reader,
       keys: random_keys(0x1C00_0001),
     }
   }
@@ -675,49 +680,49 @@ mod driver {
     Fixture::Churn(build_churn_schema(256))
   }
 
-  fn run_snapshot_read_get(f: &Fixture) -> u64 {
-    let Fixture::Snapshot { db, keys } = f else {
+  fn run_snapshot_read_get(f: &mut Fixture) -> u64 {
+    let Fixture::Snapshot { reader, keys } = f else {
       unreachable!("fixture matches case");
     };
-    step_snapshot_read_get(db, keys)
+    step_snapshot_read_get(reader, keys)
   }
 
-  fn run_unsync_snapshot_get(f: &Fixture) -> u64 {
+  fn run_unsync_snapshot_get(f: &mut Fixture) -> u64 {
     let Fixture::UnsyncSnapshot { db, keys } = f else {
       unreachable!("fixture matches case");
     };
     step_unsync_snapshot_get(db, keys)
   }
 
-  fn run_query_primary_prefix(f: &Fixture) -> u64 {
+  fn run_query_primary_prefix(f: &mut Fixture) -> u64 {
     let Fixture::Services(snap) = f else {
       unreachable!("fixture matches case");
     };
     step_query_primary_prefix(snap)
   }
 
-  fn run_query_secondary_exact(f: &Fixture) -> u64 {
+  fn run_query_secondary_exact(f: &mut Fixture) -> u64 {
     let Fixture::Services(snap) = f else {
       unreachable!("fixture matches case");
     };
     step_query_secondary_exact(snap)
   }
 
-  fn run_query_secondary_prefix(f: &Fixture) -> u64 {
+  fn run_query_secondary_prefix(f: &mut Fixture) -> u64 {
     let Fixture::Services(snap) = f else {
       unreachable!("fixture matches case");
     };
     step_query_secondary_prefix(snap)
   }
 
-  fn run_txn_insert_primary(f: &Fixture) -> u64 {
+  fn run_txn_insert_primary(f: &mut Fixture) -> u64 {
     let Fixture::TxnPrimary { base, batch } = f else {
       unreachable!("fixture matches case");
     };
     step_txn_insert_primary(base, batch)
   }
 
-  fn run_txn_insert_multi_index(f: &Fixture) -> u64 {
+  fn run_txn_insert_multi_index(f: &mut Fixture) -> u64 {
     let Fixture::TxnMulti {
       base,
       inserts,
@@ -729,14 +734,14 @@ mod driver {
     step_txn_insert_multi_index(base, inserts, updates)
   }
 
-  fn run_clean_validation_reject(f: &Fixture) -> u64 {
+  fn run_clean_validation_reject(f: &mut Fixture) -> u64 {
     let Fixture::Reject { base, dup } = f else {
       unreachable!("fixture matches case");
     };
     step_clean_validation_reject(base, dup)
   }
 
-  fn run_low_cardinality_churn(f: &Fixture) -> u64 {
+  fn run_low_cardinality_churn(f: &mut Fixture) -> u64 {
     let Fixture::Churn(base) = f else {
       unreachable!("fixture matches case");
     };
@@ -747,7 +752,7 @@ mod driver {
     name: &'static str,
     expect_zero_alloc: bool,
     build: fn() -> Fixture,
-    run: fn(&Fixture) -> u64,
+    run: fn(&mut Fixture) -> u64,
   }
 
   const CASES: &[Case] = &[
@@ -816,9 +821,9 @@ mod driver {
 
   fn check_cases() {
     for case in CASES {
-      let fixture = (case.build)();
-      let first = (case.run)(black_box(&fixture));
-      let second = (case.run)(black_box(&fixture));
+      let mut fixture = (case.build)();
+      let first = (case.run)(black_box(&mut fixture));
+      let second = (case.run)(black_box(&mut fixture));
       if first == 0 || first != second {
         eprintln!(
           "icount check failed for `{}`: checksums ({first:#x}, {second:#x}) must be deterministic and non-zero",
@@ -836,12 +841,12 @@ mod driver {
     let mut observed_alloc = false;
 
     for case in CASES {
-      let fixture = (case.build)();
+      let mut fixture = (case.build)();
       for _ in 0..WARMUP_ITERS {
-        black_box((case.run)(black_box(&fixture)));
+        black_box((case.run)(black_box(&mut fixture)));
       }
-      let (sum1, stats1) = measure_alloc(|| (case.run)(black_box(&fixture)));
-      let (sum2, stats2) = measure_alloc(|| (case.run)(black_box(&fixture)));
+      let (sum1, stats1) = measure_alloc(|| (case.run)(black_box(&mut fixture)));
+      let (sum2, stats2) = measure_alloc(|| (case.run)(black_box(&mut fixture)));
       if sum1 == 0 || sum1 != sum2 {
         eprintln!(
           "icount alloc check failed for `{}`: checksum ({sum1:#x}, {sum2:#x}) must be deterministic and non-zero",
@@ -894,11 +899,11 @@ mod driver {
     println!("{{");
     println!("  \"cases\": {{");
     for (idx, case) in targets.iter().enumerate() {
-      let fixture = (case.build)();
+      let mut fixture = (case.build)();
       for _ in 0..WARMUP_ITERS {
-        black_box((case.run)(black_box(&fixture)));
+        black_box((case.run)(black_box(&mut fixture)));
       }
-      let (_, stats) = measure_alloc(|| (case.run)(black_box(&fixture)));
+      let (_, stats) = measure_alloc(|| (case.run)(black_box(&mut fixture)));
       let comma = if idx + 1 < targets.len() { "," } else { "" };
       println!(
         "    \"{}\": {{\"alloc_count\": {}, \"alloc_bytes\": {}, \"peak_bytes\": {}}}{comma}",
@@ -911,13 +916,13 @@ mod driver {
 
   fn run_counted(name: &str, iters: usize) {
     let case = find_case(name);
-    let fixture = (case.build)();
+    let mut fixture = (case.build)();
     for _ in 0..WARMUP_ITERS {
-      black_box((case.run)(black_box(&fixture)));
+      black_box((case.run)(black_box(&mut fixture)));
     }
     let mut checksum = 0u64;
     for _ in 0..iters {
-      checksum = checksum.wrapping_add(black_box((case.run)(black_box(&fixture))));
+      checksum = checksum.wrapping_add(black_box((case.run)(black_box(&mut fixture))));
     }
     black_box(checksum);
     // Fixed-width formatting keeps stdout length identical across k1 and k2 runs.

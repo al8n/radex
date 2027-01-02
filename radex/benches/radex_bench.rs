@@ -4,7 +4,7 @@
 //! storage, bucket, validation, and MVCC snapshot-holder implementations:
 //!
 //! 1. `snapshot_read_st` & `snapshot_read_mt`: single-threaded and 1/4/8-thread concurrent
-//!    `db.read()` + primary point lookup (directly exercises snapshot-holder contention).
+//!    `reader.read()` + primary point lookup (directly exercises snapshot-holder contention).
 //! 2. `txn_insert_primary` & `txn_insert_multi_index`: primary-only and unique + secondary +
 //!    multi-index batch inserts, updates, and clean-table validation rejection.
 //! 3. `low_cardinality_secondary_churn`: insert/delete COW cycles on a shared low-cardinality
@@ -468,6 +468,8 @@ mod bench_impl {
 
       handles.push(thread::spawn(move || {
         let mut guard = PanicSignalGuard::new(&sync);
+        let mut reader = db.reader();
+        let _ = reader.read();
         let mut local_epoch = 0u64;
         loop {
           let iters = {
@@ -490,7 +492,7 @@ mod bench_impl {
           let mut acc = 0u64;
           for step in 0..total_ops {
             let key = keys[((step as usize).wrapping_add(offset)) & (PROBE_LEN - 1)];
-            let snap = db.read();
+            let snap = reader.read();
             if let Some(order) = snap.orders.get(&key) {
               acc = acc.wrapping_add(order.price);
             }
@@ -512,7 +514,7 @@ mod bench_impl {
     handles
   }
 
-  /// Persistent reader pool so multi-threaded benchmarks measure concurrent `db.read()` + lookup
+  /// Persistent reader pool so multi-threaded benchmarks measure concurrent `reader.read()` + lookup
   /// contention rather than OS thread spawn/join overhead.
   struct ReaderPool {
     sync: Arc<PoolSync>,
@@ -615,6 +617,8 @@ mod bench_impl {
   pub fn bench_snapshot_read_st(c: &mut Criterion) {
     let schema = build_primary_schema(4_096);
     let sync_db = Radex::new(schema.clone());
+    let mut reader = sync_db.reader();
+    let _ = reader.read();
     let unsync_db = unsync::Radex::new(schema);
     let keys = deterministic_u64_probes(0xA11C_E001, 4_096);
 
@@ -622,7 +626,7 @@ mod bench_impl {
     group.throughput(Throughput::Elements(1));
 
     group.bench_function("read_only", |b| {
-      b.iter(|| black_box(sync_db.read()));
+      b.iter(|| black_box(reader.read()));
     });
 
     let mut cursor = 0usize;
@@ -630,7 +634,7 @@ mod bench_impl {
       b.iter(|| {
         let key = keys[cursor & (PROBE_LEN - 1)];
         cursor = cursor.wrapping_add(1);
-        let snap = sync_db.read();
+        let snap = reader.read();
         black_box(snap.orders.get(black_box(&key)).map(|o| o.price))
       });
     });
