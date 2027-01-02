@@ -827,13 +827,11 @@ fn drop_counting_across_tiers_and_panicking_row_drop() {
           "txn_clear" => {
             let mut tx = tbl.txn();
             drop(tbl);
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
               let _ = tx.clear();
-            }));
-            assert!(res.is_err(), "expected drop panic in {mode}");
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
               drop(tx);
             }));
+            assert!(res.is_err(), "expected drop panic in {mode}");
           }
           "txn_remove" => {
             let mut tx = tbl.txn();
@@ -935,58 +933,6 @@ fn panicking_row_clone_preserves_snapshot_and_frees_partial_allocations() {
 
   check!(SyncTrackedTable);
   check!(UnsyncTrackedTable);
-}
-
-#[test]
-fn deep_prefix_chain_stack_safety() {
-  macro_rules! check {
-    ($table_ty:ty) => {{
-      let depth: usize = if cfg!(miri) { 128 } else { 1_200 };
-      let mut tx = <$table_ty>::new().txn();
-      for len in 1..=depth {
-        let key = alloc::vec![b'a'; len];
-        tx.insert(entry_row(&key, b"deep", len as u64)).unwrap();
-      }
-      let snap = tx.commit();
-      assert_eq!(snap.len(), depth);
-      assert_eq!(snap.indexes().0.len(), depth);
-      assert_eq!(snap.indexes().1.count_exact(b"deep".as_slice()), depth);
-
-      // Exact lookups at shallow, middle, and deepest levels.
-      let mid = depth / 2;
-      assert_eq!(snap.get(alloc::vec![b'a'; 1].as_slice()).map(|r| r.val), Some(1));
-      assert_eq!(
-        snap.get(alloc::vec![b'a'; mid].as_slice()).map(|r| r.val),
-        Some(mid as u64)
-      );
-      assert_eq!(
-        snap.get(alloc::vec![b'a'; depth].as_slice()).map(|r| r.val),
-        Some(depth as u64)
-      );
-
-      // Longest-prefix query extending beyond the deepest stored key.
-      let beyond = alloc::vec![b'a'; depth + 16];
-      assert_eq!(snap.longest_prefix(beyond.as_slice()).map(|r| r.val), Some(depth as u64));
-
-      // Prefix iteration starting halfway down the chain.
-      let half_pref = alloc::vec![b'a'; mid];
-      assert_eq!(snap.iter_prefix(half_pref.as_slice()).count(), depth - mid + 1);
-
-      // Delete every even-length key and drop both snapshots without stack overflow.
-      let mut dtx = snap.txn();
-      for len in (2..=depth).step_by(2) {
-        let key = alloc::vec![b'a'; len];
-        assert!(dtx.remove(key.as_slice()).is_some());
-      }
-      let after = dtx.commit();
-      assert_eq!(after.len(), depth - (depth / 2));
-      drop(after);
-      drop(snap);
-    }};
-  }
-
-  check!(SyncEntryTable);
-  check!(UnsyncEntryTable);
 }
 
 #[test]

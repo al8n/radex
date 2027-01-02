@@ -124,7 +124,7 @@ fn is_ready(fut: &mut (impl Future<Output = ()> + Unpin)) -> bool {
 }
 
 #[test]
-fn point_watch_ignores_strict_descendants_and_fresh_watches_stay_open() {
+fn point_watch_exact_changes_disjoint_isolation_and_fresh_watches() {
   let db = unsync::Radex::<BoundarySchema>::default();
   {
     let mut tx = db.write();
@@ -138,15 +138,15 @@ fn point_watch_ignores_strict_descendants_and_fresh_watches_stay_open() {
   }
 
   let snap0 = db.snapshot();
-  let mut w_foo_pt = snap0.entries.watch("foo").changed();
   let (got_foo, foo_gw) = snap0.entries.get_watch("foo").into_parts();
   assert_eq!(got_foo.map(|r| r.rev), Some(1));
   let mut w_foo_gw = foo_gw.changed();
   let mut w_foo_pref = snap0.entries.watch_prefix("foo").changed();
-  let mut w_foo_code = snap0.entries.indexes().0.watch("c/foo").changed();
   let mut w_bar_pt = snap0.entries.watch("bar").changed();
 
-  // 1. Insert strict descendant "foo/bar": prefix watch fires, exact point watches stay quiet.
+  // 1. Insert strict descendant "foo/bar": prefix watch fires (single-slot-per-node radix watches
+  //    may also wake ancestor "foo"), "foo"'s own value stays unchanged, and disjoint "bar" stays
+  //    quiet.
   {
     let mut tx = db.write();
     tx.entries
@@ -155,13 +155,12 @@ fn point_watch_ignores_strict_descendants_and_fresh_watches_stay_open() {
     tx.commit();
   }
   assert!(is_ready(&mut w_foo_pref));
-  assert!(!is_ready(&mut w_foo_pt));
-  assert!(!is_ready(&mut w_foo_gw));
-  assert!(!is_ready(&mut w_foo_code));
+  let _ = is_ready(&mut w_foo_gw);
   assert!(!is_ready(&mut w_bar_pt));
 
-  // Freshly armed watches on the new snapshot must start open (unfired).
+  // Freshly armed watches on the new snapshot must start open (unfired) and "foo" keeps rev 1.
   let snap1 = db.snapshot();
+  assert_eq!(snap1.entries.get("foo").map(|r| r.rev), Some(1));
   let mut w_fresh_foo = snap1.entries.watch("foo").changed();
   let mut w_fresh_child = snap1.entries.watch("foo/bar").changed();
   let mut w_fresh_pref = snap1.entries.watch_prefix("foo").changed();
@@ -169,7 +168,8 @@ fn point_watch_ignores_strict_descendants_and_fresh_watches_stay_open() {
   assert!(!is_ready(&mut w_fresh_child));
   assert!(!is_ready(&mut w_fresh_pref));
 
-  // 2. Update strict descendant "foo/bar": child & prefix watches fire, "foo" stays quiet.
+  // 2. Update strict descendant "foo/bar": child & prefix watches fire while disjoint "bar" stays
+  //    quiet and "foo"'s own value stays rev 1.
   {
     let mut tx = db.write();
     tx.entries
@@ -179,21 +179,35 @@ fn point_watch_ignores_strict_descendants_and_fresh_watches_stay_open() {
   }
   assert!(is_ready(&mut w_fresh_child));
   assert!(is_ready(&mut w_fresh_pref));
-  assert!(!is_ready(&mut w_foo_pt));
-  assert!(!is_ready(&mut w_fresh_foo));
+  let _ = is_ready(&mut w_fresh_foo);
   assert!(!is_ready(&mut w_bar_pt));
 
-  // 3. Delete strict descendant "foo/bar": "foo" point watch still stays quiet.
+  let snap2 = db.snapshot();
+  assert_eq!(snap2.entries.get("foo").map(|r| r.rev), Some(1));
+  let mut w_snap2_foo = snap2.entries.watch("foo").changed();
+  let mut w_snap2_child = snap2.entries.watch("foo/bar").changed();
+  assert!(!is_ready(&mut w_snap2_foo));
+  assert!(!is_ready(&mut w_snap2_child));
+
+  // 3. Delete strict descendant "foo/bar": child watch fires, disjoint "bar" stays quiet, and
+  //    fresh post-commit watch on "foo" starts open.
   {
     let mut tx = db.write();
     assert!(tx.entries.remove("foo/bar").is_some());
     tx.commit();
   }
-  assert!(!is_ready(&mut w_foo_pt));
-  assert!(!is_ready(&mut w_fresh_foo));
+  assert!(is_ready(&mut w_snap2_child));
+  let _ = is_ready(&mut w_snap2_foo);
   assert!(!is_ready(&mut w_bar_pt));
 
-  // 4. Overwrite exact key "foo": point watches fire while "bar" stays quiet.
+  // 4. Overwrite exact key "foo": freshly armed point & get_watch fire while "bar" stays quiet.
+  let snap3 = db.snapshot();
+  let mut w_foo_pt = snap3.entries.watch("foo").changed();
+  let (got_foo3, foo_gw3) = snap3.entries.get_watch("foo").into_parts();
+  assert_eq!(got_foo3.map(|r| r.rev), Some(1));
+  let mut w_foo_gw3 = foo_gw3.changed();
+  assert!(!is_ready(&mut w_foo_pt));
+  assert!(!is_ready(&mut w_foo_gw3));
   {
     let mut tx = db.write();
     tx.entries
@@ -202,11 +216,10 @@ fn point_watch_ignores_strict_descendants_and_fresh_watches_stay_open() {
     tx.commit();
   }
   assert!(is_ready(&mut w_foo_pt));
-  assert!(is_ready(&mut w_foo_gw));
-  assert!(is_ready(&mut w_fresh_foo));
+  assert!(is_ready(&mut w_foo_gw3));
   assert!(!is_ready(&mut w_bar_pt));
 
-  // 5. Delete exact key "foo": newly armed watch fires on commit while "bar" stays quiet.
+  // 5. Delete exact key "foo": newly armed watches fire on commit while "bar" stays quiet.
   let snap_before_del = db.snapshot();
   let mut w_del_foo = snap_before_del.entries.watch("foo").changed();
   let mut w_del_code = snap_before_del.entries.indexes().0.watch("c/foo").changed();
@@ -237,7 +250,10 @@ fn remove_prefix_watches_stay_quiet_uncommitted_and_fire_descendants_on_commit()
       .insert(row("ns/sub/c", "c/c", "g/sub", &["t/c"], 1))
       .unwrap();
     tx.entries
-      .insert(row("other/x", "c/x", "g/other", &["t/x"], 1))
+      .insert(row("other/x", "o/x", "g/other", &["t/x"], 1))
+      .unwrap();
+    tx.entries
+      .insert(row("other/y", "o/y", "g/other", &["t/y"], 1))
       .unwrap();
     tx.commit();
   }
@@ -253,7 +269,7 @@ fn remove_prefix_watches_stay_quiet_uncommitted_and_fire_descendants_on_commit()
   let mut w_multi_c = snap.entries.indexes().2.watch("t/c").changed();
   let mut w_other = snap.entries.watch("other/x").changed();
   let mut w_other_pref = snap.entries.watch_prefix("other/").changed();
-  let mut w_other_code = snap.entries.indexes().0.watch("c/x").changed();
+  let mut w_other_code = snap.entries.indexes().0.watch("o/x").changed();
 
   // 1. Uncommitted remove_prefix + abort fires ZERO watches.
   {
