@@ -338,6 +338,9 @@ fn large_transaction_notifies_all_modified_keys_without_false_positives() {
         .insert(row(&id, &code, "g/keep", &[&tag], 1))
         .unwrap();
     }
+    tx.entries
+      .insert(row("keep/tail", "ck/tail", "g/keep", &["tk/tail"], 1))
+      .unwrap();
     tx.commit();
   }
 
