@@ -366,7 +366,7 @@ fn sync_radex_watch_and_watch_set_fire_after_publish() {
   // Notification fired after publish, so both single Watch and WatchSet resolve immediately.
   watched_pk.into_watch().block_wait();
   assert!(ws.block_wait_timeout(Duration::ZERO));
-  assert_eq!(db.read().orders.get(&1u64).unwrap().symbol, "HYPE-USD");
+  assert_eq!(db.snapshot().orders.get(&1u64).unwrap().symbol, "HYPE-USD");
 }
 
 #[cfg(feature = "derive")]

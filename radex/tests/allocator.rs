@@ -810,7 +810,7 @@ fn derive_schema_and_table_index_with_custom_allocator() {
   });
   alloc.assert_empty();
 
-  // Works end-to-end inside `sync::Radex` with `ReadGuard` and `Snapshot`.
+  // Works end-to-end inside `sync::Radex` with `Reader` and `Snapshot`.
   #[cfg(feature = "std")]
   {
     let sync_alloc = CountingAlloc::default();
@@ -829,10 +829,20 @@ fn derive_schema_and_table_index_with_custom_allocator() {
       let committed = tx.commit();
       assert_eq!(committed.records.get(&42u64).unwrap().code, 4242);
     }
-    let guard = db.read();
-    sync_alloc.assert_same(guard.records.allocator());
-    assert_eq!(guard.records.indexes().code.get(&4242u64).unwrap().id, 42);
-    drop(guard);
+    let mut reader = db.reader();
+    let snap_from_reader = reader.read();
+    sync_alloc.assert_same(snap_from_reader.records.allocator());
+    assert_eq!(
+      snap_from_reader
+        .records
+        .indexes()
+        .code
+        .get(&4242u64)
+        .unwrap()
+        .id,
+      42
+    );
+    reader.release();
 
     let snap = db.snapshot();
     assert_eq!(snap.records.indexes().group.count_exact(&9u64), 1);
