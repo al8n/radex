@@ -997,3 +997,95 @@ fn iradix_05_iter_clone_txn_last_and_borrowed_key_use_only_custom_allocator() {
   drop(table);
   alloc.assert_empty();
 }
+
+#[test]
+fn empty_and_cloned_collections_drop_custom_allocator_handles_cleanly() {
+  macro_rules! check_empty_teardown {
+    ($table_ty:ty, $bare_ty:ty, $uniq_ty:ty, $sec_ty:ty, $multi_ty:ty) => {{
+      let alloc = CountingAlloc::default();
+      assert_eq!(Arc::strong_count(&alloc.counts), 1);
+
+      assert_zero_global_allocs(|| {
+        let bare = <$bare_ty>::new_in(alloc.clone());
+        let bare_clone = bare.clone();
+        assert!(bare.is_empty());
+        assert!(bare_clone.is_empty());
+        assert!(Arc::strong_count(&alloc.counts) >= 3);
+
+        let uniq = <$uniq_ty>::new_in(alloc.clone());
+        let uniq_clone = uniq.clone();
+        let sec = <$sec_ty>::new_in(alloc.clone());
+        let sec_clone = sec.clone();
+        let multi = <$multi_ty>::new_in(alloc.clone());
+        let multi_clone = multi.clone();
+
+        let indexed = <$table_ty>::with_indexes_in(
+          (
+            <$uniq_ty>::new_in(alloc.clone()),
+            <$sec_ty>::new_in(alloc.clone()),
+            <$multi_ty>::new_in(alloc.clone()),
+          ),
+          alloc.clone(),
+        );
+        let indexed_clone = indexed.clone();
+        assert!(indexed.is_empty());
+        assert!(indexed_clone.is_empty());
+        assert!(Arc::strong_count(&alloc.counts) > 4);
+
+        drop(indexed_clone);
+        drop(indexed);
+        drop(multi_clone);
+        drop(multi);
+        drop(sec_clone);
+        drop(sec);
+        drop(uniq_clone);
+        drop(uniq);
+        drop(bare_clone);
+        drop(bare);
+      });
+
+      #[cfg(not(feature = "watch"))]
+      assert_eq!(alloc.alloc_calls(), 0);
+
+      let allocated = alloc.alloc_calls();
+      assert_eq!(alloc.counts.dealloc_calls.load(Relaxed), allocated);
+      assert_eq!(alloc.counts.live_allocs.load(Relaxed), 0);
+      assert_eq!(alloc.counts.live_bytes.load(Relaxed), 0);
+      assert_eq!(Arc::strong_count(&alloc.counts), 1);
+    }};
+  }
+
+  check_empty_teardown!(
+    Table<
+      Record,
+      RecordId,
+      (
+        UniqueIndex<Record, ByCode, CountingAlloc>,
+        SecondaryIndex<Record, ByGroup, CountingAlloc>,
+        MultiIndex<Record, ByTags, CountingAlloc>,
+      ),
+      CountingAlloc,
+    >,
+    Table<Record, RecordId, (), CountingAlloc>,
+    UniqueIndex<Record, ByCode, CountingAlloc>,
+    SecondaryIndex<Record, ByGroup, CountingAlloc>,
+    MultiIndex<Record, ByTags, CountingAlloc>
+  );
+
+  check_empty_teardown!(
+    unsync::Table<
+      Record,
+      RecordId,
+      (
+        unsync::UniqueIndex<Record, ByCode, CountingAlloc>,
+        unsync::SecondaryIndex<Record, ByGroup, CountingAlloc>,
+        unsync::MultiIndex<Record, ByTags, CountingAlloc>,
+      ),
+      CountingAlloc,
+    >,
+    unsync::Table<Record, RecordId, (), CountingAlloc>,
+    unsync::UniqueIndex<Record, ByCode, CountingAlloc>,
+    unsync::SecondaryIndex<Record, ByGroup, CountingAlloc>,
+    unsync::MultiIndex<Record, ByTags, CountingAlloc>
+  );
+}
