@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/radex"
-description = "A typed, lock-free MVCC in-memory multi-index database built on persistent radix tries (iradix) — O(1) snapshots, prefix queries, and reactive watches."
+description = "A typed MVCC in-memory multi-index database built on persistent radix tries (iradix) — a reader waits for nobody while nothing is published, and never for a transaction."
 license.workspace = true
 categories = ["database-implementations", "data-structures", "no-std", "concurrency"]
 keywords = ["memdb", "mvcc", "radix", "in-memory", "database"]
@@ -15,7 +15,7 @@ bench = false
 
 [features]
 default = ["std"]
-std = ["cheap-clone/std", "iradix/std", "dep:sdd"]
+std = ["cheap-clone/std", "iradix/std"]
 alloc = ["cheap-clone/alloc", "iradix/alloc"]
 watch = ["iradix/watch", "radex-derive?/watch"]
 future = ["watch", "iradix/future"]
@@ -27,12 +27,18 @@ derive = ["dep:radex-derive"]
 cheap-clone.workspace = true
 iradix.workspace = true
 radex-derive = { workspace = true, optional = true }
-sdd = { workspace = true, optional = true }
 
 [dev-dependencies]
 arc-swap.workspace = true
 criterion = "0.8"
+sdd.workspace = true
 tokio.workspace = true
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
 
 [package.metadata.docs.rs]
 all-features = true
@@ -44,7 +50,7 @@ harness = false
 required-features = ["std"]
 
 [[bench]]
-name = "sdd_vs_arc_swap"
+name = "root"
 harness = false
 required-features = ["std"]
 

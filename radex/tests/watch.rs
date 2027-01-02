@@ -425,7 +425,8 @@ fn unsync_table_forwards_notifications_to_watch_capable_indexes() {
   // before modifying state, keeping snap1 and its watch slot intact until a fresh writer commits.
   let db2 = unsync::Radex::<MixedSchema>::default();
   let mut w1 = db2.write();
-  let w2 = db2.write();
+  let mut w2 = db2.write();
+  let _ = &mut *w2;
   w1.entries.insert(entry("e-1", "c-1", "g1", &[])).unwrap();
   w1.commit();
 
@@ -581,15 +582,15 @@ fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
     use std::sync::Mutex;
 
     let sdb = radex::sync::Radex::<PanickingNotifySchema>::default();
-    let sold_gen = Arc::clone(&sdb.read().generation);
+    let sold_gen = Arc::clone(&sdb.snapshot().generation);
     let slog = Mutex::new(String::new());
     let sres = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let mut tx = sdb.write();
       tx.entries.insert(entry("e1", "c1", "g1", &[])).unwrap();
       tx.defer(|| {
-        assert_eq!(sdb.read().entries.len(), 1);
+        assert_eq!(sdb.snapshot().entries.len(), 1);
         assert!(
-          !Arc::ptr_eq(&sdb.read().generation, &sold_gen),
+          !Arc::ptr_eq(&sdb.snapshot().generation, &sold_gen),
           "published sync snapshot must replace the old generation before deferred callbacks run"
         );
         // Writer lock must already be released before deferred callbacks execute.
@@ -605,7 +606,7 @@ fn commit_panic_in_notify_still_runs_deferred_and_releases_locks() {
     let spayload = sres.unwrap_err();
     assert_eq!(spayload.downcast_ref::<&str>(), Some(&"notify-boom"));
     assert_eq!(*slog.lock().unwrap(), "ab");
-    assert_eq!(sdb.read().entries.len(), 1);
+    assert_eq!(sdb.snapshot().entries.len(), 1);
     // Writer lock must remain usable without deadlock after panic.
     let mut next_tx = sdb.write();
     next_tx

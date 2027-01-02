@@ -429,8 +429,9 @@ fn sync_single_writer_multi_reader_and_defer() {
     let rdb = Arc::clone(&db);
     let b = Arc::clone(&reader_barrier);
     reader_handles.push(thread::spawn(move || {
-      // Wait-free read while Writer 1 holds the mutex; must see v0 and not k2.
-      let snap = rdb.read();
+      // Concurrent read while Writer 1 holds the mutex; must see v0 and not k2.
+      let mut reader = rdb.reader();
+      let snap = reader.read();
       assert_eq!(snap.primary_tbl.get("k1").unwrap().note, "v0");
       assert!(snap.primary_tbl.get("k2").is_none());
       b.wait();
@@ -467,7 +468,7 @@ fn sync_single_writer_multi_reader_and_defer() {
   // Verify sync::Txn::defer runs in LIFO order after publish and unlock.
   let defer_log_ref = &defer_log;
   w1.defer(|| {
-    assert_eq!(db.read().primary_tbl.get("k1").unwrap().note, "v1");
+    assert_eq!(db.snapshot().primary_tbl.get("k1").unwrap().note, "v1");
     defer_log_ref.lock().unwrap().push('c');
   });
   w1.defer(move || {
@@ -545,7 +546,7 @@ fn defer_runs_remaining_callbacks_on_panic() {
     let payload = sres.unwrap_err();
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"first-boom"));
     assert_eq!(*slog.lock().unwrap(), "abc");
-    assert_eq!(sdb.read().primary_tbl.len(), 1);
+    assert_eq!(sdb.snapshot().primary_tbl.len(), 1);
   }
 }
 
@@ -617,11 +618,12 @@ fn sync_commit_panic_releases_writer_lock_and_discards_deferred() {
   }
 
   let db = radex::sync::Radex::<PanicCommitSchema>::default();
-  db.read().panic_next.store(true, Ordering::SeqCst);
+  db.snapshot().panic_next.store(true, Ordering::SeqCst);
   let ran = Arc::new(AtomicBool::new(false));
   let ran_cb = Arc::clone(&ran);
   let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let mut tx = db.write();
+    let _ = &mut *tx;
     tx.defer(move || ran_cb.store(true, Ordering::SeqCst));
     tx.commit();
   }));
@@ -630,11 +632,15 @@ fn sync_commit_panic_releases_writer_lock_and_discards_deferred() {
     Some(&"pre-publish-commit-boom")
   );
   assert!(!ran.load(Ordering::SeqCst));
-  assert_eq!(db.read().version, 0);
+  assert_eq!(db.snapshot().version, 0);
 
   // Writer mutex was released on unwind; a subsequent commit succeeds cleanly.
-  db.write().commit();
-  assert_eq!(db.read().version, 1);
+  {
+    let mut tx = db.write();
+    let _ = &mut *tx;
+    tx.commit();
+  }
+  assert_eq!(db.snapshot().version, 1);
 }
 
 #[test]
@@ -744,7 +750,9 @@ fn unsync_stale_commit_drops_staged_txn_and_base_before_deferred_captures() {
       // Drop any held borrow before reentrantly committing another writer (for Case 2).
       txn._borrow = None;
       if let Some(other_db) = txn.commit_other.take() {
-        other_db.write().commit();
+        let mut other = other_db.write();
+        let _ = &mut *other;
+        other.commit();
       }
       Self {
         cell: txn.cell,
@@ -769,6 +777,7 @@ fn unsync_stale_commit_drops_staged_txn_and_base_before_deferred_captures() {
   }));
 
   let mut older = db.write();
+  let _ = &mut *older;
   let cap1 = BorrowOnDrop {
     cell: &cell,
     log: &log,
@@ -787,7 +796,11 @@ fn unsync_stale_commit_drops_staged_txn_and_base_before_deferred_captures() {
   });
 
   // Newer writer commits without borrowing `cell`, advancing generation.
-  db.write().commit();
+  {
+    let mut newer = db.write();
+    let _ = &mut *newer;
+    newer.commit();
+  }
   log.borrow_mut().clear();
 
   // Older stale writer's commit must drop `txn` (releasing `RefMut`) before dropping `cap2`/`cap1`,
@@ -1058,7 +1071,7 @@ fn sync_table_phase2_panic_invalidates_txn_and_preserves_committed_state() {
   tx.abort();
   assert!(row1_dropped.load(Ordering::SeqCst));
   assert!(row2_dropped.load(Ordering::SeqCst));
-  assert!(db.read().rows.is_empty());
+  assert!(db.snapshot().rows.is_empty());
 
   // Case 2: Uncaught Phase 2 panic unwinds `tx`, releases writer lock, and leaves db usable.
   let unwind_dropped = Arc::new(AtomicBool::new(false));
@@ -1082,7 +1095,7 @@ fn sync_table_phase2_panic_invalidates_txn_and_preserves_committed_state() {
     Some(&"phase2-extractor-boom")
   );
   assert!(unwind_dropped.load(Ordering::SeqCst));
-  assert!(db.read().rows.is_empty());
+  assert!(db.snapshot().rows.is_empty());
 
   // Follow-up write succeeds cleanly.
   let mut next_tx = db.write();
@@ -1095,7 +1108,7 @@ fn sync_table_phase2_panic_invalidates_txn_and_preserves_committed_state() {
     }))
     .unwrap();
   next_tx.commit();
-  assert_eq!(db.read().rows.len(), 1);
+  assert_eq!(db.snapshot().rows.len(), 1);
 }
 
 #[test]

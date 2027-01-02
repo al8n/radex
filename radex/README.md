@@ -3,7 +3,7 @@
 </div>
 <div align="center">
 
-A typed, lock-free MVCC in-memory multi-index database built on persistent radix tries ([`iradix`](https://github.com/al8n/iradix)) — O(1) snapshots, zero-copy prefix queries, and reactive watches.
+A typed MVCC in-memory multi-index database built on persistent radix tries ([`iradix`](https://github.com/al8n/iradix)) — a reader waits for nobody while nothing is published, and never for a transaction.
 
 [<img alt="github" src="https://img.shields.io/badge/github-al8n/radex-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
 <img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Fradex" height="22">
@@ -21,25 +21,26 @@ A typed, lock-free MVCC in-memory multi-index database built on persistent radix
 
 ## Introduction
 
-`radex` is a strongly typed, lock-free MVCC in-memory multi-index database inspired by HashiCorp's
-[`go-memdb`](https://github.com/hashicorp/go-memdb) and powered by [`iradix`](https://github.com/al8n/iradix).
+`radex` is a strongly typed MVCC in-memory multi-index database inspired by HashiCorp's
+[`go-memdb`](https://github.com/hashicorp/go-memdb) and powered by [`iradix`](https://github.com/al8n/iradix). A reader waits for nobody while nothing is published, and never for a transaction.
 
 Instead of flattening every index key into null-terminated byte slices with runtime reflection and
 `dyn Any` downcasting, `radex` builds directly on `iradix::RadixKey` so schemas, tables, primary
 keys, secondary indexes, and multi-value indexes remain strongly typed and zero-copy on reads.
 
 > **Status:** Core foundation implemented — zero-encoding allocator-aware `Bucket`, two-phase
-> atomic `TableIndex`, ownership-preserving `InsertError`, `QueryKey`, EBR-backed `sync::Radex`
-> (`ReadGuard` + `Snapshot`), single-threaded `unsync::Radex`, reactive watches, custom
+> atomic `TableIndex`, ownership-preserving `InsertError`, `QueryKey`, versioned `sync::Radex`
+> (`Reader` + `Snapshot`), single-threaded `unsync::Radex`, reactive watches, custom
 > `core::alloc::Allocator` support, and `radex-derive` (`#[derive(Schema)]`,
 > `#[derive(TableIndex)]`). Requires Rust 1.100+. APIs are still pre-1.0.
 
 ## Architecture
 
 ```text
-Radex<S>
-├── state: EBR atomic snapshot root   (zero-refcount ReadGuard<'_, S> + O(1) owned Snapshot<S>)
-└── writer: Mutex<()>                 (single active writer; RAII abort on Drop)
+Radex<S> (Clone handle over Arc<Shared<S>>)
+├── number: AtomicU64                 (relaxed version check for per-thread Reader<S>)
+├── current: RwLock<Arc<Version<S>>>  (short read lock for Snapshot<S> & Reader renewal)
+└── writer: Mutex<()> + owner token   (single active writer; panics on same-thread re-entry)
 
 S (user-defined Schema struct)
 ├── users: Table<Arc<User>, UserId, UserIndexes, A = Global>
@@ -64,11 +65,11 @@ S (user-defined Schema struct)
   re-exported `BorrowedKey` / `BorrowedKeyIter`, forwarding `RadixKey` impls (`&K`, `&mut K`,
   `Box<K, A>`, `Arc<K>`, `Rc<K>`, `Cow<'_, K>`), `Clone`/`Debug` iterators, and `IntoIterator`
   across tables and indexes.
-- **Lock-free EBR reads & multi-table atomic transactions.** `sync::Radex::read()` pins the live
-  snapshot in a `ReadGuard<'_, S>` with zero root reference-count atomics for hot short reads;
-  `sync::Radex::snapshot()` returns an `O(1)` owned `Snapshot<S>` for long-lived or cross-`.await`
-  reads. Writes build lazy per-table transactions and publish atomically via
-  **commit → publish → notify**.
+- **Fast per-thread reads & multi-table atomic transactions.** A reader waits for nobody while
+  nothing is published, and never for a transaction: `Radex::reader()` caches its latest
+  `Snapshot<S>` and compares one relaxed version load when quiet, while `Radex::snapshot()` returns
+  an `O(1)` owned `Snapshot<S>`. Old versions are freed immediately when their last holder drops
+  them, under no lock of this crate. Writes publish atomically via **commit → publish → notify**.
 - **Custom `core::alloc::Allocator` support (Rust 1.100+).** `Table`, `Bucket`, `UniqueIndex`,
   `SecondaryIndex`, and `MultiIndex` (`sync` and `unsync`) accept `A: Allocator = Global` with
   `new_in` / `with_indexes_in` and `allocator(&self) -> &A`, propagating custom allocators through
@@ -76,7 +77,7 @@ S (user-defined Schema struct)
 - **Reactive watches (optional).** Reuses `iradix`'s `watch` / `future` (`event-listener` +
   `agnostic-lite`) so watchers wake only after a winning snapshot publication.
 - **`no_std` + `alloc` core.** Core key, index, table, schema, and single-threaded `unsync::Radex`
-  work without `std`; `std` adds lock-free multi-threaded `sync::Radex`.
+  work without `std`; `std` adds multi-threaded `sync::Radex`.
 
 ## Installation
 

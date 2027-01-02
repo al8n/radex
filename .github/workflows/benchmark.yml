@@ -9,9 +9,10 @@ name: Benchmarks
 #                    exact zero-noise allocation counts across all 9 `radex` workloads
 #   ab               dual-arch Linux (x86_64 + aarch64), on `push: main` and `workflow_dispatch`:
 #                    same-runner alternating ABBA Criterion comparison across `radex_bench` and
-#                    `sdd_vs_arc_swap`, optional A/A noise control (`control=true`) and binary
-#                    SHA-256 + `llvm-nm`/`llvm-objdump` capture (`disasm=true`), plus a head-only
-#                    `sdd` vs `arc-swap` contender table
+#                    `root`, optional A/A noise control (`control=true`) and binary SHA-256 +
+#                    `llvm-nm`/`llvm-objdump` capture (`disasm=true`), plus a head-only `root`
+#                    contender table (`reader`, `snapshot`, `sdd_guard`, `arc_swap_guard`,
+#                    `arc_swap_load_full`)
 #   matrix-dispatch  5 platforms (Linux/macOS/Windows, x86_64 + aarch64) when `matrix=true`
 #   matrix-summary   cross-platform overview table, combined CSV, and JSON for `matrix-dispatch`
 
@@ -454,23 +455,23 @@ jobs:
           fi
           cat "$summary_md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run sdd vs arc-swap head-to-head benchmark
+      - name: Run root head-to-head benchmark
         if: ${{ env.AB_FILTER == '' }}
         env:
           LABEL: ${{ matrix.label }}
         run: |
           set -euo pipefail
-          sdd_crit="$RUNNER_TEMP/ab/sdd-vs-arc-swap-criterion"
-          sdd_table="$RUNNER_TEMP/ab/sdd-vs-arc-swap.md"
-          rm -rf "$sdd_crit"
-          mkdir -p "$sdd_crit"
+          root_crit="$RUNNER_TEMP/ab/root-criterion"
+          root_table="$RUNNER_TEMP/ab/root-bench.md"
+          rm -rf "$root_crit"
+          mkdir -p "$root_crit"
           host_triple="$(rustc -vV | awk '/^host:/ && !found {print $2; found=1}')"
           target_rustflags_var="CARGO_TARGET_$(printf '%s' "$host_triple" | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS"
           env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
             "${target_rustflags_var}=-C llvm-args=-align-all-functions=6 -C symbol-mangling-version=v0" \
-            CRITERION_HOME="$sdd_crit" \
-            cargo bench -p radex --target "$host_triple" --bench sdd_vs_arc_swap -- --quick --save-baseline head
-          python3 -B - "$sdd_crit" "$LABEL" "$AB_HOST" <<'PY' | tee "$sdd_table"
+            CRITERION_HOME="$root_crit" \
+            cargo bench -p radex --target "$host_triple" --bench root -- --quick --save-baseline head
+          python3 -B - "$root_crit" "$LABEL" "$AB_HOST" <<'PY' | tee "$root_table"
           import json, os, sys
 
           crit_home, label, host = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -489,34 +490,38 @@ jobs:
                   return f"{ns / 1e3:.2f} us"
               return f"{ns:.2f} ns"
 
-          def fmt_ratio(sdd_ns, other_ns):
-              if sdd_ns is None or other_ns is None or sdd_ns == 0:
+          def fmt_ratio(ours_ns, other_ns):
+              if ours_ns is None or other_ns is None or ours_ns == 0:
                   return "-"
-              ratio = other_ns / sdd_ns
+              ratio = other_ns / ours_ns
               if ratio >= 1.0:
                   return f"{ratio:.2f}x faster"
               return f"{1.0 / ratio:.2f}x slower"
 
-          print(f"\n### sdd vs arc-swap head-to-head ({label} — {host})\n")
-          print("| Benchmark | Median | vs `arc_swap_guard` | vs `arc_swap_load_full` |")
-          print("| --- | ---: | ---: | ---: |")
+          print(f"\n### root head-to-head ({label} — {host})\n")
+          print("| Benchmark | Median | vs `sdd_guard` | vs `arc_swap_guard` | vs `arc_swap_load_full` |")
+          print("| --- | ---: | ---: | ---: | ---: |")
           for name in sorted(rows):
               parts = name.split("/")
+              vs_sdd = "-"
               vs_guard = "-"
               vs_full = "-"
-              if len(parts) >= 2 and parts[1].startswith("sdd_"):
+              if len(parts) >= 2 and parts[1] in ("reader", "snapshot"):
                   suffix = "/" + "/".join(parts[2:]) if len(parts) > 2 else ""
+                  s_key = f"{parts[0]}/sdd_guard{suffix}"
                   g_key = f"{parts[0]}/arc_swap_guard{suffix}"
                   f_key = f"{parts[0]}/arc_swap_load_full{suffix}"
+                  vs_sdd = fmt_ratio(rows[name], rows.get(s_key))
                   vs_guard = fmt_ratio(rows[name], rows.get(g_key))
                   vs_full = fmt_ratio(rows[name], rows.get(f_key))
-              print(f"| `{name}` | {fmt_ns(rows[name])} | {vs_guard} | {vs_full} |")
+              print(f"| `{name}` | {fmt_ns(rows[name])} | {vs_sdd} | {vs_guard} | {vs_full} |")
           PY
-          if ! grep -q '^|' "$sdd_table"; then
-            echo "::error::sdd_vs_arc_swap summary table is empty"
+          if ! grep -q '^|' "$root_table"; then
+            echo "::error::root summary table is empty"
             exit 1
           fi
-          cat "$sdd_table" >> "$GITHUB_STEP_SUMMARY"
+          cat "$root_table" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload A/B artifacts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -527,7 +532,7 @@ jobs:
             ${{ runner.temp }}/ab/ab-results.csv
             ${{ runner.temp }}/ab/ab-results.json
             ${{ runner.temp }}/ab/ab-meta.json
-            ${{ runner.temp }}/ab/sdd-vs-arc-swap.md
+            ${{ runner.temp }}/ab/root-bench.md
             ${{ runner.temp }}/ab/criterion/**/estimates.json
             ${{ runner.temp }}/ab/criterion/**/benchmark.json
           if-no-files-found: warn

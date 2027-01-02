@@ -9,15 +9,22 @@ All notable changes to this project will be documented in this file.
 - Raised MSRV to Rust `1.100` to adopt the stabilized `core::alloc::Allocator` API.
 - Upgraded `iradix` to `0.5`, removed the obsolete `triomphe` feature, and separated independent
   `std` and `alloc` feature tiers.
-- Replaced `arc-swap` with epoch-based reclamation (`sdd 4.x`) inside `radex::sync::Radex` (with
-  zero `sdd` types exposed in `radex`'s public API):
-  - `sync::Radex::read(&self)` now returns `ReadGuard<'_, S>` (`!Send + !Sync`, zero root
-    refcount atomics on hot short reads).
-  - Added `sync::Radex::snapshot(&self) -> Snapshot<S>` (`O(1)` owned snapshot, `Send + Sync`
-    when `S: Send + Sync`, for long-lived and cross-`.await` reads).
-  - `sync::Txn::commit(self)` now returns `Snapshot<S>`.
-  - `sync::Radex::{new, Default}` and `sync::Txn::commit` now require `S: Send + 'static` for
-    deferred cross-thread epoch reclamation.
+- Replaced `sdd` epoch-based reclamation with an `Arc`/`RwLock`-backed versioned root in
+  `radex::sync` (zero `unsafe` code, no `sdd` runtime dependency) and gave `radex::unsync` the
+  same handle shape (`Rc`/`RefCell`/`Cell`):
+  - `Radex<S>` (`sync` and `unsync`) is now a cheaply `Clone` handle; `unsync::Radex::new` is no
+    longer `const` and no longer requires `S: Clone`; `sync::Radex::{new, Default}` and
+    `sync::Txn::commit` no longer require `S: Send + 'static`.
+  - Removed `sync::Radex::read` and `sync::ReadGuard`; added `Radex::reader() -> Reader<S>`
+    (`Reader::read(&mut self) -> &Snapshot<S>`, `Reader::release(&mut self)`) in both halves.
+  - `unsync::Radex::snapshot()` and `unsync::Txn::commit()` now return `unsync::Snapshot<S>`
+    (with `version() -> u64` in both halves); `Txn::base()` now returns `&Snapshot<S>`.
+  - `sync::Radex::write()` now panics instead of deadlocking when called twice on the same thread;
+    added `sync::Radex::try_write() -> Option<Txn<'_, S>>`.
+  - Added `unsync::Txn::try_commit(self) -> Result<Snapshot<S>, Stale>` and `unsync::Stale`.
+  - Untouched transactions (never mutably dereferenced) no longer publish, advance the version
+    number, or become/make overlapping `unsync` transactions stale while still running deferred
+    callbacks.
 
 ### Added
 
@@ -34,7 +41,9 @@ All notable changes to this project will be documented in this file.
   iterator methods across `RowIter`, `BucketedIter`, `ExactBucketIter`, and `BucketIter`, added
   `TableTxn::last()`, and implemented `IntoIterator` for `&Table`, `&TableTxn`, `&UniqueIndex`,
   `&SecondaryIndex`, and `&MultiIndex` (both `sync` and `unsync`).
-- Added a head-to-head `sdd` vs `arc-swap` multi-threaded Criterion benchmark (`sdd_vs_arc_swap`).
+- Replaced `sdd_vs_arc_swap` with the `root` Criterion benchmark comparing `reader`, `snapshot`,
+  `sdd_guard`, `arc_swap_guard`, and `arc_swap_load_full` across quiet, continuous-writer,
+  1 kHz-writer, and first-read-after-publish workloads.
 
 ### Changed
 
