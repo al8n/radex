@@ -11,7 +11,7 @@ pipeline for Rust repositories.
 | --- | --- | --- | --- |
 | `bench-check` | Linux x86_64, Linux aarch64, macOS aarch64, Windows x86_64 | `push`, `pull_request`, `workflow_dispatch` | Fail-fast script syntax & Python `--selftest` before compiling, then compiles all benches with `-Dwarnings`, runs Criterion `--benches -- --test` smoke, and verifies `icount --list`, `--check`, and `--alloc --check`. |
 | `icount` | Linux x86_64, Linux aarch64 | `push` (`--self`), `pull_request` (vs merge-base, `--self` fallback if base predates unified `icount`), `workflow_dispatch` | **Primary regression gate.** Single-CGU (`CARGO_PROFILE_BENCH_CODEGEN_UNITS=1`), 64-byte aligned, shared-`Cargo.lock` build of both sides. Captures Valgrind Callgrind (`Ir`, `Dr`, `Dw`, `D1mr`, `DLmr`, `Bc`, `Bcm`) via two-point `k1`/`k2` differencing plus zero-noise allocation counts (`alloc_count`, `alloc_bytes`, `peak_bytes`). |
-| `ab` | Linux x86_64, Linux aarch64 | `pull_request`, `workflow_dispatch` | Same-runner alternating ABBA Criterion comparison across `radex_bench` and `sdd_vs_arc_swap` plus a head-only `sdd` vs `arc-swap` contender table (head-only fallback when base lacks common bench targets). Supports `control=true` (`base -> head1 -> head2` A/A noise band) and `disasm=true` (SHA-256 verification + `llvm-nm` + `llvm-objdump`). |
+| `ab` | Linux x86_64, Linux aarch64 | `push: main`, `workflow_dispatch` | Same-runner alternating ABBA Criterion comparison across `radex_bench` and `root` plus a head-only `root` contender table (`reader`, `snapshot`, `sdd_guard`, `arc_swap_guard`, `arc_swap_load_full`) (head-only fallback when base lacks common bench targets). Supports `control=true` (`base -> head1 -> head2` A/A noise band) and `disasm=true` (SHA-256 verification + `llvm-nm` + `llvm-objdump`). |
 | `matrix-dispatch` + `matrix-summary` | Linux x86_64, Linux aarch64, macOS aarch64, Windows x86_64, Windows aarch64 | `workflow_dispatch` (`matrix=true`) | Full 5-platform Criterion A/B (with optional `control` and `disasm`) aggregated into one cross-platform summary table, CSV, and JSON. |
 
 ## Scripts
@@ -41,7 +41,7 @@ pipeline for Rust repositories.
 - `ICOUNT_MAX_IR_REGRESSION_PCT`: max allowed `Ir` regression % (`2.0`)
 - `ICOUNT_MAX_ALLOC_COUNT_DELTA`: max allowed allocation count increase (`0`)
 - `ICOUNT_ENFORCE_GATE`: `true` to fail on violations, `false` for advisory warnings (`true`)
-- `AB_BENCHES` / `AB_EXCLUDE_BENCHES`: override auto-discovered Criterion bench targets (`radex_bench`, `sdd_vs_arc_swap`)
+- `AB_BENCHES` / `AB_EXCLUDE_BENCHES`: override auto-discovered Criterion bench targets (`radex_bench`, `root`)
 - `AB_CRITERION_ARGS`: override Criterion flags (default: `--quick --noplot`)
 
 `radex/benches/icount.rs` implements the unified CLI contract (`--list`, `--check`, `--alloc --check`,

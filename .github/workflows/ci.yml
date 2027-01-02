@@ -141,6 +141,7 @@ jobs:
               i686-linux-android
               x86_64-linux-android
               i686-unknown-linux-gnu
+              powerpc-unknown-linux-gnu
               powerpc64-unknown-linux-gnu
               riscv64gc-unknown-linux-gnu
           - group: windows-wasm
@@ -182,6 +183,25 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: ASAN / LSAN / MSAN / TSAN
         run: bash ci/sanitizer.sh
+
+  loom:
+    name: loom
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: loom
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run Loom concurrency tests
+        env:
+          RUSTFLAGS: --cfg loom -Dwarnings
+          LOOM_MAX_PREEMPTIONS: 3
+        run: cargo test -p radex --release --lib loom_
 
   miri-sb:
     name: miri-sb-${{ matrix.group }}
