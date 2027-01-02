@@ -1174,11 +1174,11 @@ fn bucket_txn_insert<Row, Pk, K, A>(
   Row: CheapClone,
   A: Allocator + Clone,
 {
-  let next = match trie.remove(key) {
-    Some(bucket) => bucket.insert_key::<Pk, _>(pk, row),
-    None => Bucket::single_in(row, trie.allocator().clone()),
-  };
-  trie.insert(key, next);
+  let alloc = trie.allocator().clone();
+  trie.upsert_with(key, |existing| match existing {
+    Some(bucket) => Some(bucket.insert_key::<Pk, _>(pk, row)),
+    None => Some(Bucket::single_in(row, alloc)),
+  });
 }
 
 /// Removes `pk` from the bucket at `key` in a staged bucket radix transaction, pruning empty
@@ -1194,11 +1194,9 @@ fn bucket_txn_remove<Row, Pk, K, A>(
   Row: CheapClone,
   A: Allocator + Clone,
 {
-  if let Some(bucket) = trie.remove(key)
-    && let Some(remaining) = bucket.remove_key::<Pk, _>(pk)
-  {
-    trie.insert(key, remaining);
-  }
+  trie.upsert_with(key, |existing| {
+    existing.and_then(|bucket| bucket.remove_key::<Pk, _>(pk))
+  });
 }
 
 /// A non-unique secondary index mapping `E::Key -> Bucket<Row, A>` with zero key encoding.

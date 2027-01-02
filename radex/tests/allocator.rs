@@ -125,6 +125,56 @@ unsafe impl Allocator for CountingAlloc {
   }
 }
 
+/// Counts how often it is cloned.
+#[derive(Default)]
+struct CountsClones(Arc<AtomicUsize>);
+
+impl Clone for CountsClones {
+  fn clone(&self) -> Self {
+    self.0.fetch_add(1, Relaxed);
+    Self(Arc::clone(&self.0))
+  }
+}
+
+// SAFETY: Every clone forwards to `System` directly.
+unsafe impl Allocator for CountsClones {
+  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    System.allocate(layout)
+  }
+
+  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: Caller returns a live `System` allocation and matching layout.
+    unsafe { System.deallocate(ptr, layout) }
+  }
+}
+
+/// Counts how often one of its blocks grows.
+#[derive(Clone, Default)]
+struct CountsGrowth(Arc<AtomicUsize>);
+
+// SAFETY: Every clone forwards to `System` directly.
+unsafe impl Allocator for CountsGrowth {
+  fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    System.allocate(layout)
+  }
+
+  unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: Caller returns a live `System` allocation and matching layout.
+    unsafe { System.deallocate(ptr, layout) }
+  }
+
+  unsafe fn grow(
+    &self,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+  ) -> Result<NonNull<[u8]>, AllocError> {
+    self.0.fetch_add(1, Relaxed);
+    // SAFETY: Caller returns a live `System` allocation, and `new` is no smaller than `old`.
+    unsafe { System.grow(ptr, old, new) }
+  }
+}
+
 struct NoCloneAlloc;
 
 // SAFETY: Stateless delegating allocator forwarding directly to `System`.
@@ -327,6 +377,65 @@ macro_rules! check_bucket_allocator_lifecycle {
 fn bucket_tiers_and_shared_small_cow_use_only_custom_allocator() {
   check_bucket_allocator_lifecycle!(Bucket<u64, CountingAlloc>);
   check_bucket_allocator_lifecycle!(unsync::Bucket<u64, CountingAlloc>);
+}
+
+macro_rules! check_removal_of_an_absent_row {
+  ($bucket_ty:ty) => {{
+    let alloc = CountsClones::default();
+    let clones = Arc::clone(&alloc.0);
+    let mut bucket = <$bucket_ty>::single_in(0u64, alloc);
+    for row in (2..400u64).step_by(2) {
+      bucket = bucket.insert::<U64Pk, _>(&row, row);
+    }
+    let shared = bucket.clone();
+
+    let before = clones.load(Relaxed);
+    for row in [1u64, 199, 201, 399, 1_000] {
+      bucket = bucket.remove::<U64Pk, _>(&row).expect("no row is removed");
+    }
+    assert_eq!(clones.load(Relaxed), before);
+    assert_eq!((bucket.len(), shared.len()), (200, 200));
+
+    bucket = bucket
+      .remove::<U64Pk, _>(&200u64)
+      .expect("199 rows are left");
+    assert!(clones.load(Relaxed) > before);
+    assert_eq!((bucket.len(), shared.len()), (199, 200));
+  }};
+}
+
+#[test]
+fn an_absent_row_in_a_shared_tree_costs_no_clone_of_the_allocator() {
+  check_removal_of_an_absent_row!(Bucket<u64, CountsClones>);
+  check_removal_of_an_absent_row!(unsync::Bucket<u64, CountsClones>);
+}
+
+macro_rules! check_removal_beside_a_fuller_leaf {
+  ($bucket_ty:ty) => {{
+    let alloc = CountsGrowth::default();
+    let growth = Arc::clone(&alloc.0);
+    let mut bucket = <$bucket_ty>::single_in(0u64, alloc);
+    for row in 1..=64u64 {
+      bucket = bucket.insert::<U64Pk, _>(&row, row);
+    }
+    // Six leaves of ten rows. The first one goes down to the minimum of seven.
+    for row in 0..3u64 {
+      bucket = bucket.remove::<U64Pk, _>(&row).unwrap();
+    }
+    let shared = bucket.clone();
+
+    let before = growth.load(Relaxed);
+    let bucket = bucket.remove::<U64Pk, _>(&3u64).unwrap();
+    assert_eq!(growth.load(Relaxed), before);
+    assert!(bucket.iter().copied().eq(4..=64u64));
+    assert!(shared.iter().copied().eq(3..=64u64));
+  }};
+}
+
+#[test]
+fn a_copied_leaf_has_room_for_the_row_that_it_borrows() {
+  check_removal_beside_a_fuller_leaf!(Bucket<u64, CountsGrowth>);
+  check_removal_beside_a_fuller_leaf!(unsync::Bucket<u64, CountsGrowth>);
 }
 
 macro_rules! check_table_allocator_lifecycle {

@@ -490,29 +490,61 @@ impl<C: Ord + Clone, Row: fmt::Debug, A: Allocator + Clone> fmt::Debug
   }
 }
 
+impl<'a, C, Row, A: Allocator + Clone> BucketedIter<'a, C, Row, A>
+where
+  C: Ord + Clone,
+{
+  // Keep bucket refill, six-way `BucketSource` dispatch, and `Option<BucketIter>` drop glue out of
+  // `Iterator::next` so the per-row fast path stays small. Passing `reverse` by value instead of
+  // taking `&mut self` lets LLVM prove `self.reverse` is invariant across the loop and eliminate
+  // the unused direction branch.
+  #[cold]
+  #[inline(never)]
+  fn next_from_source(
+    source: &mut BucketSource<'a, C, Row, A>,
+    current: &mut Option<BucketIter<'a, Row, A>>,
+    reverse: bool,
+  ) -> Option<&'a Row> {
+    loop {
+      *current = None;
+      let next_bucket = source.next_bucket()?;
+      if next_bucket.len() == 1 {
+        return next_bucket.first();
+      }
+      let iter = current.insert(next_bucket.iter());
+      let item = if reverse {
+        iter.next_back()
+      } else {
+        iter.next()
+      };
+      if item.is_some() {
+        return item;
+      }
+    }
+  }
+}
+
 impl<'a, C, Row, A: Allocator + Clone> Iterator for BucketedIter<'a, C, Row, A>
 where
   C: Ord + Clone,
 {
   type Item = &'a Row;
 
-  #[inline]
+  // Always inline the short fast path so callers with a known direction constant-fold `self.reverse`
+  // and eliminate the opposite `BucketIter` arm even when multiple call sites exist in one CGU.
+  #[inline(always)]
   fn next(&mut self) -> Option<Self::Item> {
-    loop {
-      if let Some(bucket) = &mut self.current {
-        let item = if self.reverse {
-          bucket.next_back()
-        } else {
-          bucket.next()
-        };
-        if item.is_some() {
-          return item;
-        }
-        self.current = None;
+    if let Some(bucket) = &mut self.current {
+      let item = if self.reverse {
+        bucket.next_back()
+      } else {
+        bucket.next()
+      };
+      if let Some(row) = item {
+        return Some(row);
       }
-      let next_bucket = self.source.next_bucket()?;
-      self.current = Some(next_bucket.iter());
     }
+    Self::next_from_source(&mut self.source, &mut self.current, self.reverse)
   }
 
   #[inline]
