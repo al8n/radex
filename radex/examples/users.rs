@@ -135,8 +135,9 @@ fn main() -> Result<(), InsertError<UserRow>> {
   // The earlier snapshot stays completely isolated (MVCC).
   assert!(before.users.is_empty());
 
-  // Short-lived EBR-pinned read guard observes the committed state with zero refcount atomics.
-  let snap = db.read();
+  // Per-thread reader observes the committed state without taking any lock when quiet.
+  let mut reader = db.reader();
+  let snap = reader.read();
   let alice = snap.users.get(&1u64).unwrap();
   let email = String::from("alice@example.com");
   let by_email = snap.users.indexes().email.get(&email).unwrap();

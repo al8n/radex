@@ -90,14 +90,15 @@ struct CatalogSchema {
 }
 
 fn main() {
-  let db = Arc::new(Radex::<CatalogSchema>::default());
+  let db = Radex::<CatalogSchema>::default();
+  let mut reader = db.reader();
 
   // 1. Atomic read + arm on a single key, then wake from another thread after publish.
   let snap0 = db.snapshot();
   let watched_id1 = snap0.services.get_watch(&1u64);
   assert!(watched_id1.value().is_none());
 
-  let writer_db = Arc::clone(&db);
+  let writer_db = db.clone();
   let writer = thread::spawn(move || {
     thread::sleep(Duration::from_millis(20));
     let mut tx = writer_db.write();
@@ -114,7 +115,10 @@ fn main() {
 
   watched_id1.into_watch().block_wait();
   writer.join().unwrap();
-  assert_eq!(db.read().services.get(&1u64).unwrap().name, "api-gateway");
+  assert_eq!(
+    reader.read().services.get(&1u64).unwrap().name,
+    "api-gateway"
+  );
 
   // 2. Compose multiple watches (primary key + secondary exact + multi-index prefix) into one
   //    WatchSet using `Watched::track_in` / `WatchSet::track` — the go-memdb WatchSet pattern.
@@ -150,7 +154,7 @@ fn main() {
   assert!(!snap1_timeout_ws.block_wait_timeout(Duration::ZERO));
 
   // Publish a new service matching the `eu-west` and `tls-` watches from a background thread.
-  let writer_db = Arc::clone(&db);
+  let writer_db = db.clone();
   let writer = thread::spawn(move || {
     thread::sleep(Duration::from_millis(20));
     let mut tx = writer_db.write();
@@ -185,7 +189,7 @@ fn main() {
     async_ws.push(snap2.services.watch(&3u64));
     async_ws.push(snap2.services.indexes().datacenter.watch("ap-south"));
 
-    let db_clone = Arc::clone(&db);
+    let db_clone = db.clone();
     let handle = tokio::spawn(async move {
       tokio::time::sleep(Duration::from_millis(15)).await;
       let mut tx = db_clone.write();
@@ -212,7 +216,7 @@ fn main() {
     handle.await.unwrap();
   });
 
-  let final_snap = db.read();
+  let final_snap = reader.read();
   println!(
     "watched catalog converged: {} services (latest={})",
     final_snap.services.len(),

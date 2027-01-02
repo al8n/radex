@@ -3,8 +3,7 @@
 ///
 /// Implement `Schema` on a user-defined struct whose fields are [`Table`](crate::Table)s (or
 /// derive it with `#[derive(Schema)]` when the `derive` feature is enabled). No `Send`, `Sync`,
-/// `'static`, or `Clone` supertraits are imposed here; concurrency and snapshot-cloning bounds
-/// live only on the specific [`Radex`](crate::unsync::Radex) operations that require them.
+/// `'static`, or `Clone` supertraits are imposed here.
 pub trait Schema {
   /// Working transaction state opened for a single writer.
   ///
